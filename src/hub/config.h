@@ -18,6 +18,8 @@ struct HubConfig {
   std::string bind_address = "127.0.0.1";
   std::uint16_t port = 8787;
   std::string db_path = "agent_hub.sqlite3";
+  std::string tls_cert_path;
+  std::string tls_key_path;
   common::Sha256Digest operator_token_hash;
   std::vector<WorkerCredential> worker_credentials;
 };

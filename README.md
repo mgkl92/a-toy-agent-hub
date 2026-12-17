@@ -35,6 +35,10 @@ Implemented and exercised by the black-box test suite:
   outbound WebSocket connection to the hub, bearer auth, hello with declared
   capabilities and resume cursors, periodic heartbeat, reconnect with
   exponential backoff and jitter, and graceful stop on signals.
+- Direct TLS/WSS on the hub with `--tls-cert`/`--tls-key`; all HTTP routes and
+  both WebSocket endpoints share the TLS listener. Workers use `wss://` with a
+  required `--ca-bundle` PEM bundle and hostname verification; plain `ws://`
+  and HTTP remain available for local loopback development.
 - Worker local event spool: length-prefixed JSON journal with a size cap,
   monotonic per-session sequence numbers, crash-tail truncation, cursor-ack
   compaction and replay after reconnect or worker restart. Events submitted
@@ -47,9 +51,9 @@ Implemented and exercised by the black-box test suite:
   `GET /healthz` reports local readiness. Non-loopback ingest bind addresses
   are rejected.
 
-Next slices (tracked in the spec): direct TLS/WSS listener and worker CA
-verification, task/lease/gate APIs and scheduler, git worktrees and hooks,
-checkpoint handoff, pi hook, alerts, service packaging and CI matrix.
+Next slices (tracked in the spec): task/lease/gate APIs and scheduler, git
+worktrees and hooks, checkpoint handoff, pi hook, alerts, service packaging
+and CI matrix.
 
 ## Build and test
 
@@ -93,7 +97,10 @@ vcpkg manifest (`vcpkg.json`); SQLite is vendored under `third_party/sqlite`.
 
 Options: `--bind` (loopback or Tailscale address only; other addresses are
 refused), `--port`, `--db`, `--operator-token` (required), `--worker-token
-MACHINE_ID=TOKEN` (repeatable, at least one required), `-h` / `--help`.
+MACHINE_ID=TOKEN` (repeatable, at least one required), `--tls-cert PATH` and
+`--tls-key PATH` (PEM certificate chain and private key; provide both or
+neither), `-h` / `--help`. With both TLS options the same listener serves
+HTTPS and WSS; without them it serves plain HTTP/WS for local development.
 
 The WebUI Activity panel accepts free-text search and machine/session/task
 filters backed by the hub's FTS index, and the Machines panel can revoke a
@@ -122,7 +129,10 @@ connected machines and live events arrive.
 exponential backoff until interrupted. `once` performs a single registration,
 drains pending spooled events and exits. Use `agent_worker --help` for all
 options including heartbeat and reconnect intervals and the spool size cap.
-`--hub-url` currently requires plain `ws://`; direct TLS/WSS is a later slice.
+`--hub-url` accepts `ws://` for local loopback development or `wss://` for
+TLS. A `wss://` URL requires `--ca-bundle PATH`, a PEM CA bundle used to
+verify the hub with hostname verification on; `--ca-bundle` is rejected with
+`ws://`.
 
 Local hooks submit events to the loopback endpoint:
 

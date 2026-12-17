@@ -43,6 +43,10 @@ constexpr char kUsage[] =
     "  --operator-token TOKEN   Token for operator WebUI login (required)\n"
     "  --worker-token ID=TOKEN  Register a worker credential; repeatable "
     "(at least one required)\n"
+    "  --tls-cert PATH          PEM certificate chain for HTTPS/WSS "
+    "(requires --tls-key)\n"
+    "  --tls-key PATH           PEM private key for HTTPS/WSS "
+    "(requires --tls-cert)\n"
     "  -h, --help               Show this help\n";
 
 bool ParseArgs(int argc, char** argv, HubConfig* config, bool* help,
@@ -87,6 +91,18 @@ bool ParseArgs(int argc, char** argv, HubConfig* config, bool* help,
       credential.token_hash =
           common::Sha256Digest::Compute(value.substr(equals + 1));
       config->worker_credentials.push_back(std::move(credential));
+    } else if (argument == "--tls-cert") {
+      if (value.empty()) {
+        *error = "--tls-cert must not be empty";
+        return false;
+      }
+      config->tls_cert_path = std::string(value);
+    } else if (argument == "--tls-key") {
+      if (value.empty()) {
+        *error = "--tls-key must not be empty";
+        return false;
+      }
+      config->tls_key_path = std::string(value);
     } else {
       *error = "unknown option: " + std::string(argument);
       return false;
@@ -98,6 +114,10 @@ bool ParseArgs(int argc, char** argv, HubConfig* config, bool* help,
   }
   if (config->worker_credentials.empty()) {
     *error = "at least one --worker-token is required";
+    return false;
+  }
+  if (config->tls_cert_path.empty() != config->tls_key_path.empty()) {
+    *error = "--tls-cert and --tls-key must be provided together";
     return false;
   }
   config->operator_token_hash = common::Sha256Digest::Compute(operator_token);
@@ -173,8 +193,9 @@ int main(int argc, char** argv) {
   }
 
   LOG(INFO) << "agent hub " << agent_hub::common::kVersion << " listening on "
-            << config.bind_address << ":" << config.port
-            << " (db: " << config.db_path << ")";
+            << config.bind_address << ":" << config.port << " (db: "
+            << config.db_path << ", tls="
+            << (config.tls_cert_path.empty() ? "off" : "on") << ")";
   agent_hub::hub::HttpServer server(io, std::move(config), &store);
   if (!server.Start(&error)) {
     LOG(ERROR) << "failed to start hub: " << error;

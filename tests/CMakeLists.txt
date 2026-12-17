@@ -19,6 +19,8 @@ target_link_libraries(agent_hub_blackbox_test
     Boost::asio
     Boost::beast
     Boost::json
+    OpenSSL::SSL
+    OpenSSL::Crypto
     Threads::Threads
 )
 

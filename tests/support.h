@@ -27,10 +27,32 @@ struct HttpResponse {
 // tests; closes the connection after one response.
 bool HttpRequest(std::uint16_t port, std::string_view method,
                  const std::string& target, const std::string& body,
-                 const std::vector<std::pair<std::string, std::string>>& headers,
+                 const std::vector<std::pair<std::string, std::string>>&
+                     headers,
                  HttpResponse* out);
 
 bool WaitForHealth(std::uint16_t port, std::chrono::milliseconds timeout);
+
+bool HttpsRequest(
+    std::uint16_t port, std::string_view method, const std::string& target,
+    const std::string& body,
+    const std::vector<std::pair<std::string, std::string>>&
+        headers,
+    const std::string& ca_bundle_path, const std::string& server_name,
+    HttpResponse* out);
+bool WaitForTlsHealth(std::uint16_t port, const std::string& ca_bundle_path,
+                      const std::string& server_name,
+                      std::chrono::milliseconds timeout);
+
+struct TestTlsFiles {
+  std::string ca_cert;
+  std::string server_cert;
+  std::string server_key;
+  std::string wrong_host_cert;
+  std::string untrusted_ca_cert;
+};
+
+bool WriteTestTlsFiles(const std::string& directory, TestTlsFiles* out);
 
 std::uint16_t PickFreePort();
 
@@ -79,6 +101,10 @@ class WsClient {
   bool Connect(std::uint16_t port, const std::string& target,
                const std::vector<std::pair<std::string, std::string>>& headers,
                std::size_t receive_buffer_bytes = 0);
+  bool ConnectTls(
+      std::uint16_t port, const std::string& target,
+      const std::vector<std::pair<std::string, std::string>>& headers,
+      const std::string& ca_bundle_path, const std::string& server_name);
   bool Send(const std::string& text);
   bool Recv(std::string* text);
   WsRecvStatus RecvFrame(std::string* text);

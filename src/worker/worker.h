@@ -7,6 +7,7 @@
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/ssl/context.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 
@@ -16,7 +17,7 @@
 
 namespace agent_hub::worker {
 
-class Connection;
+class ConnectionControl;
 
 // Owns the worker's spool, optional loopback ingestion endpoint and the
 // outbound hub connection manager. Both loops share one strand so spool
@@ -40,13 +41,15 @@ class WorkerRuntime {
  private:
   boost::asio::awaitable<int> RunOnce();
   boost::asio::awaitable<int> RunService();
+  std::shared_ptr<ConnectionControl> CreateConnection(bool once);
   void WakeActiveConnection();
 
   WorkerConfig config_;
   boost::asio::strand<boost::asio::io_context::executor_type> strand_;
   Spool spool_;
   std::unique_ptr<IngestServer> ingest_;
-  std::weak_ptr<Connection> active_connection_;
+  std::shared_ptr<boost::asio::ssl::context> tls_context_;
+  std::weak_ptr<ConnectionControl> active_connection_;
   boost::asio::steady_timer backoff_timer_;
   bool stop_requested_ = false;
   bool started_ = false;

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -23,6 +25,8 @@
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/ssl/context.hpp>
+#include <boost/asio/ssl/stream.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
 #include <boost/asio/this_coro.hpp>
@@ -30,6 +34,7 @@
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
+#include <boost/beast/websocket/ssl.hpp>
 #include <boost/json.hpp>
 #include <boost/system/error_code.hpp>
 #include <boost/system/errc.hpp>
@@ -53,6 +58,7 @@ namespace {
 namespace asio = boost::asio;
 namespace beast = boost::beast;
 namespace http = beast::http;
+namespace ssl = asio::ssl;
 namespace websocket = beast::websocket;
 namespace json = boost::json;
 
@@ -63,6 +69,7 @@ using Executor = asio::any_io_executor;
 constexpr std::uint64_t kMaxHeaderBytes = 8 * 1024;
 constexpr std::uint64_t kMaxBodyBytes = 256 * 1024;
 constexpr auto kHttpIdleTimeout = std::chrono::seconds(30);
+constexpr auto kTlsHandshakeTimeout = std::chrono::seconds(10);
 constexpr std::int64_t kSessionTtlMs = 12LL * 60 * 60 * 1000;
 constexpr std::size_t kMaxOutgoingFrames = 64;
 constexpr int kDefaultEventLimit = 200;
@@ -317,14 +324,71 @@ class Broadcaster {
   std::vector<std::weak_ptr<Subscriber>> subscribers_;
 };
 
+// Type-erased WebSocket layer so plain and TLS connections share the
+// same lifecycle code.
+class WsStream {
+ public:
+  virtual ~WsStream() = default;
+
+  virtual asio::awaitable<ErrorCode> Accept(
+      const http::request<http::string_body>& request) = 0;
+  virtual asio::awaitable<std::tuple<ErrorCode, std::size_t>> AsyncRead(
+      beast::flat_buffer& buffer) = 0;
+  virtual asio::awaitable<std::tuple<ErrorCode, std::size_t>> AsyncWrite(
+      asio::const_buffer buffer) = 0;
+  virtual bool GotText() const = 0;
+  virtual tcp::socket& LowestSocket() = 0;
+};
+
+template <typename Layer>
+class WsStreamImpl final : public WsStream {
+ public:
+  explicit WsStreamImpl(websocket::stream<Layer> ws)
+      : ws_(std::move(ws)) {}
+
+  asio::awaitable<ErrorCode> Accept(
+      const http::request<http::string_body>& request) override {
+    ws_.set_option(
+        websocket::stream_base::timeout::suggested(beast::role_type::server));
+    auto [ec] = co_await ws_.async_accept(
+        request, asio::as_tuple(asio::use_awaitable));
+    if (!ec) {
+      ws_.text(true);
+      beast::get_lowest_layer(ws_.next_layer()).expires_never();
+    }
+    co_return ec;
+  }
+
+  asio::awaitable<std::tuple<ErrorCode, std::size_t>> AsyncRead(
+      beast::flat_buffer& buffer) override {
+    auto [ec, bytes] = co_await ws_.async_read(
+        buffer, asio::as_tuple(asio::use_awaitable));
+    co_return std::make_tuple(ec, bytes);
+  }
+
+  asio::awaitable<std::tuple<ErrorCode, std::size_t>> AsyncWrite(
+      asio::const_buffer buffer) override {
+    auto [ec, bytes] = co_await ws_.async_write(
+        buffer, asio::as_tuple(asio::use_awaitable));
+    co_return std::make_tuple(ec, bytes);
+  }
+
+  bool GotText() const override { return ws_.got_text(); }
+
+  tcp::socket& LowestSocket() override {
+    return beast::get_lowest_layer(ws_.next_layer()).socket();
+  }
+
+ private:
+  websocket::stream<Layer> ws_;
+};
+
 // Shared lifecycle for worker and browser WebSocket connections: outbound
 // queue bounded by kMaxOutgoingFrames, wake timer, sender pump, receiver loop
 // and idempotent close. All state is touched only on `executor`.
 class WsConnectionBase : public std::enable_shared_from_this<WsConnectionBase> {
  public:
-  using Ws = websocket::stream<beast::tcp_stream>;
-
-  WsConnectionBase(Ws ws_in, Executor ex)
+  WsConnectionBase(std::shared_ptr<WsStream> ws_in, Executor ex)
       : ws(std::move(ws_in)), executor(std::move(ex)), wake(executor) {}
   virtual ~WsConnectionBase() = default;
 
@@ -363,9 +427,13 @@ class WsConnectionBase : public std::enable_shared_from_this<WsConnectionBase> {
 
   // Must run on `executor`.
   void CloseSocket() {
+    if (ws == nullptr) {
+      return;
+    }
     ErrorCode ec;
-    ws.next_layer().socket().shutdown(tcp::socket::shutdown_send, ec);
-    ws.next_layer().socket().close(ec);
+    tcp::socket& socket = ws->LowestSocket();
+    socket.shutdown(tcp::socket::shutdown_send, ec);
+    socket.close(ec);
   }
 
   asio::awaitable<void> SenderLoop() {
@@ -374,8 +442,8 @@ class WsConnectionBase : public std::enable_shared_from_this<WsConnectionBase> {
       if (!self->outgoing.empty()) {
         std::string frame = std::move(self->outgoing.front());
         self->outgoing.pop_front();
-        auto [ec, bytes] = co_await self->ws.async_write(
-            asio::buffer(frame), asio::as_tuple(asio::use_awaitable));
+        auto [ec, bytes] = co_await self->ws->AsyncWrite(
+            asio::buffer(frame));
         (void)bytes;
         if (ec) {
           break;
@@ -399,13 +467,12 @@ class WsConnectionBase : public std::enable_shared_from_this<WsConnectionBase> {
     auto self = shared_from_this();
     beast::flat_buffer buffer;
     for (;;) {
-      auto [ec, bytes] = co_await self->ws.async_read(
-          buffer, asio::as_tuple(asio::use_awaitable));
+      auto [ec, bytes] = co_await self->ws->AsyncRead(buffer);
       (void)bytes;
       if (ec) {
         break;
       }
-      const bool is_text = self->ws.got_text();
+      const bool is_text = self->ws->GotText();
       std::string text = beast::buffers_to_string(buffer.data());
       buffer.consume(buffer.size());
       self->HandleIncoming(text, is_text);
@@ -413,7 +480,7 @@ class WsConnectionBase : public std::enable_shared_from_this<WsConnectionBase> {
     self->CloseFromReceiver();
   }
 
-  Ws ws;
+  std::shared_ptr<WsStream> ws;
   Executor executor;
   bool closing = false;
   std::deque<std::string> outgoing;
@@ -431,7 +498,8 @@ struct WorkerConnection : public WsConnectionBase {
   common::Sha256Digest token_hash;
   bool registered = false;
 
-  WorkerConnection(Ws ws_in, Executor ex, Store* store_in,
+  WorkerConnection(std::shared_ptr<WsStream> ws_in, Executor ex,
+                   Store* store_in,
                    std::shared_ptr<Broadcaster> broadcaster_in,
                    std::string machine_id_in,
                    common::Sha256Digest token_hash_in)
@@ -640,7 +708,7 @@ struct WorkerConnection : public WsConnectionBase {
 struct UiConnection : public WsConnectionBase {
   std::shared_ptr<Subscriber> subscriber;
 
-  UiConnection(Ws ws_in, Executor ex)
+  UiConnection(std::shared_ptr<WsStream> ws_in, Executor ex)
       : WsConnectionBase(std::move(ws_in), std::move(ex)) {}
 };
 
@@ -675,20 +743,6 @@ asio::awaitable<common::Result<T>> RunAsync(const Executor& executor,
     co_return common::Result<T>::Failure("operation cancelled");
   }
   co_return std::move(waiter->result);
-}
-
-asio::awaitable<ErrorCode> AcceptWebSocket(
-    websocket::stream<beast::tcp_stream>* ws,
-    const http::request<http::string_body>& request) {
-  ws->set_option(websocket::stream_base::timeout::suggested(
-      beast::role_type::server));
-  auto [ec] =
-      co_await ws->async_accept(request, asio::as_tuple(asio::use_awaitable));
-  if (!ec) {
-    ws->text(true);
-    ws->next_layer().expires_never();
-  }
-  co_return ec;
 }
 
 bool IsAllowedBindAddress(const asio::ip::address& address) {
@@ -867,13 +921,21 @@ class HttpServer::Impl {
 
  private:
   asio::awaitable<void> AcceptLoop(std::shared_ptr<tcp::acceptor> acceptor);
-  asio::awaitable<void> HandleConnection(tcp::socket socket);
-  asio::awaitable<void> HandleUpgrade(std::shared_ptr<beast::tcp_stream> stream,
+  template <typename Layer>
+  asio::awaitable<void> ServeHttp(
+      std::shared_ptr<Layer> stream,
+      std::shared_ptr<ConnectionRegistration> registration);
+  asio::awaitable<void> HandlePlainConnection(
+      std::shared_ptr<beast::tcp_stream> stream);
+  asio::awaitable<void> HandleTlsConnection(
+      std::shared_ptr<ssl::stream<beast::tcp_stream>> stream);
+  template <typename Layer>
+  asio::awaitable<void> HandleUpgrade(std::shared_ptr<Layer> stream,
                                       http::request<http::string_body> request);
+  template <typename Stream>
   asio::awaitable<void> RejectUpgrade(
-      beast::tcp_stream& stream,
-      const http::request<http::string_body>& request, http::status status,
-      std::string_view code, std::string_view message);
+      Stream& stream, const http::request<http::string_body>& request,
+      http::status status, std::string_view code, std::string_view message);
 
   asio::awaitable<http::response<http::string_body>> RouteHttp(
       const http::request<http::string_body>& request);
@@ -895,6 +957,7 @@ class HttpServer::Impl {
   std::shared_ptr<Broadcaster> broadcaster_;
   CookieSessions cookie_sessions_;
   std::shared_ptr<tcp::acceptor> acceptor_;
+  std::shared_ptr<ssl::context> ssl_context_;
   ConnectionRegistry connections_;
   std::mutex workers_mutex_;
   std::vector<std::weak_ptr<WorkerConnection>> workers_;
@@ -916,6 +979,30 @@ bool HttpServer::Impl::Start(std::string* error) {
                ": only loopback and Tailscale addresses are allowed";
     }
     return false;
+  }
+  if (!config_.tls_cert_path.empty()) {
+    auto context = std::make_shared<ssl::context>(ssl::context::tls_server);
+    context->set_options(ssl::context::default_workarounds |
+                             ssl::context::no_sslv2 |
+                             ssl::context::no_sslv3 |
+                             ssl::context::no_tlsv1 |
+                             ssl::context::no_tlsv1_1 |
+                             ssl::context::single_dh_use,
+                         ec);
+    if (!ec) {
+      context->use_certificate_chain_file(config_.tls_cert_path, ec);
+    }
+    if (!ec) {
+      context->use_private_key_file(config_.tls_key_path,
+                                    ssl::context::pem, ec);
+    }
+    if (ec) {
+      if (error != nullptr) {
+        *error = "failed to configure TLS: " + ec.message();
+      }
+      return false;
+    }
+    ssl_context_ = std::move(context);
   }
   const tcp::endpoint endpoint(address, config_.port);
   auto acceptor = std::make_shared<tcp::acceptor>(io_);
@@ -965,29 +1052,30 @@ asio::awaitable<void> HttpServer::Impl::AcceptLoop(
     }
     asio::strand<asio::io_context::executor_type> strand =
         asio::make_strand(io_.get_executor());
-    asio::co_spawn(strand, HandleConnection(std::move(socket)),
-                   asio::detached);
+    if (ssl_context_ != nullptr) {
+      auto stream = std::make_shared<ssl::stream<beast::tcp_stream>>(
+          beast::tcp_stream(std::move(socket)), *ssl_context_);
+      asio::co_spawn(strand, HandleTlsConnection(std::move(stream)),
+                     asio::detached);
+    } else {
+      auto stream = std::make_shared<beast::tcp_stream>(std::move(socket));
+      asio::co_spawn(strand, HandlePlainConnection(std::move(stream)),
+                     asio::detached);
+    }
   }
 }
 
-asio::awaitable<void> HttpServer::Impl::HandleConnection(tcp::socket socket) {
-  const Executor executor = co_await asio::this_coro::executor;
-  auto stream = std::make_shared<beast::tcp_stream>(std::move(socket));
-  auto registration = connections_.Add(
-      executor,
-      [weak = std::weak_ptr<beast::tcp_stream>(stream)]() {
-        if (auto locked = weak.lock()) {
-          ErrorCode ec;
-          locked->socket().close(ec);
-        }
-      });
+template <typename Layer>
+asio::awaitable<void> HttpServer::Impl::ServeHttp(
+    std::shared_ptr<Layer> stream,
+    std::shared_ptr<ConnectionRegistration> registration) {
   (void)registration;
   beast::flat_buffer buffer;
   for (;;) {
     http::request_parser<http::string_body> parser;
     parser.body_limit(kMaxBodyBytes);
     parser.header_limit(kMaxHeaderBytes);
-    stream->expires_after(kHttpIdleTimeout);
+    beast::get_lowest_layer(*stream).expires_after(kHttpIdleTimeout);
     auto [ec, bytes] = co_await http::async_read(
         *stream, buffer, parser, asio::as_tuple(asio::use_awaitable));
     (void)bytes;
@@ -1001,7 +1089,7 @@ asio::awaitable<void> HttpServer::Impl::HandleConnection(tcp::socket socket) {
     }
     http::response<http::string_body> response = co_await RouteHttp(request);
     const bool keep_alive = response.keep_alive();
-    stream->expires_after(kHttpIdleTimeout);
+    beast::get_lowest_layer(*stream).expires_after(kHttpIdleTimeout);
     auto [write_ec, written] = co_await http::async_write(
         *stream, response, asio::as_tuple(asio::use_awaitable));
     (void)written;
@@ -1011,21 +1099,59 @@ asio::awaitable<void> HttpServer::Impl::HandleConnection(tcp::socket socket) {
   }
 }
 
+asio::awaitable<void> HttpServer::Impl::HandlePlainConnection(
+    std::shared_ptr<beast::tcp_stream> stream) {
+  const Executor executor = co_await asio::this_coro::executor;
+  auto registration = connections_.Add(
+      executor, [weak = std::weak_ptr<beast::tcp_stream>(stream)]() {
+        if (auto locked = weak.lock()) {
+          ErrorCode ec;
+          beast::get_lowest_layer(*locked).socket().close(ec);
+        }
+      });
+  co_await ServeHttp(std::move(stream), std::move(registration));
+}
+
+asio::awaitable<void> HttpServer::Impl::HandleTlsConnection(
+    std::shared_ptr<ssl::stream<beast::tcp_stream>> stream) {
+  const Executor executor = co_await asio::this_coro::executor;
+  auto registration = connections_.Add(
+      executor,
+      [weak = std::weak_ptr<ssl::stream<beast::tcp_stream>>(stream)]() {
+        if (auto locked = weak.lock()) {
+          ErrorCode ec;
+          beast::get_lowest_layer(*locked).socket().close(ec);
+        }
+      });
+  beast::get_lowest_layer(*stream).expires_after(kTlsHandshakeTimeout);
+  auto [ec] = co_await stream->async_handshake(
+      ssl::stream_base::server, asio::as_tuple(asio::use_awaitable));
+  if (ec) {
+    LOG(WARNING) << "TLS handshake failed: " << ec.message();
+    ErrorCode close_ec;
+    beast::get_lowest_layer(*stream).socket().close(close_ec);
+    co_return;
+  }
+  beast::get_lowest_layer(*stream).expires_never();
+  co_await ServeHttp(std::move(stream), std::move(registration));
+}
+
+template <typename Stream>
 asio::awaitable<void> HttpServer::Impl::RejectUpgrade(
-    beast::tcp_stream& stream,
-    const http::request<http::string_body>& request, http::status status,
-    std::string_view code, std::string_view message) {
+    Stream& stream, const http::request<http::string_body>& request,
+    http::status status, std::string_view code, std::string_view message) {
   http::response<http::string_body> response =
       MakeErrorResponse(status, code, message, request);
   response.keep_alive(false);
   response.set(http::field::connection, "close");
-  stream.expires_after(kHttpIdleTimeout);
+  beast::get_lowest_layer(stream).expires_after(kHttpIdleTimeout);
   co_await http::async_write(stream, response,
                              asio::as_tuple(asio::use_awaitable));
 }
 
+template <typename Layer>
 asio::awaitable<void> HttpServer::Impl::HandleUpgrade(
-    std::shared_ptr<beast::tcp_stream> stream,
+    std::shared_ptr<Layer> stream,
     http::request<http::string_body> request) {
   std::string_view target = request.target();
   const std::size_t query_pos = target.find('?');
@@ -1062,22 +1188,22 @@ asio::awaitable<void> HttpServer::Impl::HandleUpgrade(
                              "worker token has been revoked");
       co_return;
     }
-    using Ws = websocket::stream<beast::tcp_stream>;
-    auto ws = std::make_shared<Ws>(std::move(*stream));
+    auto ws = std::make_shared<WsStreamImpl<Layer>>(
+        websocket::stream<Layer>(std::move(*stream)));
     stream.reset();
     auto upgrade_registration = connections_.Add(
-        executor, [weak = std::weak_ptr<Ws>(ws)]() {
+        executor, [weak = std::weak_ptr<WsStream>(ws)]() {
           if (auto locked = weak.lock()) {
             ErrorCode ec;
-            locked->next_layer().socket().close(ec);
+            locked->LowestSocket().close(ec);
           }
         });
-    ErrorCode accept_ec = co_await AcceptWebSocket(ws.get(), request);
+    ErrorCode accept_ec = co_await ws->Accept(request);
     if (accept_ec) {
       co_return;
     }
     auto connection = std::make_shared<WorkerConnection>(
-        std::move(*ws), executor, store_, broadcaster_, credential.machine_id,
+        std::move(ws), executor, store_, broadcaster_, credential.machine_id,
         credential.token_hash);
     auto registration = connections_.Add(
         executor,
@@ -1086,7 +1212,6 @@ asio::awaitable<void> HttpServer::Impl::HandleUpgrade(
             locked->Shutdown();
           }
         });
-    ws.reset();
     upgrade_registration.reset();
     RegisterWorker(connection);
     (void)registration;
@@ -1104,28 +1229,27 @@ asio::awaitable<void> HttpServer::Impl::HandleUpgrade(
                              "unauthorized", "operator login required");
       co_return;
     }
-    using Ws = websocket::stream<beast::tcp_stream>;
-    auto ws = std::make_shared<Ws>(std::move(*stream));
+    auto ws = std::make_shared<WsStreamImpl<Layer>>(
+        websocket::stream<Layer>(std::move(*stream)));
     stream.reset();
     auto upgrade_registration = connections_.Add(
-        executor, [weak = std::weak_ptr<Ws>(ws)]() {
+        executor, [weak = std::weak_ptr<WsStream>(ws)]() {
           if (auto locked = weak.lock()) {
             ErrorCode ec;
-            locked->next_layer().socket().close(ec);
+            locked->LowestSocket().close(ec);
           }
         });
-    ErrorCode accept_ec = co_await AcceptWebSocket(ws.get(), request);
+    ErrorCode accept_ec = co_await ws->Accept(request);
     if (accept_ec) {
       co_return;
     }
-    auto ui = std::make_shared<UiConnection>(std::move(*ws), executor);
+    auto ui = std::make_shared<UiConnection>(std::move(ws), executor);
     auto registration = connections_.Add(
         executor, [weak = std::weak_ptr<WsConnectionBase>(ui)]() {
           if (auto locked = weak.lock()) {
             locked->Shutdown();
           }
         });
-    ws.reset();
     upgrade_registration.reset();
     (void)registration;
     ui->subscriber = std::make_shared<Subscriber>();
@@ -1200,9 +1324,13 @@ http::response<http::string_body> HttpServer::Impl::HandleLogin(
   body["ok"] = true;
   http::response<http::string_body> response = MakeJsonResponse(
       http::status::ok, json::value(std::move(body)), request);
-  response.set(http::field::set_cookie,
-               std::string(kSessionCookieName) + "=" + session_token +
-                   "; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200");
+  std::string cookie = std::string(kSessionCookieName) + "=" +
+                       session_token +
+                       "; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200";
+  if (!config_.tls_cert_path.empty()) {
+    cookie += "; Secure";
+  }
+  response.set(http::field::set_cookie, cookie);
   return response;
 }
 

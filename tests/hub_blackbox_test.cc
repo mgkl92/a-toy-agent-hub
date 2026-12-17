@@ -27,9 +27,13 @@ namespace {
 using agent_hub::tests::ChildProcess;
 using agent_hub::tests::HttpRequest;
 using agent_hub::tests::HttpResponse;
+using agent_hub::tests::HttpsRequest;
 using agent_hub::tests::PickFreePort;
 using agent_hub::tests::ReadFileOrEmpty;
+using agent_hub::tests::TestTlsFiles;
 using agent_hub::tests::WaitForHealth;
+using agent_hub::tests::WaitForTlsHealth;
+using agent_hub::tests::WriteTestTlsFiles;
 using agent_hub::tests::WsClient;
 namespace protocol = agent_hub::protocol;
 
@@ -235,8 +239,11 @@ class HubBlackBoxTest : public ::testing::Test {
   }
 
   bool StartHub(std::uint16_t port, std::string* error,
-                std::string_view worker_token_a = kWorkerTokenA) {
-    const std::vector<std::string> args = {
+                std::string_view worker_token_a = kWorkerTokenA,
+                const std::vector<std::string>& extra_args = {},
+                std::string_view wait_tls_ca = {},
+                std::string_view wait_tls_server_name = "127.0.0.1") {
+    std::vector<std::string> args = {
         agent_hub::tests::g_hub_bin,
         "--bind",
         "127.0.0.1",
@@ -251,11 +258,18 @@ class HubBlackBoxTest : public ::testing::Test {
         "--worker-token",
         std::string("machine-b=") + kWorkerTokenB,
     };
+    args.insert(args.end(), extra_args.begin(), extra_args.end());
     if (!process_.Start(args, log_path_)) {
       *error = "failed to spawn hub";
       return false;
     }
-    if (!WaitForHealth(port, std::chrono::seconds(10))) {
+    const bool healthy =
+        wait_tls_ca.empty()
+            ? WaitForHealth(port, std::chrono::seconds(10))
+            : WaitForTlsHealth(port, std::string(wait_tls_ca),
+                               std::string(wait_tls_server_name),
+                               std::chrono::seconds(10));
+    if (!healthy) {
       *error = "hub did not become healthy:\n" +
                ReadFileOrEmpty(log_path_);
       return false;
@@ -263,11 +277,38 @@ class HubBlackBoxTest : public ::testing::Test {
     return true;
   }
 
+  bool HubRequest(
+      std::uint16_t port, std::string_view method, const std::string& target,
+      const std::string& body,
+      const std::vector<std::pair<std::string, std::string>>& headers,
+      HttpResponse* response) {
+    if (!ca_path_.empty()) {
+      return HttpsRequest(port, method, target, body, headers, ca_path_,
+                          "127.0.0.1", response);
+    }
+    return HttpRequest(port, method, target, body, headers, response);
+  }
+
+  bool StartTlsHub(const TestTlsFiles& tls, const std::string& server_cert,
+                   const std::string& wait_server_name,
+                   const std::string& ca_for_api, std::string* error) {
+    process_.Stop(false);
+    port_ = PickFreePort();
+    if (port_ == 0) {
+      *error = "failed to pick free port";
+      return false;
+    }
+    ca_path_ = ca_for_api;
+    return StartHub(port_, error, kWorkerTokenA,
+                    {"--tls-cert", server_cert, "--tls-key", tls.server_key},
+                    tls.ca_cert, wait_server_name);
+  }
+
   std::string LoginCookie() {
     HttpResponse response;
-    if (!HttpRequest(port_, "POST", "/api/login",
-                     std::string("{\"token\":\"") + kOperatorToken + "\"}",
-                     {{"Content-Type", "application/json"}}, &response)) {
+    if (!HubRequest(port_, "POST", "/api/login",
+                    std::string("{\"token\":\"") + kOperatorToken + "\"}",
+                    {{"Content-Type", "application/json"}}, &response)) {
       return {};
     }
     if (response.status != 200) {
@@ -278,8 +319,8 @@ class HubBlackBoxTest : public ::testing::Test {
 
   bool GetApi(const std::string& cookie, const std::string& target,
               HttpResponse* response) {
-    return HttpRequest(port_, "GET", target, "",
-                       {{"Cookie", "agent_hub_session=" + cookie}}, response);
+    return HubRequest(port_, "GET", target, "",
+                      {{"Cookie", "agent_hub_session=" + cookie}}, response);
   }
 
   bool ConnectWorker(WsClient* client, const std::string& token) {
@@ -451,6 +492,7 @@ class HubBlackBoxTest : public ::testing::Test {
   std::string log_path_;
   std::string spool_path_;
   std::string worker_log_path_;
+  std::string ca_path_;
   std::uint16_t port_ = 0;
   std::uint16_t worker_ingest_port_ = 0;
 };
@@ -1446,6 +1488,179 @@ TEST_F(HubBlackBoxTest, WorkerRejectsEventsBeyondSpoolCap) {
                               boost::json::value(payload), &response));
   EXPECT_EQ(response.status, 507u);
   EXPECT_EQ(StringField(ParseObject(response.body), "error"), "spool_full");
+}
+
+TEST_F(HubBlackBoxTest, TlsWorkerConnectsAndVerifiesCaBundle) {
+  TestTlsFiles tls;
+  ASSERT_TRUE(WriteTestTlsFiles(temp_dir_, &tls));
+  std::string error_text;
+  ASSERT_TRUE(StartTlsHub(tls, tls.server_cert, "127.0.0.1", tls.ca_cert,
+                          &error_text))
+      << error_text;
+  const std::string wss_url =
+      "wss://127.0.0.1:" + std::to_string(port_) + "/ws/worker";
+  ASSERT_TRUE(StartWorker(
+      "once", {"--hub-url", wss_url, "--ca-bundle", tls.ca_cert}));
+  int exit_code = -1;
+  ASSERT_TRUE(worker_process_.WaitForExit(std::chrono::seconds(10), &exit_code))
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_EQ(exit_code, 0);
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  boost::json::object machine;
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(5), &machine))
+      << ReadFileOrEmpty(log_path_);
+}
+
+TEST_F(HubBlackBoxTest, WorkerRejectsUntrustedCaBundle) {
+  TestTlsFiles tls;
+  ASSERT_TRUE(WriteTestTlsFiles(temp_dir_, &tls));
+  std::string error_text;
+  ASSERT_TRUE(StartTlsHub(tls, tls.server_cert, "127.0.0.1", tls.ca_cert,
+                          &error_text))
+      << error_text;
+  const std::string wss_url =
+      "wss://127.0.0.1:" + std::to_string(port_) + "/ws/worker";
+  ASSERT_TRUE(StartWorker(
+      "once",
+      {"--hub-url", wss_url, "--ca-bundle", tls.untrusted_ca_cert}));
+  int exit_code = -1;
+  ASSERT_TRUE(worker_process_.WaitForExit(std::chrono::seconds(10), &exit_code))
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_EQ(exit_code, 1);
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  boost::json::value machines;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/machines", &machines));
+  ASSERT_TRUE(machines.is_array());
+  EXPECT_TRUE(machines.get_array().empty());
+}
+
+TEST_F(HubBlackBoxTest, WorkerVerifiesHubHostname) {
+  TestTlsFiles tls;
+  ASSERT_TRUE(WriteTestTlsFiles(temp_dir_, &tls));
+  std::string error_text;
+  ASSERT_TRUE(StartTlsHub(tls, tls.wrong_host_cert, "wrong.example", "",
+                          &error_text))
+      << error_text;
+  const std::string wss_url =
+      "wss://127.0.0.1:" + std::to_string(port_) + "/ws/worker";
+  ASSERT_TRUE(StartWorker(
+      "once", {"--hub-url", wss_url, "--ca-bundle", tls.ca_cert}));
+  int exit_code = -1;
+  ASSERT_TRUE(worker_process_.WaitForExit(std::chrono::seconds(10), &exit_code))
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_EQ(exit_code, 1);
+}
+
+TEST_F(HubBlackBoxTest, WssUrlRequiresCaBundle) {
+  const std::string wss_url =
+      "wss://127.0.0.1:" + std::to_string(port_) + "/ws/worker";
+  ASSERT_TRUE(StartWorker("once", {"--hub-url", wss_url}));
+  int exit_code = -1;
+  ASSERT_TRUE(worker_process_.WaitForExit(std::chrono::seconds(5), &exit_code))
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_EQ(exit_code, 2);
+
+  ASSERT_TRUE(StartWorker(
+      "once", {"--ca-bundle", temp_dir_ + "/ca.pem"}));
+  exit_code = -1;
+  ASSERT_TRUE(worker_process_.WaitForExit(std::chrono::seconds(5), &exit_code))
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_EQ(exit_code, 2);
+}
+
+TEST_F(HubBlackBoxTest, TlsBrowserWebSocketReceivesNotification) {
+  TestTlsFiles tls;
+  ASSERT_TRUE(WriteTestTlsFiles(temp_dir_, &tls));
+  std::string error_text;
+  ASSERT_TRUE(StartTlsHub(tls, tls.server_cert, "127.0.0.1", tls.ca_cert,
+                          &error_text))
+      << error_text;
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  WsClient ui;
+  ASSERT_TRUE(ui.ConnectTls(
+      port_, "/ws/ui", {{"Cookie", "agent_hub_session=" + cookie}},
+      tls.ca_cert, "127.0.0.1"));
+  const std::string wss_url =
+      "wss://127.0.0.1:" + std::to_string(port_) + "/ws/worker";
+  ASSERT_TRUE(StartWorker(
+      "once", {"--hub-url", wss_url, "--ca-bundle", tls.ca_cert}));
+  int exit_code = -1;
+  ASSERT_TRUE(worker_process_.WaitForExit(std::chrono::seconds(10), &exit_code))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_EQ(exit_code, 0);
+  std::string frame;
+  ASSERT_TRUE(ui.Recv(&frame));
+  const boost::json::object notification = ParseObject(frame);
+  EXPECT_EQ(StringField(notification, "type"), "machine");
+  EXPECT_EQ(StringField(notification, "machine_id"), "machine-a");
+}
+
+TEST(HubProcessTest, RequiresTlsCertAndKeyTogether) {
+  ASSERT_FALSE(agent_hub::tests::g_hub_bin.empty())
+      << "pass --hub-bin=PATH (done by CTest)";
+  const std::string temp_dir = CreateTempDir();
+  ASSERT_FALSE(temp_dir.empty());
+  const std::string log_path = temp_dir + "/hub.log";
+  agent_hub::tests::ChildProcess process;
+  const std::vector<std::string> args = {
+      agent_hub::tests::g_hub_bin,
+      "--bind",
+      "127.0.0.1",
+      "--port",
+      std::to_string(PickFreePort()),
+      "--db",
+      temp_dir + "/hub.sqlite3",
+      "--operator-token",
+      kOperatorToken,
+      "--worker-token",
+      std::string("machine-a=") + kWorkerTokenA,
+      "--tls-cert",
+      temp_dir + "/missing.pem",
+  };
+  ASSERT_TRUE(process.Start(args, log_path));
+  int exit_code = -1;
+  ASSERT_TRUE(process.WaitForExit(std::chrono::seconds(5), &exit_code))
+      << ReadFileOrEmpty(log_path);
+  EXPECT_EQ(exit_code, 2);
+  std::error_code ec;
+  std::filesystem::remove_all(temp_dir, ec);
+}
+
+TEST(HubProcessTest, RejectsTlsKeyMaterialFailure) {
+  ASSERT_FALSE(agent_hub::tests::g_hub_bin.empty())
+      << "pass --hub-bin=PATH (done by CTest)";
+  const std::string temp_dir = CreateTempDir();
+  ASSERT_FALSE(temp_dir.empty());
+  const std::string log_path = temp_dir + "/hub.log";
+  agent_hub::tests::ChildProcess process;
+  const std::vector<std::string> args = {
+      agent_hub::tests::g_hub_bin,
+      "--bind",
+      "127.0.0.1",
+      "--port",
+      std::to_string(PickFreePort()),
+      "--db",
+      temp_dir + "/hub.sqlite3",
+      "--operator-token",
+      kOperatorToken,
+      "--worker-token",
+      std::string("machine-a=") + kWorkerTokenA,
+      "--tls-cert",
+      temp_dir + "/missing-cert.pem",
+      "--tls-key",
+      temp_dir + "/missing-key.pem",
+  };
+  ASSERT_TRUE(process.Start(args, log_path));
+  int exit_code = -1;
+  ASSERT_TRUE(process.WaitForExit(std::chrono::seconds(5), &exit_code))
+      << ReadFileOrEmpty(log_path);
+  EXPECT_EQ(exit_code, 1);
+  std::error_code ec;
+  std::filesystem::remove_all(temp_dir, ec);
 }
 
 TEST(HubProcessTest, RejectsUnsafeBindAddress) {

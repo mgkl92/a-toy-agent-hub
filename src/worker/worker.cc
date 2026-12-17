@@ -8,6 +8,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -17,15 +18,20 @@
 #include <boost/asio/error.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/ssl/context.hpp>
+#include <boost/asio/ssl/host_name_verification.hpp>
+#include <boost/asio/ssl/stream.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
+#include <boost/beast/websocket/ssl.hpp>
 #include <boost/json.hpp>
 #include <boost/json/object.hpp>
 #include <boost/system/error_code.hpp>
 #include <glog/logging.h>
+#include <openssl/ssl.h>
 
 #include "common/crypto.h"
 #include "common/result.h"
@@ -39,6 +45,7 @@ namespace asio = boost::asio;
 namespace beast = boost::beast;
 namespace http = beast::http;
 namespace json = boost::json;
+namespace ssl = asio::ssl;
 namespace websocket = beast::websocket;
 
 using ErrorCode = boost::system::error_code;
@@ -47,6 +54,11 @@ using Clock = std::chrono::steady_clock;
 
 constexpr auto kConnectTimeout = std::chrono::seconds(5);
 constexpr auto kStableConnection = std::chrono::seconds(1);
+
+template <typename WsType>
+tcp::socket& LowestSocket(WsType& ws) {
+  return beast::get_lowest_layer(ws.next_layer()).socket();
+}
 
 std::chrono::milliseconds JitteredDelay(std::chrono::milliseconds base,
                                         int max_ms) {
@@ -75,34 +87,44 @@ struct ConnectionResult {
   bool once_drained = false;
 };
 
-class Connection : public std::enable_shared_from_this<Connection> {
+class ConnectionControl {
  public:
+  virtual ~ConnectionControl() = default;
+  virtual void Wake() = 0;
+  virtual void Stop() = 0;
+  virtual asio::awaitable<ConnectionResult> Run() = 0;
+};
+
+template <typename Layer>
+class Connection : public ConnectionControl,
+                   public std::enable_shared_from_this<Connection<Layer>> {
+ public:
+  using WsType = websocket::stream<Layer>;
+
   Connection(WorkerRuntime::Executor executor, const WorkerConfig* config,
-             Spool* spool, bool once)
+             Spool* spool, bool once,
+             std::shared_ptr<ssl::context> tls_context)
       : executor_(std::move(executor)),
         config_(config),
         spool_(spool),
         once_(once),
+        tls_context_(std::move(tls_context)),
         wake_timer_(executor_),
         reader_done_timer_(executor_) {}
 
-  void Wake() { wake_timer_.cancel(); }
+  void Wake() override { wake_timer_.cancel(); }
 
-  void Stop() {
+  void Stop() override {
     if (closed_) {
       return;
     }
     closed_ = true;
     stop_requested_ = true;
     wake_timer_.cancel();
-    if (ws_ != nullptr) {
-      ErrorCode ec;
-      ws_->next_layer().socket().shutdown(tcp::socket::shutdown_both, ec);
-      ws_->next_layer().socket().close(ec);
-    }
+    CloseSocket();
   }
 
-  asio::awaitable<ConnectionResult> Run() {
+  asio::awaitable<ConnectionResult> Run() override {
     ConnectionResult result;
     if (!co_await ConnectAndUpgrade()) {
       co_return result;
@@ -122,7 +144,7 @@ class Connection : public std::enable_shared_from_this<Connection> {
       co_return result;
     }
 
-    auto self = shared_from_this();
+    auto self = this->shared_from_this();
     asio::co_spawn(
         executor_,
         [self]() -> asio::awaitable<void> { co_await self->ReaderLoop(); },
@@ -132,11 +154,7 @@ class Connection : public std::enable_shared_from_this<Connection> {
 
     closed_ = true;
     wake_timer_.cancel();
-    if (ws_ != nullptr) {
-      ErrorCode ec;
-      ws_->next_layer().socket().shutdown(tcp::socket::shutdown_both, ec);
-      ws_->next_layer().socket().close(ec);
-    }
+    CloseSocket();
     if (!reader_done_) {
       reader_done_timer_.expires_at(Clock::time_point::max());
       co_await reader_done_timer_.async_wait(
@@ -148,6 +166,16 @@ class Connection : public std::enable_shared_from_this<Connection> {
   }
 
  private:
+  void CloseSocket() {
+    if (ws_ == nullptr) {
+      return;
+    }
+    tcp::socket& socket = LowestSocket(*ws_);
+    ErrorCode ec;
+    socket.shutdown(tcp::socket::shutdown_both, ec);
+    socket.close(ec);
+  }
+
   asio::awaitable<bool> ConnectAndUpgrade() {
     if (closed_ || stop_requested_) {
       co_return false;
@@ -176,8 +204,41 @@ class Connection : public std::enable_shared_from_this<Connection> {
     if (closed_ || stop_requested_) {
       co_return false;
     }
-    auto ws = std::make_shared<websocket::stream<beast::tcp_stream>>(
-        std::move(stream));
+    std::shared_ptr<WsType> ws;
+    if constexpr (std::is_same_v<Layer, beast::tcp_stream>) {
+      ws = std::make_shared<WsType>(std::move(stream));
+    } else {
+      if (tls_context_ == nullptr) {
+        LOG(WARNING) << "worker missing TLS context for wss://";
+        ErrorCode ec;
+        stream.socket().close(ec);
+        co_return false;
+      }
+      Layer tls(std::move(stream), *tls_context_);
+      ErrorCode ip_ec;
+      asio::ip::make_address(config_->hub_url.host, ip_ec);
+      if (ip_ec && SSL_set_tlsext_host_name(
+                       tls.native_handle(),
+                       config_->hub_url.host.c_str()) != 1) {
+        LOG(WARNING) << "worker failed to set TLS server name";
+        ErrorCode ec;
+        beast::get_lowest_layer(tls).socket().close(ec);
+        co_return false;
+      }
+      beast::get_lowest_layer(tls).expires_after(kConnectTimeout);
+      auto [tls_ec] = co_await tls.async_handshake(
+          ssl::stream_base::client, asio::as_tuple(asio::use_awaitable));
+      if (tls_ec) {
+        if (!stop_requested_) {
+          LOG(WARNING) << "worker TLS handshake failed: "
+                       << tls_ec.message();
+        }
+        ErrorCode ec;
+        beast::get_lowest_layer(tls).socket().close(ec);
+        co_return false;
+      }
+      ws = std::make_shared<WsType>(std::move(tls));
+    }
     websocket::stream_base::timeout timeout;
     timeout.handshake_timeout = kConnectTimeout;
     timeout.idle_timeout = websocket::stream_base::none();
@@ -201,11 +262,11 @@ class Connection : public std::enable_shared_from_this<Connection> {
                      << handshake_ec.message();
       }
       ErrorCode ec;
-      ws_->next_layer().socket().close(ec);
+      LowestSocket(*ws_).close(ec);
       ws_.reset();
       co_return false;
     }
-    ws_->next_layer().expires_never();
+    beast::get_lowest_layer(ws_->next_layer()).expires_never();
     co_return true;
   }
 
@@ -452,7 +513,8 @@ class Connection : public std::enable_shared_from_this<Connection> {
   const WorkerConfig* config_;
   Spool* spool_;
   bool once_;
-  std::shared_ptr<websocket::stream<beast::tcp_stream>> ws_;
+  std::shared_ptr<ssl::context> tls_context_;
+  std::shared_ptr<WsType> ws_;
   asio::steady_timer wake_timer_;
   asio::steady_timer reader_done_timer_;
   std::map<std::string, std::int64_t> sent_seq_;
@@ -480,6 +542,34 @@ WorkerRuntime::Executor WorkerRuntime::executor() const { return strand_; }
 bool WorkerRuntime::Start(std::string* error) {
   if (started_) {
     return true;
+  }
+  if (config_.hub_url.secure) {
+    auto context = std::make_shared<ssl::context>(ssl::context::tls_client);
+    ErrorCode ec;
+    context->set_options(ssl::context::default_workarounds |
+                             ssl::context::no_sslv2 |
+                             ssl::context::no_sslv3 |
+                             ssl::context::no_tlsv1 |
+                             ssl::context::no_tlsv1_1 |
+                             ssl::context::single_dh_use,
+                         ec);
+    if (!ec) {
+      context->set_verify_mode(ssl::verify_peer, ec);
+    }
+    if (!ec) {
+      context->load_verify_file(config_.ca_bundle_path, ec);
+    }
+    if (!ec) {
+      context->set_verify_callback(
+          ssl::host_name_verification(config_.hub_url.host), ec);
+    }
+    if (ec) {
+      if (error != nullptr) {
+        *error = "failed to configure worker TLS: " + ec.message();
+      }
+      return false;
+    }
+    tls_context_ = std::move(context);
   }
   if (!spool_.Open(error)) {
     return false;
@@ -537,9 +627,20 @@ asio::awaitable<int> WorkerRuntime::Run() {
   co_return co_await RunService();
 }
 
+std::shared_ptr<ConnectionControl> WorkerRuntime::CreateConnection(
+    bool once) {
+  using PlainLayer = beast::tcp_stream;
+  using TlsLayer = ssl::stream<beast::tcp_stream>;
+  if (config_.hub_url.secure) {
+    return std::make_shared<Connection<TlsLayer>>(
+        strand_, &config_, &spool_, once, tls_context_);
+  }
+  return std::make_shared<Connection<PlainLayer>>(
+      strand_, &config_, &spool_, once, nullptr);
+}
+
 asio::awaitable<int> WorkerRuntime::RunOnce() {
-  auto connection =
-      std::make_shared<Connection>(strand_, &config_, &spool_, true);
+  auto connection = CreateConnection(true);
   active_connection_ = connection;
   ConnectionResult result = co_await connection->Run();
   active_connection_.reset();
@@ -554,8 +655,7 @@ asio::awaitable<int> WorkerRuntime::RunService() {
   const std::chrono::milliseconds max_backoff(
       static_cast<std::int64_t>(config_.reconnect_max_ms));
   while (!stop_requested_) {
-    auto connection =
-        std::make_shared<Connection>(strand_, &config_, &spool_, false);
+    auto connection = CreateConnection(false);
     active_connection_ = connection;
     const Clock::time_point started = Clock::now();
     ConnectionResult result = co_await connection->Run();

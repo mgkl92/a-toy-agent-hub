@@ -22,7 +22,10 @@ inline constexpr char kWorkerUsage[] =
     "\n"
     "Options:\n"
     "  --hub-url URL            Hub worker WebSocket URL, e.g.\n"
-    "                           ws://127.0.0.1:8787/ws/worker (required)\n"
+    "                           ws://127.0.0.1:8787/ws/worker or\n"
+    "                           wss://hub.example:8787/ws/worker (required)\n"
+    "  --ca-bundle PATH         PEM CA bundle for verifying the hub "
+    "(required for wss://)\n"
     "  --machine-id ID          Stable machine identifier (required)\n"
     "  --token TOKEN            Per-machine bearer token (required)\n"
     "  --spool PATH             Event spool file (default: "
@@ -47,6 +50,7 @@ struct HubUrl {
   std::string port;
   std::string target;
   std::string host_header;
+  bool secure = false;
 };
 
 struct WorkerConfig {
@@ -54,6 +58,7 @@ struct WorkerConfig {
   HubUrl hub_url;
   std::string machine_id;
   std::string token;
+  std::string ca_bundle_path;
   std::string hostname;
   std::string os;
   std::string arch;

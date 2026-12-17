@@ -14,11 +14,18 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/ssl/context.hpp>
+#include <boost/asio/ssl/host_name_verification.hpp>
+#include <boost/asio/ssl/stream.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/core/error.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
+#include <boost/beast/websocket/ssl.hpp>
 #include <boost/system/error_code.hpp>
+#include <openssl/ssl.h>
+
+#include "test_tls_pki.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -42,6 +49,7 @@ namespace {
 namespace asio = boost::asio;
 namespace beast = boost::beast;
 namespace http = beast::http;
+namespace ssl = asio::ssl;
 namespace websocket = beast::websocket;
 using tcp = asio::ip::tcp;
 using ErrorCode = boost::system::error_code;
@@ -106,6 +114,90 @@ std::wstring QuoteArgument(const std::wstring& argument) {
 }
 #endif
 
+http::request<http::string_body> BuildRequest(
+    std::string_view method, const std::string& target,
+    const std::string& body,
+    const std::vector<std::pair<std::string, std::string>>& headers) {
+  http::request<http::string_body> request{ParseMethod(method), target, 11};
+  request.set(http::field::host, "127.0.0.1");
+  request.set(http::field::user_agent, "agent-hub-test");
+  for (const auto& header : headers) {
+    request.set(header.first, header.second);
+  }
+  if (!body.empty()) {
+    request.body() = body;
+  }
+  request.prepare_payload();
+  request.keep_alive(false);
+  return request;
+}
+
+template <typename Stream>
+bool PerformRequest(Stream& stream,
+                    const http::request<http::string_body>& request,
+                    HttpResponse* out) {
+  ErrorCode ec;
+  http::write(stream, request, ec);
+  if (ec) {
+    return false;
+  }
+  beast::flat_buffer buffer;
+  http::response<http::string_body> response;
+  http::read(stream, buffer, response, ec);
+  if (ec) {
+    return false;
+  }
+  out->status = response.result_int();
+  out->body = response.body();
+  out->set_cookie.clear();
+  const auto cookie_it = response.find(http::field::set_cookie);
+  if (cookie_it != response.end()) {
+    out->set_cookie = std::string(cookie_it->value());
+  }
+  return true;
+}
+
+bool WriteFile(const std::string& path, std::string_view data) {
+  std::FILE* file = std::fopen(path.c_str(), "wb");
+  if (file == nullptr) {
+    return false;
+  }
+  const std::size_t written = std::fwrite(data.data(), 1, data.size(), file);
+  const bool close_ok = std::fclose(file) == 0;
+  return written == data.size() && close_ok;
+}
+
+bool ConfigureClientTlsContext(const std::string& ca_bundle_path,
+                               const std::string& server_name,
+                               ssl::context* context) {
+  ErrorCode ec;
+  context->set_options(ssl::context::default_workarounds |
+                           ssl::context::no_sslv2 | ssl::context::no_sslv3 |
+                           ssl::context::no_tlsv1 |
+                           ssl::context::no_tlsv1_1,
+                       ec);
+  if (!ec) {
+    context->set_verify_mode(ssl::verify_peer, ec);
+  }
+  if (!ec) {
+    context->load_verify_file(ca_bundle_path, ec);
+  }
+  if (!ec) {
+    context->set_verify_callback(ssl::host_name_verification(server_name),
+                                 ec);
+  }
+  return !ec;
+}
+
+bool SetTlsServerName(SSL* handle, const std::string& server_name) {
+  ErrorCode ip_ec;
+  asio::ip::make_address(server_name, ip_ec);
+  if (!ip_ec) {
+    return true;
+  }
+  return SSL_set_tlsext_host_name(handle, server_name.c_str()) == 1;
+}
+
 }  // namespace
 
 bool HttpRequest(
@@ -127,37 +219,44 @@ bool HttpRequest(
   }
   beast::tcp_stream stream(std::move(socket));
   stream.expires_after(kIoTimeout);
+  return PerformRequest(stream, BuildRequest(method, target, body, headers),
+                        out);
+}
 
-  http::request<http::string_body> request{ParseMethod(method), target, 11};
-  request.set(http::field::host, "127.0.0.1");
-  request.set(http::field::user_agent, "agent-hub-test");
-  for (const auto& header : headers) {
-    request.set(header.first, header.second);
-  }
-  if (!body.empty()) {
-    request.body() = body;
-  }
-  request.prepare_payload();
-  request.keep_alive(false);
-
-  http::write(stream, request, ec);
+bool HttpsRequest(
+    std::uint16_t port, std::string_view method, const std::string& target,
+    const std::string& body,
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    const std::string& ca_bundle_path, const std::string& server_name,
+    HttpResponse* out) {
+  asio::io_context io;
+  ErrorCode ec;
+  const asio::ip::address address =
+      asio::ip::make_address("127.0.0.1", ec);
   if (ec) {
     return false;
   }
-  beast::flat_buffer buffer;
-  http::response<http::string_body> response;
-  http::read(stream, buffer, response, ec);
+  ssl::context context(ssl::context::tls_client);
+  if (!ConfigureClientTlsContext(ca_bundle_path, server_name, &context)) {
+    return false;
+  }
+  tcp::socket socket(io);
+  socket.connect(tcp::endpoint(address, port), ec);
   if (ec) {
     return false;
   }
-  out->status = response.result_int();
-  out->body = response.body();
-  out->set_cookie.clear();
-  const auto cookie_it = response.find(http::field::set_cookie);
-  if (cookie_it != response.end()) {
-    out->set_cookie = std::string(cookie_it->value());
+  ssl::stream<beast::tcp_stream> stream(
+      beast::tcp_stream(std::move(socket)), context);
+  if (!SetTlsServerName(stream.native_handle(), server_name)) {
+    return false;
   }
-  return true;
+  beast::get_lowest_layer(stream).expires_after(kIoTimeout);
+  stream.handshake(ssl::stream_base::client, ec);
+  if (ec) {
+    return false;
+  }
+  return PerformRequest(stream, BuildRequest(method, target, body, headers),
+                        out);
 }
 
 bool WaitForHealth(std::uint16_t port, std::chrono::milliseconds timeout) {
@@ -173,6 +272,39 @@ bool WaitForHealth(std::uint16_t port, std::chrono::milliseconds timeout) {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
+}
+
+bool WaitForTlsHealth(std::uint16_t port, const std::string& ca_bundle_path,
+                      const std::string& server_name,
+                      std::chrono::milliseconds timeout) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  for (;;) {
+    HttpResponse response;
+    if (HttpsRequest(port, "GET", "/healthz", "", {}, ca_bundle_path,
+                     server_name, &response) &&
+        response.status == 200) {
+      return true;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+}
+
+bool WriteTestTlsFiles(const std::string& directory, TestTlsFiles* out) {
+  out->ca_cert = directory + "/test-ca.pem";
+  out->server_cert = directory + "/test-server.pem";
+  out->server_key = directory + "/test-server.key";
+  out->wrong_host_cert = directory + "/test-wrong-host.pem";
+  out->untrusted_ca_cert = directory + "/test-untrusted-ca.pem";
+  return WriteFile(out->ca_cert, test_tls_pki::kTestCaCertPem) &&
+         WriteFile(out->server_cert, test_tls_pki::kTestServerCertPem) &&
+         WriteFile(out->server_key, test_tls_pki::kTestServerKeyPem) &&
+         WriteFile(out->wrong_host_cert,
+                   test_tls_pki::kTestWrongHostCertPem) &&
+         WriteFile(out->untrusted_ca_cert,
+                   test_tls_pki::kTestUntrustedCaCertPem);
 }
 
 std::uint16_t PickFreePort() {
@@ -396,9 +528,97 @@ std::string ReadFileOrEmpty(const std::string& path) {
   return content;
 }
 
+namespace {
+
+class WsClientStream {
+ public:
+  virtual ~WsClientStream() = default;
+  virtual void ExpireAfter(std::chrono::milliseconds timeout) = 0;
+  virtual void Write(asio::const_buffer buffer, ErrorCode* ec) = 0;
+  virtual void Read(beast::flat_buffer& buffer, ErrorCode* ec) = 0;
+  virtual void Close() = 0;
+};
+
+template <typename Layer>
+class WsClientStreamImpl final : public WsClientStream {
+ public:
+  explicit WsClientStreamImpl(websocket::stream<Layer> ws)
+      : ws_(std::move(ws)) {}
+
+  void ExpireAfter(std::chrono::milliseconds timeout) override {
+    beast::get_lowest_layer(ws_.next_layer()).expires_after(timeout);
+  }
+
+  void Write(asio::const_buffer buffer, ErrorCode* ec) override {
+    ws_.write(buffer, *ec);
+  }
+
+  void Read(beast::flat_buffer& buffer, ErrorCode* ec) override {
+    ws_.read(buffer, *ec);
+  }
+
+  void Close() override {
+    ErrorCode ec;
+    ExpireAfter(std::chrono::milliseconds(500));
+    ws_.close(websocket::close_code::normal, ec);
+  }
+
+ private:
+  websocket::stream<Layer> ws_;
+};
+
+tcp::socket ConnectToPort(asio::io_context& io, std::uint16_t port,
+                          std::size_t receive_buffer_bytes, ErrorCode* ec) {
+  const asio::ip::address address =
+      asio::ip::make_address("127.0.0.1", *ec);
+  tcp::socket socket(io);
+  if (*ec) {
+    return socket;
+  }
+  if (receive_buffer_bytes > 0) {
+    socket.open(tcp::v4(), *ec);
+    if (*ec) {
+      return socket;
+    }
+    socket.set_option(
+        asio::socket_base::receive_buffer_size(
+            static_cast<int>(receive_buffer_bytes)),
+        *ec);
+    if (*ec) {
+      return socket;
+    }
+  }
+  socket.connect(tcp::endpoint(address, port), *ec);
+  return socket;
+}
+
+template <typename Layer>
+std::unique_ptr<WsClientStream> HandshakeClientWebSocket(
+    Layer layer,
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    const std::string& host_header, const std::string& target) {
+  using WsType = websocket::stream<Layer>;
+  auto ws = std::make_unique<WsType>(std::move(layer));
+  ws->set_option(websocket::stream_base::decorator(
+      [headers](websocket::request_type& request) {
+        for (const auto& header : headers) {
+          request.set(header.first, header.second);
+        }
+      }));
+  ErrorCode ec;
+  ws->handshake(host_header, target, ec);
+  if (ec) {
+    return nullptr;
+  }
+  return std::make_unique<WsClientStreamImpl<Layer>>(std::move(*ws));
+}
+
+}  // namespace
+
 struct WsClient::Impl {
   asio::io_context io;
-  std::unique_ptr<websocket::stream<beast::tcp_stream>> ws;
+  std::unique_ptr<ssl::context> tls_context;
+  std::unique_ptr<WsClientStream> ws;
   beast::flat_buffer buffer;
 };
 
@@ -413,45 +633,56 @@ bool WsClient::Connect(
   Close();
   impl_->io.restart();
   ErrorCode ec;
-  const asio::ip::address address =
-      asio::ip::make_address("127.0.0.1", ec);
-  if (ec) {
-    return false;
-  }
-  tcp::socket socket(impl_->io);
-  if (receive_buffer_bytes > 0) {
-    if (!socket.is_open()) {
-      socket.open(tcp::v4(), ec);
-      if (ec) {
-        return false;
-      }
-    }
-    socket.set_option(
-        asio::socket_base::receive_buffer_size(
-            static_cast<int>(receive_buffer_bytes)),
-        ec);
-    if (ec) {
-      return false;
-    }
-  }
-  socket.connect(tcp::endpoint(address, port), ec);
+  tcp::socket socket =
+      ConnectToPort(impl_->io, port, receive_buffer_bytes, &ec);
   if (ec) {
     return false;
   }
   beast::tcp_stream stream(std::move(socket));
   stream.expires_after(kIoTimeout);
-  auto ws =
-      std::make_unique<websocket::stream<beast::tcp_stream>>(std::move(stream));
-  ws->set_option(websocket::stream_base::decorator(
-      [headers](websocket::request_type& request) {
-        for (const auto& header : headers) {
-          request.set(header.first, header.second);
-        }
-      }));
-  ws->handshake("127.0.0.1:" + std::to_string(port), target, ec);
+  auto ws = HandshakeClientWebSocket(
+      std::move(stream), headers,
+      "127.0.0.1:" + std::to_string(port), target);
+  if (ws == nullptr) {
+    return false;
+  }
+  impl_->ws = std::move(ws);
+  return true;
+}
+
+bool WsClient::ConnectTls(
+    std::uint16_t port, const std::string& target,
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    const std::string& ca_bundle_path, const std::string& server_name) {
+  Close();
+  impl_->io.restart();
+  auto context = std::make_unique<ssl::context>(ssl::context::tls_client);
+  if (!ConfigureClientTlsContext(ca_bundle_path, server_name,
+                                 context.get())) {
+    return false;
+  }
+  ErrorCode ec;
+  tcp::socket socket = ConnectToPort(impl_->io, port, 0, &ec);
   if (ec) {
     return false;
   }
+  ssl::stream<beast::tcp_stream> stream(
+      beast::tcp_stream(std::move(socket)), *context);
+  if (!SetTlsServerName(stream.native_handle(), server_name)) {
+    return false;
+  }
+  beast::get_lowest_layer(stream).expires_after(kIoTimeout);
+  stream.handshake(ssl::stream_base::client, ec);
+  if (ec) {
+    return false;
+  }
+  auto ws = HandshakeClientWebSocket(
+      std::move(stream), headers,
+      "127.0.0.1:" + std::to_string(port), target);
+  if (ws == nullptr) {
+    return false;
+  }
+  impl_->tls_context = std::move(context);
   impl_->ws = std::move(ws);
   return true;
 }
@@ -461,8 +692,8 @@ bool WsClient::Send(const std::string& text) {
     return false;
   }
   ErrorCode ec;
-  impl_->ws->next_layer().expires_after(kIoTimeout);
-  impl_->ws->write(asio::buffer(text), ec);
+  impl_->ws->ExpireAfter(kIoTimeout);
+  impl_->ws->Write(asio::buffer(text), &ec);
   return !ec;
 }
 
@@ -476,8 +707,8 @@ WsRecvStatus WsClient::RecvFrame(std::string* text) {
   }
   impl_->buffer.consume(impl_->buffer.size());
   ErrorCode ec;
-  impl_->ws->next_layer().expires_after(kIoTimeout);
-  impl_->ws->read(impl_->buffer, ec);
+  impl_->ws->ExpireAfter(kIoTimeout);
+  impl_->ws->Read(impl_->buffer, &ec);
   if (ec) {
     if (ec == beast::error::timeout || ec == asio::error::timed_out) {
       return WsRecvStatus::kTimeout;
@@ -490,11 +721,10 @@ WsRecvStatus WsClient::RecvFrame(std::string* text) {
 
 void WsClient::Close() {
   if (impl_->ws != nullptr) {
-    ErrorCode ec;
-    impl_->ws->next_layer().expires_after(std::chrono::milliseconds(500));
-    impl_->ws->close(websocket::close_code::normal, ec);
+    impl_->ws->Close();
     impl_->ws.reset();
   }
+  impl_->tls_context.reset();
 }
 
 }  // namespace agent_hub::tests

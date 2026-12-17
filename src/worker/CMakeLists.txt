@@ -14,6 +14,8 @@ target_link_libraries(agent_hub_worker
     Boost::asio
     Boost::beast
     Boost::json
+    OpenSSL::SSL
+    OpenSSL::Crypto
     glog::glog
     Threads::Threads
 )

@@ -111,12 +111,17 @@ bool ParseLoopbackAddress(std::string_view text, std::string* error) {
 }
 
 bool ParseHubUrl(std::string_view url, HubUrl* out, std::string* error) {
-  constexpr std::string_view kScheme = "ws://";
-  if (url.substr(0, kScheme.size()) != kScheme) {
-    *error = "hub URL must use ws:// (direct TLS support is not yet built)";
+  bool secure = false;
+  std::string_view rest;
+  if (url.starts_with("wss://")) {
+    secure = true;
+    rest = url.substr(6);
+  } else if (url.starts_with("ws://")) {
+    rest = url.substr(5);
+  } else {
+    *error = "hub URL must use ws:// or wss://";
     return false;
   }
-  const std::string_view rest = url.substr(kScheme.size());
   if (rest.empty()) {
     *error = "hub URL host is missing";
     return false;
@@ -171,7 +176,7 @@ bool ParseHubUrl(std::string_view url, HubUrl* out, std::string* error) {
     return false;
   }
   if (port_text.empty()) {
-    parsed.port = "80";
+    parsed.port = secure ? "443" : "80";
   } else {
     int port = 0;
     if (!ParseIntOption(port_text, 1, 65535, &port)) {
@@ -184,6 +189,7 @@ bool ParseHubUrl(std::string_view url, HubUrl* out, std::string* error) {
   parsed.host_header = bracket_host ? "[" + parsed.host + "]" : parsed.host;
   parsed.host_header += ":" + parsed.port;
   parsed.target = std::move(target);
+  parsed.secure = secure;
   *out = std::move(parsed);
   return true;
 }
@@ -210,6 +216,7 @@ bool ParseWorkerArgs(int argc, char** argv, WorkerConfig* config, bool* help,
   bool has_hub_url = false;
   bool has_machine_id = false;
   bool has_token = false;
+  bool has_ca_bundle = false;
   std::string ingest_token;
   for (int i = 2; i < argc; ++i) {
     const std::string_view argument = argv[i];
@@ -241,6 +248,13 @@ bool ParseWorkerArgs(int argc, char** argv, WorkerConfig* config, bool* help,
       }
       config->token = std::string(value);
       has_token = true;
+    } else if (argument == "--ca-bundle") {
+      if (value.empty()) {
+        *error = "--ca-bundle must not be empty";
+        return false;
+      }
+      config->ca_bundle_path = std::string(value);
+      has_ca_bundle = true;
     } else if (argument == "--spool") {
       if (value.empty()) {
         *error = "--spool must not be empty";
@@ -310,6 +324,14 @@ bool ParseWorkerArgs(int argc, char** argv, WorkerConfig* config, bool* help,
   }
   if (!has_token) {
     *error = "--token is required";
+    return false;
+  }
+  if (config->hub_url.secure && !has_ca_bundle) {
+    *error = "wss:// hub URL requires --ca-bundle";
+    return false;
+  }
+  if (!config->hub_url.secure && has_ca_bundle) {
+    *error = "--ca-bundle requires a wss:// hub URL";
     return false;
   }
   if (config->reconnect_min_ms > config->reconnect_max_ms) {
