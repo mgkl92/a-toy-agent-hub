@@ -15,14 +15,6 @@ namespace {
 
 using JsonResult = common::Result<boost::json::value>;
 
-common::Result<std::string> GetOptionalStringField(
-    const boost::json::object& object, std::string_view key) {
-  if (object.if_contains(key) == nullptr) {
-    return common::Result<std::string>::Success({});
-  }
-  return GetStringField(object, key);
-}
-
 common::Result<std::vector<std::string>> GetCapabilities(
     const boost::json::object& object) {
   std::vector<std::string> capabilities;
@@ -53,6 +45,37 @@ void SetCorrelationId(boost::json::object* object,
   }
 }
 
+common::Result<std::int64_t> GetPositiveInt64Field(
+    const boost::json::object& object, std::string_view key) {
+  auto value = GetInt64Field(object, key);
+  if (!value.ok()) {
+    return common::Result<std::int64_t>::Failure(value.error());
+  }
+  if (value.value() < 1) {
+    return common::Result<std::int64_t>::Failure(std::string(key) +
+                                                 " must be >= 1");
+  }
+  return value;
+}
+
+std::string BuildRecordFrame(std::string_view type, std::string_view field,
+                             const boost::json::object& record,
+                             std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = type;
+  object[field] = record;
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+std::string BuildIdNotification(std::string_view type, std::string_view field,
+                                std::int64_t id) {
+  boost::json::object object;
+  object["type"] = type;
+  object[field] = id;
+  return SerializeJson(object);
+}
+
 }  // namespace
 
 common::Result<std::string> GetStringField(const boost::json::object& object,
@@ -69,6 +92,16 @@ common::Result<std::string> GetStringField(const boost::json::object& object,
   return common::Result<std::string>::Success(
       std::string(value->as_string()));
 }
+
+namespace {
+common::Result<std::string> GetOptionalStringField(
+    const boost::json::object& object, std::string_view key) {
+  if (object.if_contains(key) == nullptr) {
+    return common::Result<std::string>::Success({});
+  }
+  return GetStringField(object, key);
+}
+}  // namespace
 
 common::Result<std::int64_t> GetInt64Field(
     const boost::json::object& object, std::string_view key) {
@@ -261,6 +294,148 @@ common::Result<EventBatch> ParseEventBatch(
   return common::Result<EventBatch>::Success(std::move(batch));
 }
 
+common::Result<TaskClaimRequest> ParseTaskClaim(
+    const boost::json::object& message) {
+  TaskClaimRequest request;
+  auto task_id = GetPositiveInt64Field(message, "task_id");
+  if (!task_id.ok()) {
+    return common::Result<TaskClaimRequest>::Failure(task_id.error());
+  }
+  request.task_id = task_id.value();
+  auto session_id = GetOptionalStringField(message, "session_id");
+  if (!session_id.ok()) {
+    return common::Result<TaskClaimRequest>::Failure(session_id.error());
+  }
+  request.session_id = std::move(session_id).TakeValue();
+  return common::Result<TaskClaimRequest>::Success(std::move(request));
+}
+
+common::Result<TaskUpdateRequest> ParseTaskUpdate(
+    const boost::json::object& message) {
+  TaskUpdateRequest request;
+  auto task_id = GetPositiveInt64Field(message, "task_id");
+  if (!task_id.ok()) {
+    return common::Result<TaskUpdateRequest>::Failure(task_id.error());
+  }
+  request.task_id = task_id.value();
+  auto state = GetStringField(message, "state");
+  if (!state.ok()) {
+    return common::Result<TaskUpdateRequest>::Failure(state.error());
+  }
+  if (state.value().empty()) {
+    return common::Result<TaskUpdateRequest>::Failure(
+        "state must not be empty");
+  }
+  request.state = std::move(state).TakeValue();
+  auto session_id = GetOptionalStringField(message, "session_id");
+  if (!session_id.ok()) {
+    return common::Result<TaskUpdateRequest>::Failure(session_id.error());
+  }
+  request.session_id = std::move(session_id).TakeValue();
+  return common::Result<TaskUpdateRequest>::Success(std::move(request));
+}
+
+common::Result<LeaseAcquireRequest> ParseLeaseAcquire(
+    const boost::json::object& message) {
+  LeaseAcquireRequest request;
+  auto repo = GetStringField(message, "repo");
+  if (!repo.ok()) {
+    return common::Result<LeaseAcquireRequest>::Failure(repo.error());
+  }
+  if (repo.value().empty()) {
+    return common::Result<LeaseAcquireRequest>::Failure(
+        "repo must not be empty");
+  }
+  request.repo = std::move(repo).TakeValue();
+  auto path_glob = GetStringField(message, "path_glob");
+  if (!path_glob.ok()) {
+    return common::Result<LeaseAcquireRequest>::Failure(path_glob.error());
+  }
+  if (path_glob.value().empty()) {
+    return common::Result<LeaseAcquireRequest>::Failure(
+        "path_glob must not be empty");
+  }
+  request.path_glob = std::move(path_glob).TakeValue();
+  auto task_id = GetPositiveInt64Field(message, "task_id");
+  if (!task_id.ok()) {
+    return common::Result<LeaseAcquireRequest>::Failure(task_id.error());
+  }
+  request.task_id = task_id.value();
+  auto ttl_ms = GetPositiveInt64Field(message, "ttl_ms");
+  if (!ttl_ms.ok()) {
+    return common::Result<LeaseAcquireRequest>::Failure(ttl_ms.error());
+  }
+  request.ttl_ms = ttl_ms.value();
+  auto session_id = GetOptionalStringField(message, "session_id");
+  if (!session_id.ok()) {
+    return common::Result<LeaseAcquireRequest>::Failure(session_id.error());
+  }
+  request.session_id = std::move(session_id).TakeValue();
+  return common::Result<LeaseAcquireRequest>::Success(std::move(request));
+}
+
+common::Result<LeaseRenewRequest> ParseLeaseRenew(
+    const boost::json::object& message) {
+  LeaseRenewRequest request;
+  auto lease_id = GetPositiveInt64Field(message, "lease_id");
+  if (!lease_id.ok()) {
+    return common::Result<LeaseRenewRequest>::Failure(lease_id.error());
+  }
+  request.lease_id = lease_id.value();
+  auto ttl_ms = GetPositiveInt64Field(message, "ttl_ms");
+  if (!ttl_ms.ok()) {
+    return common::Result<LeaseRenewRequest>::Failure(ttl_ms.error());
+  }
+  request.ttl_ms = ttl_ms.value();
+  return common::Result<LeaseRenewRequest>::Success(std::move(request));
+}
+
+common::Result<LeaseReleaseRequest> ParseLeaseRelease(
+    const boost::json::object& message) {
+  LeaseReleaseRequest request;
+  auto lease_id = GetPositiveInt64Field(message, "lease_id");
+  if (!lease_id.ok()) {
+    return common::Result<LeaseReleaseRequest>::Failure(lease_id.error());
+  }
+  request.lease_id = lease_id.value();
+  return common::Result<LeaseReleaseRequest>::Success(std::move(request));
+}
+
+common::Result<GateRequest> ParseGateRequest(
+    const boost::json::object& message) {
+  GateRequest request;
+  auto task_id = GetPositiveInt64Field(message, "task_id");
+  if (!task_id.ok()) {
+    return common::Result<GateRequest>::Failure(task_id.error());
+  }
+  request.task_id = task_id.value();
+  auto session_id = GetOptionalStringField(message, "session_id");
+  if (!session_id.ok()) {
+    return common::Result<GateRequest>::Failure(session_id.error());
+  }
+  request.session_id = std::move(session_id).TakeValue();
+  const boost::json::value* operation = message.if_contains("operation");
+  if (operation == nullptr) {
+    return common::Result<GateRequest>::Failure(
+        "missing field: operation");
+  }
+  if (!operation->is_object()) {
+    return common::Result<GateRequest>::Failure(
+        "operation must be a JSON object");
+  }
+  request.operation = *operation;
+  auto risk_reason = GetStringField(message, "risk_reason");
+  if (!risk_reason.ok()) {
+    return common::Result<GateRequest>::Failure(risk_reason.error());
+  }
+  if (risk_reason.value().empty()) {
+    return common::Result<GateRequest>::Failure(
+        "risk_reason must not be empty");
+  }
+  request.risk_reason = std::move(risk_reason).TakeValue();
+  return common::Result<GateRequest>::Success(std::move(request));
+}
+
 std::string BuildHello(const Hello& hello) {
   boost::json::object object;
   object["type"] = message_type::kHello;
@@ -403,6 +578,50 @@ std::string BuildError(std::string_view code, std::string_view message,
   return SerializeJson(object);
 }
 
+std::string BuildTaskClaimed(const boost::json::object& task,
+                             std::string_view correlation_id) {
+  return BuildRecordFrame(message_type::kTaskClaimed, "task", task,
+                          correlation_id);
+}
+
+std::string BuildTaskUpdated(const boost::json::object& task,
+                             std::string_view correlation_id) {
+  return BuildRecordFrame(message_type::kTaskUpdated, "task", task,
+                          correlation_id);
+}
+
+std::string BuildLeaseGranted(const boost::json::object& lease,
+                              std::string_view correlation_id) {
+  return BuildRecordFrame(message_type::kLeaseGranted, "lease", lease,
+                          correlation_id);
+}
+
+std::string BuildLeaseRenewed(const boost::json::object& lease,
+                              std::string_view correlation_id) {
+  return BuildRecordFrame(message_type::kLeaseRenewed, "lease", lease,
+                          correlation_id);
+}
+
+std::string BuildLeaseReleased(const boost::json::object& lease,
+                               std::string_view correlation_id) {
+  return BuildRecordFrame(message_type::kLeaseReleased, "lease", lease,
+                          correlation_id);
+}
+
+std::string BuildLeaseRevoked(const boost::json::object& lease) {
+  return BuildRecordFrame(message_type::kLeaseRevoked, "lease", lease, {});
+}
+
+std::string BuildGatePending(const boost::json::object& gate,
+                             std::string_view correlation_id) {
+  return BuildRecordFrame(message_type::kGatePending, "gate", gate,
+                          correlation_id);
+}
+
+std::string BuildGateDecision(const boost::json::object& gate) {
+  return BuildRecordFrame(message_type::kGateDecision, "gate", gate, {});
+}
+
 std::string BuildMachineNotification(std::string_view machine_id) {
   boost::json::object object;
   object["type"] = message_type::kMachine;
@@ -425,6 +644,18 @@ std::string BuildEventNotification(std::string_view machine_id, std::int64_t id,
   object["payload"] = payload;
   object["received_at_ms"] = received_at_ms;
   return SerializeJson(object);
+}
+
+std::string BuildTaskNotification(std::int64_t task_id) {
+  return BuildIdNotification(message_type::kTask, "task_id", task_id);
+}
+
+std::string BuildLeaseNotification(std::int64_t lease_id) {
+  return BuildIdNotification(message_type::kLease, "lease_id", lease_id);
+}
+
+std::string BuildGateNotification(std::int64_t gate_id) {
+  return BuildIdNotification(message_type::kGate, "gate_id", gate_id);
 }
 
 }  // namespace agent_hub::protocol

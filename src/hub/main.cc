@@ -47,6 +47,8 @@ constexpr char kUsage[] =
     "(requires --tls-key)\n"
     "  --tls-key PATH           PEM private key for HTTPS/WSS "
     "(requires --tls-cert)\n"
+    "  --gate-ttl-ms N          Undecided gate TTL in milliseconds "
+    "(default: 300000, max: 86400000)\n"
     "  -h, --help               Show this help\n";
 
 bool ParseArgs(int argc, char** argv, HubConfig* config, bool* help,
@@ -103,6 +105,16 @@ bool ParseArgs(int argc, char** argv, HubConfig* config, bool* help,
         return false;
       }
       config->tls_key_path = std::string(value);
+    } else if (argument == "--gate-ttl-ms") {
+      std::int64_t ttl_ms = 0;
+      const auto [ptr, ec] =
+          std::from_chars(value.data(), value.data() + value.size(), ttl_ms);
+      if (ec != std::errc() || ptr != value.data() + value.size() ||
+          ttl_ms < 1 || ttl_ms > kMaxGateTtlMs) {
+        *error = "invalid gate-ttl-ms: " + std::string(value);
+        return false;
+      }
+      config->gate_ttl_ms = ttl_ms;
     } else {
       *error = "unknown option: " + std::string(argument);
       return false;
@@ -186,7 +198,7 @@ int main(int argc, char** argv) {
   }
 
   asio::io_context io;
-  agent_hub::hub::Store store(&io, config.db_path);
+  agent_hub::hub::Store store(&io, config.db_path, config.gate_ttl_ms);
   if (!store.Open(&error)) {
     LOG(ERROR) << "failed to open store: " << error;
     return 1;

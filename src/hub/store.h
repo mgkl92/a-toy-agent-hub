@@ -8,16 +8,19 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <boost/asio/io_context.hpp>
+#include <boost/json/object.hpp>
 #include <boost/json/value.hpp>
 #include <boost/system/error_code.hpp>
 
 #include "common/crypto.h"
 #include "common/result.h"
+#include "hub/config.h"
 #include "hub/sqlite.h"
 #include "protocol/messages.h"
 
@@ -42,6 +45,93 @@ struct EventBatchResult {
   std::vector<AcceptedEvent> accepted;
 };
 
+struct TaskRecord {
+  std::int64_t id = 0;
+  std::string title;
+  std::string goal;
+  std::string repo;
+  std::string base_ref;
+  std::string branch;
+  std::vector<std::string> required_capabilities;
+  std::vector<std::string> path_scope;
+  std::string state;
+  std::string owner_machine;
+  std::string owner_session;
+  std::int64_t created_at_ms = 0;
+  std::int64_t updated_at_ms = 0;
+};
+
+boost::json::object TaskToJson(const TaskRecord& task);
+
+struct LeaseRecord {
+  std::int64_t id = 0;
+  std::string repo;
+  std::string path_glob;
+  std::string holder_machine;
+  std::string holder_session;
+  std::int64_t task_id = 0;
+  std::int64_t granted_at_ms = 0;
+  std::int64_t expires_at_ms = 0;
+  std::string state;
+};
+
+boost::json::object LeaseToJson(const LeaseRecord& lease);
+
+struct GateRecord {
+  std::int64_t id = 0;
+  std::int64_t task_id = 0;
+  std::string machine_id;
+  std::string session_id;
+  boost::json::value operation;
+  std::string risk_reason;
+  std::string state;
+  std::string decided_by;
+  std::optional<std::int64_t> decided_at_ms;
+  std::int64_t created_at_ms = 0;
+};
+
+boost::json::object GateToJson(const GateRecord& gate);
+
+struct NewTask {
+  std::string title;
+  std::string goal;
+  std::string repo;
+  std::string base_ref;
+  std::vector<std::string> required_capabilities;
+  std::vector<std::string> path_scope;
+};
+
+struct TaskUpdateResult {
+  TaskRecord task;
+  std::vector<LeaseRecord> released_leases;
+};
+
+struct TaskCancelResult {
+  TaskRecord task;
+  std::vector<LeaseRecord> released_leases;
+  std::vector<GateRecord> denied_gates;
+};
+
+struct GatePendingResult {
+  GateRecord gate;
+  TaskRecord task;
+};
+
+struct GateDecisionResult {
+  GateRecord gate;
+  TaskRecord task;
+  std::vector<LeaseRecord> released_leases;
+};
+
+struct LeaseReleaseResult {
+  std::vector<LeaseRecord> released_leases;
+};
+
+struct ExpireResult {
+  std::vector<LeaseRecord> leases;
+  std::vector<GateRecord> gates;
+};
+
 // Filters for the read-only event mirror snapshot.
 struct EventQuery {
   int limit = 200;
@@ -59,8 +149,10 @@ class Store {
  public:
   static constexpr std::int64_t kOnlineThresholdMs = 15000;
   static constexpr std::size_t kMaxPendingDbOps = 1024;
+  static constexpr std::int64_t kMaxLeaseTtlMs = kMaxLedgerTtlMs;
 
-  Store(boost::asio::io_context* io, std::string db_path);
+  Store(boost::asio::io_context* io, std::string db_path,
+        std::int64_t gate_ttl_ms = kDefaultGateTtlMs);
   ~Store();
 
   Store(const Store&) = delete;
@@ -77,6 +169,8 @@ class Store {
   using SnapshotCompletion =
       std::function<void(common::Result<boost::json::value>)>;
   using BoolCompletion = std::function<void(common::Result<bool>)>;
+  template <typename T>
+  using ResultCompletion = std::function<void(common::Result<T>)>;
 
   void UpsertMachine(const protocol::Hello& hello,
                      common::Sha256Digest token_hash, Completion complete);
@@ -86,6 +180,37 @@ class Store {
       std::string machine_id, std::vector<protocol::IncomingEvent> events,
       std::function<void(boost::system::error_code, EventBatchResult)>
           complete);
+
+  // Coordination mutations. All transitions run as single-writer SQLite
+  // transactions and report stable error codes on business-rule failures.
+  void CreateTaskAsync(NewTask task, ResultCompletion<TaskRecord> complete);
+  void ClaimTaskAsync(std::string machine_id,
+                      protocol::TaskClaimRequest request,
+                      ResultCompletion<TaskRecord> complete);
+  void UpdateTaskStateAsync(std::string machine_id,
+                            protocol::TaskUpdateRequest request,
+                            ResultCompletion<TaskUpdateResult> complete);
+  void CancelTaskAsync(std::int64_t task_id,
+                       ResultCompletion<TaskCancelResult> complete);
+  void AcquireLeaseAsync(std::string machine_id,
+                         protocol::LeaseAcquireRequest request,
+                         ResultCompletion<LeaseRecord> complete);
+  void RenewLeaseAsync(std::string machine_id,
+                       protocol::LeaseRenewRequest request,
+                       ResultCompletion<LeaseRecord> complete);
+  void ReleaseLeaseAsync(std::string machine_id,
+                         protocol::LeaseReleaseRequest request,
+                         ResultCompletion<LeaseRecord> complete);
+  void RevokeLeaseAsync(std::int64_t lease_id,
+                        ResultCompletion<LeaseRecord> complete);
+  void ReleaseLeasesForMachineAsync(
+      std::string machine_id, ResultCompletion<LeaseReleaseResult> complete);
+  void RequestGateAsync(std::string machine_id, protocol::GateRequest request,
+                        ResultCompletion<GatePendingResult> complete);
+  void DecideGateAsync(std::int64_t gate_id, bool approve,
+                       ResultCompletion<GateDecisionResult> complete);
+  void ExpireLedgerAsync(std::int64_t now_ms,
+                         ResultCompletion<ExpireResult> complete);
 
   // Asynchronous read-only snapshots. Queries run on the database worker
   // thread and complete on the io_context.
@@ -130,6 +255,7 @@ class Store {
 
   boost::asio::io_context* io_;
   std::string db_path_;
+  std::int64_t gate_ttl_ms_;
   SqliteConnection writer_db_;
   std::unique_ptr<SqliteConnection> read_db_;
   std::mutex read_mutex_;

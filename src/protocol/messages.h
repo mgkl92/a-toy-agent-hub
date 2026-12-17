@@ -25,15 +25,32 @@ namespace message_type {
 inline constexpr std::string_view kHello = "hello";
 inline constexpr std::string_view kHeartbeat = "heartbeat";
 inline constexpr std::string_view kEvents = "events";
+inline constexpr std::string_view kTaskClaim = "task_claim";
+inline constexpr std::string_view kTaskUpdate = "task_update";
+inline constexpr std::string_view kLeaseAcquire = "lease_acquire";
+inline constexpr std::string_view kLeaseRenew = "lease_renew";
+inline constexpr std::string_view kLeaseRelease = "lease_release";
+inline constexpr std::string_view kGateRequest = "gate_request";
 
 // Hub -> worker.
 inline constexpr std::string_view kWelcome = "welcome";
 inline constexpr std::string_view kCursorAck = "cursor_ack";
 inline constexpr std::string_view kError = "error";
+inline constexpr std::string_view kTaskClaimed = "task_claimed";
+inline constexpr std::string_view kTaskUpdated = "task_updated";
+inline constexpr std::string_view kLeaseGranted = "lease_granted";
+inline constexpr std::string_view kLeaseRenewed = "lease_renewed";
+inline constexpr std::string_view kLeaseReleased = "lease_released";
+inline constexpr std::string_view kLeaseRevoked = "lease_revoked";
+inline constexpr std::string_view kGatePending = "gate_pending";
+inline constexpr std::string_view kGateDecision = "gate_decision";
 
 // Hub -> WebUI notifications.
 inline constexpr std::string_view kMachine = "machine";
 inline constexpr std::string_view kEvent = "event";
+inline constexpr std::string_view kTask = "task";
+inline constexpr std::string_view kLease = "lease";
+inline constexpr std::string_view kGate = "gate";
 
 }  // namespace message_type
 
@@ -74,6 +91,41 @@ struct ErrorFrame {
   std::string message;
 };
 
+struct TaskClaimRequest {
+  std::int64_t task_id = 0;
+  std::string session_id;
+};
+
+struct TaskUpdateRequest {
+  std::int64_t task_id = 0;
+  std::string state;
+  std::string session_id;
+};
+
+struct LeaseAcquireRequest {
+  std::string repo;
+  std::string path_glob;
+  std::int64_t task_id = 0;
+  std::int64_t ttl_ms = 0;
+  std::string session_id;
+};
+
+struct LeaseRenewRequest {
+  std::int64_t lease_id = 0;
+  std::int64_t ttl_ms = 0;
+};
+
+struct LeaseReleaseRequest {
+  std::int64_t lease_id = 0;
+};
+
+struct GateRequest {
+  std::int64_t task_id = 0;
+  std::string session_id;
+  boost::json::value operation;
+  std::string risk_reason;
+};
+
 // JSON text helpers. Parsing never throws; failures are returned as values.
 common::Result<boost::json::value> ParseJson(std::string_view text);
 std::string SerializeJson(const boost::json::value& value);
@@ -96,6 +148,18 @@ common::Result<std::string> GetCorrelationId(
 // Parses a worker message whose type discriminator has already been checked.
 common::Result<Hello> ParseHello(const boost::json::object& message);
 common::Result<EventBatch> ParseEventBatch(const boost::json::object& message);
+common::Result<TaskClaimRequest> ParseTaskClaim(
+    const boost::json::object& message);
+common::Result<TaskUpdateRequest> ParseTaskUpdate(
+    const boost::json::object& message);
+common::Result<LeaseAcquireRequest> ParseLeaseAcquire(
+    const boost::json::object& message);
+common::Result<LeaseRenewRequest> ParseLeaseRenew(
+    const boost::json::object& message);
+common::Result<LeaseReleaseRequest> ParseLeaseRelease(
+    const boost::json::object& message);
+common::Result<GateRequest> ParseGateRequest(
+    const boost::json::object& message);
 
 // Parses hub -> worker frames whose type discriminator has already been
 // checked.
@@ -118,6 +182,20 @@ std::string BuildCursorAck(std::string_view session_id,
                            std::string_view correlation_id = {});
 std::string BuildError(std::string_view code, std::string_view message,
                        std::string_view correlation_id = {});
+std::string BuildTaskClaimed(const boost::json::object& task,
+                             std::string_view correlation_id = {});
+std::string BuildTaskUpdated(const boost::json::object& task,
+                             std::string_view correlation_id = {});
+std::string BuildLeaseGranted(const boost::json::object& lease,
+                              std::string_view correlation_id = {});
+std::string BuildLeaseRenewed(const boost::json::object& lease,
+                              std::string_view correlation_id = {});
+std::string BuildLeaseReleased(const boost::json::object& lease,
+                               std::string_view correlation_id = {});
+std::string BuildLeaseRevoked(const boost::json::object& lease);
+std::string BuildGatePending(const boost::json::object& gate,
+                             std::string_view correlation_id = {});
+std::string BuildGateDecision(const boost::json::object& gate);
 
 // Builds serialized hub -> WebUI notification frames.
 std::string BuildMachineNotification(std::string_view machine_id);
@@ -126,6 +204,9 @@ std::string BuildEventNotification(std::string_view machine_id, std::int64_t id,
                                    std::string_view event_type,
                                    const boost::json::value& payload,
                                    std::int64_t received_at_ms);
+std::string BuildTaskNotification(std::int64_t task_id);
+std::string BuildLeaseNotification(std::int64_t lease_id);
+std::string BuildGateNotification(std::int64_t gate_id);
 
 }  // namespace agent_hub::protocol
 

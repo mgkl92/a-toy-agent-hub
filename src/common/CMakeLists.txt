@@ -2,6 +2,7 @@ add_library(agent_hub_common STATIC
   crypto.cc
   exception_hooks.cc
   logging.cc
+  path_glob.cc
 )
 
 target_include_directories(agent_hub_common PUBLIC ${PROJECT_SOURCE_DIR}/src)

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -18,6 +19,7 @@
 #include <boost/system/error_code.hpp>
 #include <glog/logging.h>
 
+#include "common/path_glob.h"
 #include "common/result.h"
 #include "common/time.h"
 
@@ -190,9 +192,11 @@ ErrorCode ExecOn(sqlite3* db, const char* sql) {
   return {};
 }
 
-SqliteStatement PrepareOn(sqlite3* db, const char* sql, ErrorCode* ec) {
+SqliteStatement PrepareOn(sqlite3* db, std::string_view sql,
+                          ErrorCode* ec) {
   sqlite3_stmt* stmt = nullptr;
-  const int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
+  const int rc = sqlite3_prepare_v2(
+      db, sql.data(), static_cast<int>(sql.size()), &stmt, nullptr);
   if (rc != SQLITE_OK) {
     if (ec != nullptr) {
       *ec = SqlError(rc);
@@ -218,6 +222,43 @@ bool CheckStep(int rc, int expected, ErrorCode* ec) {
     *ec = SqlError(rc);
   }
   return false;
+}
+
+constexpr char kLeaseColumns[] =
+    "id, repo, path_glob, holder_machine, holder_session, task_id, "
+    "granted_at_ms, expires_at_ms, state";
+
+std::string LeaseSelectSql(std::string_view tail) {
+  return "SELECT " + std::string(kLeaseColumns) + " " + std::string(tail);
+}
+
+std::string LeaseReturningSql(std::string_view head) {
+  return std::string(head) + " RETURNING " + kLeaseColumns + ";";
+}
+
+bool TransitionTaskState(sqlite3* db, std::int64_t task_id,
+                         std::string_view from_state,
+                         std::string_view to_state, std::int64_t now_ms,
+                         int* changes, ErrorCode* ec) {
+  SqliteStatement stmt = PrepareOn(
+      db,
+      "UPDATE tasks SET state = ?, updated_at_ms = ? "
+      "WHERE id = ? AND state = ?;",
+      ec);
+  if (!stmt) {
+    return false;
+  }
+  stmt.BindText(1, to_state);
+  stmt.BindInt64(2, now_ms);
+  stmt.BindInt64(3, task_id);
+  stmt.BindText(4, from_state);
+  if (!CheckStep(stmt.Step(), SQLITE_DONE, ec)) {
+    return false;
+  }
+  if (changes != nullptr) {
+    *changes = sqlite3_changes(db);
+  }
+  return true;
 }
 
 template <typename BindFn, typename RowFn>
@@ -277,10 +318,298 @@ std::string BuildFtsQuery(std::string_view text) {
   return query;
 }
 
+std::vector<std::string> ParseStringList(const std::string& text) {
+  std::vector<std::string> values;
+  const boost::json::value parsed = ParseStoredJson(text);
+  if (!parsed.is_array()) {
+    return values;
+  }
+  for (const boost::json::value& item : parsed.get_array()) {
+    if (item.is_string()) {
+      values.emplace_back(item.as_string());
+    }
+  }
+  return values;
+}
+
+boost::json::array StringsToJsonArray(const std::vector<std::string>& values) {
+  boost::json::array array;
+  for (const std::string& value : values) {
+    array.push_back(boost::json::value(std::string_view(value)));
+  }
+  return array;
+}
+
+std::string JoinStrings(const std::vector<std::string>& values) {
+  std::string out;
+  for (std::size_t i = 0; i < values.size(); ++i) {
+    if (i > 0) {
+      out += ", ";
+    }
+    out += values[i];
+  }
+  return out;
+}
+
+bool BeginTransaction(sqlite3* db, ErrorCode* ec) {
+  *ec = ExecOn(db, "BEGIN IMMEDIATE;");
+  return !*ec;
+}
+
+bool CommitTransaction(sqlite3* db, ErrorCode* ec) {
+  *ec = ExecOn(db, "COMMIT;");
+  return !*ec;
+}
+
+void RollbackTransaction(sqlite3* db) { ExecOn(db, "ROLLBACK;"); }
+
+template <typename T>
+common::Result<T> RollbackDbFailure(sqlite3* db, std::string message) {
+  RollbackTransaction(db);
+  return common::Result<T>::Failure(std::move(message));
+}
+
+template <typename T>
+common::Result<T> RollbackBusinessFailure(sqlite3* db, std::string code,
+                                          std::string message) {
+  RollbackTransaction(db);
+  return common::Result<T>::Failure(std::move(code), std::move(message));
+}
+
+TaskRecord ReadTaskRow(SqliteStatement& stmt) {
+  TaskRecord task;
+  task.id = stmt.ColumnInt64(0);
+  task.title = stmt.ColumnText(1);
+  task.goal = stmt.ColumnText(2);
+  task.repo = stmt.ColumnText(3);
+  task.base_ref = stmt.ColumnText(4);
+  task.branch = stmt.ColumnText(5);
+  task.required_capabilities = ParseStringList(stmt.ColumnText(6));
+  task.path_scope = ParseStringList(stmt.ColumnText(7));
+  task.state = stmt.ColumnText(8);
+  task.owner_machine = stmt.ColumnText(9);
+  task.owner_session = stmt.ColumnText(10);
+  task.created_at_ms = stmt.ColumnInt64(11);
+  task.updated_at_ms = stmt.ColumnInt64(12);
+  return task;
+}
+
+LeaseRecord ReadLeaseRow(SqliteStatement& stmt) {
+  LeaseRecord lease;
+  lease.id = stmt.ColumnInt64(0);
+  lease.repo = stmt.ColumnText(1);
+  lease.path_glob = stmt.ColumnText(2);
+  lease.holder_machine = stmt.ColumnText(3);
+  lease.holder_session = stmt.ColumnText(4);
+  lease.task_id = stmt.ColumnInt64(5);
+  lease.granted_at_ms = stmt.ColumnInt64(6);
+  lease.expires_at_ms = stmt.ColumnInt64(7);
+  lease.state = stmt.ColumnText(8);
+  return lease;
+}
+
+GateRecord ReadGateRow(SqliteStatement& stmt) {
+  GateRecord gate;
+  gate.id = stmt.ColumnInt64(0);
+  gate.task_id = stmt.ColumnInt64(1);
+  gate.machine_id = stmt.ColumnText(2);
+  gate.session_id = stmt.ColumnText(3);
+  gate.operation = ParseStoredJson(stmt.ColumnText(4));
+  gate.risk_reason = stmt.ColumnText(5);
+  gate.state = stmt.ColumnText(6);
+  gate.decided_by = stmt.ColumnText(7);
+  if (!stmt.IsNull(8)) {
+    gate.decided_at_ms = stmt.ColumnInt64(8);
+  }
+  gate.created_at_ms = stmt.ColumnInt64(9);
+  return gate;
+}
+
+bool LoadTaskById(sqlite3* db, std::int64_t task_id, TaskRecord* task,
+                  bool* found, ErrorCode* ec) {
+  SqliteStatement stmt = PrepareOn(
+      db,
+      "SELECT id, title, goal, repo, base_ref, branch, "
+      "required_capabilities_json, path_scope_json, state, owner_machine, "
+      "owner_session, created_at_ms, updated_at_ms FROM tasks WHERE id = ?;",
+      ec);
+  if (!stmt) {
+    return false;
+  }
+  stmt.BindInt64(1, task_id);
+  const int rc = stmt.Step();
+  if (rc == SQLITE_ROW) {
+    *task = ReadTaskRow(stmt);
+    *found = true;
+    return true;
+  }
+  if (rc == SQLITE_DONE) {
+    *found = false;
+    return true;
+  }
+  *ec = SqlError(rc);
+  return false;
+}
+
+bool LoadLeaseById(sqlite3* db, std::int64_t lease_id, LeaseRecord* lease,
+                   bool* found, ErrorCode* ec) {
+  SqliteStatement stmt = PrepareOn(
+      db, LeaseSelectSql("FROM leases WHERE id = ?;"), ec);
+  if (!stmt) {
+    return false;
+  }
+  stmt.BindInt64(1, lease_id);
+  const int rc = stmt.Step();
+  if (rc == SQLITE_ROW) {
+    *lease = ReadLeaseRow(stmt);
+    *found = true;
+    return true;
+  }
+  if (rc == SQLITE_DONE) {
+    *found = false;
+    return true;
+  }
+  *ec = SqlError(rc);
+  return false;
+}
+
+bool LoadGateById(sqlite3* db, std::int64_t gate_id, GateRecord* gate,
+                  bool* found, ErrorCode* ec) {
+  SqliteStatement stmt = PrepareOn(
+      db,
+      "SELECT id, task_id, machine_id, session_id, operation_json, "
+      "risk_reason, state, decided_by, decided_at_ms, created_at_ms "
+      "FROM gates WHERE id = ?;",
+      ec);
+  if (!stmt) {
+    return false;
+  }
+  stmt.BindInt64(1, gate_id);
+  const int rc = stmt.Step();
+  if (rc == SQLITE_ROW) {
+    *gate = ReadGateRow(stmt);
+    *found = true;
+    return true;
+  }
+  if (rc == SQLITE_DONE) {
+    *found = false;
+    return true;
+  }
+  *ec = SqlError(rc);
+  return false;
+}
+
+bool LoadMachineCapabilities(sqlite3* db, const std::string& machine_id,
+                             std::vector<std::string>* capabilities,
+                             bool* found, ErrorCode* ec) {
+  SqliteStatement stmt = PrepareOn(
+      db, "SELECT capabilities_json FROM machines WHERE machine_id = ?;",
+      ec);
+  if (!stmt) {
+    return false;
+  }
+  stmt.BindText(1, machine_id);
+  const int rc = stmt.Step();
+  if (rc == SQLITE_ROW) {
+    *capabilities = ParseStringList(stmt.ColumnText(0));
+    *found = true;
+    return true;
+  }
+  if (rc == SQLITE_DONE) {
+    *found = false;
+    return true;
+  }
+  *ec = SqlError(rc);
+  return false;
+}
+
+bool ReleaseActiveLeasesForTask(sqlite3* db, std::int64_t task_id,
+                                std::vector<LeaseRecord>* released,
+                                ErrorCode* ec) {
+  SqliteStatement stmt = PrepareOn(
+      db,
+      LeaseReturningSql(
+          "UPDATE leases SET state = 'released' WHERE task_id = ? AND "
+          "state = 'active'"),
+      ec);
+  if (!stmt) {
+    return false;
+  }
+  stmt.BindInt64(1, task_id);
+  int rc = SQLITE_OK;
+  while ((rc = stmt.Step()) == SQLITE_ROW) {
+    released->push_back(ReadLeaseRow(stmt));
+  }
+  if (rc != SQLITE_DONE) {
+    *ec = SqlError(rc);
+    return false;
+  }
+  return true;
+}
+
+bool IsTerminalTaskState(std::string_view state) {
+  return state == "done" || state == "failed" || state == "cancelled";
+}
+
 }  // namespace
 
-Store::Store(boost::asio::io_context* io, std::string db_path)
-    : io_(io), db_path_(std::move(db_path)) {}
+boost::json::object TaskToJson(const TaskRecord& task) {
+  boost::json::object object;
+  object["id"] = task.id;
+  object["title"] = task.title;
+  object["goal"] = task.goal;
+  object["repo"] = task.repo;
+  object["base_ref"] = task.base_ref;
+  object["branch"] = task.branch;
+  object["required_capabilities"] =
+      StringsToJsonArray(task.required_capabilities);
+  object["path_scope"] = StringsToJsonArray(task.path_scope);
+  object["state"] = task.state;
+  object["owner_machine"] = task.owner_machine;
+  object["owner_session"] = task.owner_session;
+  object["created_at_ms"] = task.created_at_ms;
+  object["updated_at_ms"] = task.updated_at_ms;
+  return object;
+}
+
+boost::json::object LeaseToJson(const LeaseRecord& lease) {
+  boost::json::object object;
+  object["id"] = lease.id;
+  object["repo"] = lease.repo;
+  object["path_glob"] = lease.path_glob;
+  object["holder_machine"] = lease.holder_machine;
+  object["holder_session"] = lease.holder_session;
+  object["task_id"] = lease.task_id;
+  object["granted_at_ms"] = lease.granted_at_ms;
+  object["expires_at_ms"] = lease.expires_at_ms;
+  object["state"] = lease.state;
+  return object;
+}
+
+boost::json::object GateToJson(const GateRecord& gate) {
+  boost::json::object object;
+  object["id"] = gate.id;
+  object["task_id"] = gate.task_id;
+  object["machine_id"] = gate.machine_id;
+  object["session_id"] = gate.session_id;
+  object["operation"] = gate.operation;
+  object["risk_reason"] = gate.risk_reason;
+  object["state"] = gate.state;
+  object["decided_by"] = gate.decided_by;
+  if (gate.decided_at_ms.has_value()) {
+    object["decided_at_ms"] = *gate.decided_at_ms;
+  } else {
+    object["decided_at_ms"] = nullptr;
+  }
+  object["created_at_ms"] = gate.created_at_ms;
+  return object;
+}
+
+Store::Store(boost::asio::io_context* io, std::string db_path,
+             std::int64_t gate_ttl_ms)
+    : io_(io),
+      db_path_(std::move(db_path)),
+      gate_ttl_ms_(gate_ttl_ms) {}
 
 Store::~Store() { Close(); }
 
@@ -864,9 +1193,7 @@ void Store::SnapshotLeasesAsync(SnapshotCompletion complete) {
       [](SqliteConnection* db) {
         return QueryRows(
             db,
-            "SELECT id, repo, path_glob, holder_machine, holder_session, "
-            "task_id, granted_at_ms, expires_at_ms, state FROM leases "
-            "ORDER BY id DESC;",
+            LeaseSelectSql("FROM leases ORDER BY id DESC;"),
             [](SqliteStatement&) {},
             [](SqliteStatement& stmt) -> boost::json::value {
               boost::json::object object;
@@ -935,6 +1262,988 @@ void Store::SnapshotCheckpointsAsync(SnapshotCompletion complete) {
               object["created_at_ms"] = stmt.ColumnInt64(5);
               return boost::json::value(std::move(object));
             });
+      },
+      std::move(complete));
+}
+
+void Store::CreateTaskAsync(NewTask task,
+                            ResultCompletion<TaskRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<TaskRecord>(
+      [task = std::move(task), now_ms](sqlite3* db) mutable {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<TaskRecord>::Failure(ec.message());
+        }
+        const std::string capabilities_json = protocol::SerializeJson(
+            boost::json::value(StringsToJsonArray(task.required_capabilities)));
+        const std::string path_scope_json = protocol::SerializeJson(
+            boost::json::value(StringsToJsonArray(task.path_scope)));
+        SqliteStatement stmt = PrepareOn(
+            db,
+            "INSERT INTO tasks (title, goal, repo, base_ref, "
+            "required_capabilities_json, path_scope_json, state, "
+            "created_at_ms, updated_at_ms) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?);",
+            &ec);
+        if (!stmt) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        stmt.BindText(1, task.title);
+        stmt.BindText(2, task.goal);
+        stmt.BindText(3, task.repo);
+        stmt.BindText(4, task.base_ref);
+        stmt.BindText(5, capabilities_json);
+        stmt.BindText(6, path_scope_json);
+        stmt.BindInt64(7, now_ms);
+        stmt.BindInt64(8, now_ms);
+        if (!CheckStep(stmt.Step(), SQLITE_DONE, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        const std::int64_t task_id = sqlite3_last_insert_rowid(db);
+        TaskRecord created;
+        bool found = false;
+        if (!LoadTaskById(db, task_id, &created, &found, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackDbFailure<TaskRecord>(db, "inserted task not found");
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        return common::Result<TaskRecord>::Success(std::move(created));
+      },
+      std::move(complete));
+}
+
+void Store::ClaimTaskAsync(std::string machine_id,
+                           protocol::TaskClaimRequest request,
+                           ResultCompletion<TaskRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<TaskRecord>(
+      [machine_id = std::move(machine_id), request = std::move(request),
+       now_ms](sqlite3* db) mutable {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<TaskRecord>::Failure(ec.message());
+        }
+        TaskRecord task;
+        bool found = false;
+        if (!LoadTaskById(db, request.task_id, &task, &found, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<TaskRecord>(db, "task_not_found",
+                                                     "task not found");
+        }
+        if (task.state != "pending") {
+          if (task.state == "claimed" || task.state == "running" ||
+              task.state == "waiting_gate") {
+            return RollbackBusinessFailure<TaskRecord>(
+                db, "task_conflict", "task is already claimed");
+          }
+          return RollbackBusinessFailure<TaskRecord>(
+              db, "invalid_state", "task is " + task.state);
+        }
+
+        std::vector<std::string> machine_capabilities;
+        bool machine_found = false;
+        if (!LoadMachineCapabilities(db, machine_id, &machine_capabilities,
+                                     &machine_found, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        if (!machine_found) {
+          return RollbackBusinessFailure<TaskRecord>(
+              db, "not_registered", "machine is not registered");
+        }
+        std::vector<std::string> missing;
+        for (const std::string& required : task.required_capabilities) {
+          if (std::find(machine_capabilities.begin(),
+                        machine_capabilities.end(),
+                        required) == machine_capabilities.end()) {
+            missing.push_back(required);
+          }
+        }
+        if (!missing.empty()) {
+          return RollbackBusinessFailure<TaskRecord>(
+              db, "capability_missing",
+              "worker lacks required capabilities: " + JoinStrings(missing));
+        }
+
+        {
+          SqliteStatement leases_stmt = PrepareOn(
+              db,
+              LeaseSelectSql(
+                  "FROM leases WHERE holder_machine = ? AND repo = ? "
+                  "AND state = 'active' AND expires_at_ms > ?;"),
+              &ec);
+          if (!leases_stmt) {
+            return RollbackDbFailure<TaskRecord>(db, ec.message());
+          }
+          leases_stmt.BindText(1, machine_id);
+          leases_stmt.BindText(2, task.repo);
+          leases_stmt.BindInt64(3, now_ms);
+          int rc = SQLITE_OK;
+          while ((rc = leases_stmt.Step()) == SQLITE_ROW) {
+            const LeaseRecord lease = ReadLeaseRow(leases_stmt);
+            for (const std::string& scope : task.path_scope) {
+              if (common::PathGlobsOverlap(scope, lease.path_glob)) {
+                return RollbackBusinessFailure<TaskRecord>(
+                    db, "lease_conflict",
+                    "worker holds conflicting lease " +
+                        std::to_string(lease.id) + " for " +
+                        lease.path_glob);
+              }
+            }
+          }
+          if (rc != SQLITE_DONE) {
+            ec = SqlError(rc);
+            return RollbackDbFailure<TaskRecord>(db, ec.message());
+          }
+        }
+
+        const std::string branch =
+            "agent/" + machine_id + "-" + std::to_string(task.id);
+        SqliteStatement update_stmt = PrepareOn(
+            db,
+            "UPDATE tasks SET state = 'claimed', owner_machine = ?, "
+            "owner_session = ?, branch = ?, updated_at_ms = ? "
+            "WHERE id = ? AND state = 'pending';",
+            &ec);
+        if (!update_stmt) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        update_stmt.BindText(1, machine_id);
+        update_stmt.BindText(2, request.session_id);
+        update_stmt.BindText(3, branch);
+        update_stmt.BindInt64(4, now_ms);
+        update_stmt.BindInt64(5, task.id);
+        if (!CheckStep(update_stmt.Step(), SQLITE_DONE, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        if (sqlite3_changes(db) != 1) {
+          return RollbackBusinessFailure<TaskRecord>(
+              db, "task_conflict", "task was claimed concurrently");
+        }
+        TaskRecord claimed;
+        if (!LoadTaskById(db, task.id, &claimed, &found, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackDbFailure<TaskRecord>(db, "claimed task not found");
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        return common::Result<TaskRecord>::Success(std::move(claimed));
+      },
+      std::move(complete));
+}
+
+void Store::UpdateTaskStateAsync(
+    std::string machine_id, protocol::TaskUpdateRequest request,
+    ResultCompletion<TaskUpdateResult> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<TaskUpdateResult>(
+      [machine_id = std::move(machine_id), request = std::move(request),
+       now_ms](sqlite3* db) mutable {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<TaskUpdateResult>::Failure(ec.message());
+        }
+        TaskRecord task;
+        bool found = false;
+        if (!LoadTaskById(db, request.task_id, &task, &found, &ec)) {
+          return RollbackDbFailure<TaskUpdateResult>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<TaskUpdateResult>(
+              db, "task_not_found", "task not found");
+        }
+        if (task.owner_machine != machine_id) {
+          return RollbackBusinessFailure<TaskUpdateResult>(
+              db, "task_not_owned", "task is owned by another machine");
+        }
+
+        if (request.state == "running") {
+          if (task.state != "claimed") {
+            return RollbackBusinessFailure<TaskUpdateResult>(
+                db, "invalid_state",
+                "cannot transition task from " + task.state + " to running");
+          }
+          const std::string owner_session =
+              request.session_id.empty() ? task.owner_session
+                                         : request.session_id;
+          SqliteStatement stmt = PrepareOn(
+              db,
+              "UPDATE tasks SET state = 'running', owner_session = ?, "
+              "updated_at_ms = ? WHERE id = ? AND state = 'claimed';",
+              &ec);
+          if (!stmt) {
+            return RollbackDbFailure<TaskUpdateResult>(db, ec.message());
+          }
+          stmt.BindText(1, owner_session);
+          stmt.BindInt64(2, now_ms);
+          stmt.BindInt64(3, task.id);
+          if (!CheckStep(stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<TaskUpdateResult>(db, ec.message());
+          }
+          if (sqlite3_changes(db) != 1) {
+            return RollbackBusinessFailure<TaskUpdateResult>(
+                db, "invalid_state", "task state changed");
+          }
+          TaskRecord updated;
+          if (!LoadTaskById(db, task.id, &updated, &found, &ec)) {
+            return RollbackDbFailure<TaskUpdateResult>(db, ec.message());
+          }
+          if (!found) {
+            return RollbackDbFailure<TaskUpdateResult>(
+                db, "updated task not found");
+          }
+          if (!CommitTransaction(db, &ec)) {
+            return RollbackDbFailure<TaskUpdateResult>(db, ec.message());
+          }
+          TaskUpdateResult result;
+          result.task = std::move(updated);
+          return common::Result<TaskUpdateResult>::Success(std::move(result));
+        }
+
+        if (request.state != "done" && request.state != "failed") {
+          return RollbackBusinessFailure<TaskUpdateResult>(
+              db, "invalid_state",
+              "unsupported task state: " + request.state);
+        }
+        const bool allowed =
+            (request.state == "done" && task.state == "running") ||
+            (request.state == "failed" &&
+             (task.state == "claimed" || task.state == "running"));
+        if (!allowed) {
+          return RollbackBusinessFailure<TaskUpdateResult>(
+              db, "invalid_state",
+              "cannot transition task from " + task.state + " to " +
+                  request.state);
+        }
+        int changes = 0;
+        if (!TransitionTaskState(db, task.id, task.state, request.state,
+                                 now_ms, &changes, &ec)) {
+          return RollbackDbFailure<TaskUpdateResult>(db, ec.message());
+        }
+        if (changes != 1) {
+          return RollbackBusinessFailure<TaskUpdateResult>(
+              db, "invalid_state", "task state changed");
+        }
+        TaskUpdateResult result;
+        if (!ReleaseActiveLeasesForTask(db, task.id, &result.released_leases,
+                                        &ec)) {
+          return RollbackDbFailure<TaskUpdateResult>(db, ec.message());
+        }
+        if (!LoadTaskById(db, task.id, &result.task, &found, &ec)) {
+          return RollbackDbFailure<TaskUpdateResult>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackDbFailure<TaskUpdateResult>(db,
+                                                     "updated task not found");
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<TaskUpdateResult>(db, ec.message());
+        }
+        return common::Result<TaskUpdateResult>::Success(std::move(result));
+      },
+      std::move(complete));
+}
+
+void Store::CancelTaskAsync(std::int64_t task_id,
+                            ResultCompletion<TaskCancelResult> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<TaskCancelResult>(
+      [task_id, now_ms](sqlite3* db) {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<TaskCancelResult>::Failure(ec.message());
+        }
+        TaskRecord task;
+        bool found = false;
+        if (!LoadTaskById(db, task_id, &task, &found, &ec)) {
+          return RollbackDbFailure<TaskCancelResult>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<TaskCancelResult>(
+              db, "task_not_found", "task not found");
+        }
+        if (IsTerminalTaskState(task.state)) {
+          return RollbackBusinessFailure<TaskCancelResult>(
+              db, "invalid_state", "task is already " + task.state);
+        }
+        SqliteStatement update_stmt = PrepareOn(
+            db,
+            "UPDATE tasks SET state = 'cancelled', updated_at_ms = ? "
+            "WHERE id = ?;",
+            &ec);
+        if (!update_stmt) {
+          return RollbackDbFailure<TaskCancelResult>(db, ec.message());
+        }
+        update_stmt.BindInt64(1, now_ms);
+        update_stmt.BindInt64(2, task_id);
+        if (!CheckStep(update_stmt.Step(), SQLITE_DONE, &ec)) {
+          return RollbackDbFailure<TaskCancelResult>(db, ec.message());
+        }
+        if (sqlite3_changes(db) != 1) {
+          return RollbackBusinessFailure<TaskCancelResult>(
+              db, "invalid_state", "task state changed");
+        }
+        TaskCancelResult result;
+        if (!ReleaseActiveLeasesForTask(db, task_id, &result.released_leases,
+                                        &ec)) {
+          return RollbackDbFailure<TaskCancelResult>(db, ec.message());
+        }
+        {
+          SqliteStatement gates_stmt = PrepareOn(
+              db,
+              "UPDATE gates SET state = 'denied', decided_by = "
+              "'task_cancelled', decided_at_ms = ? WHERE task_id = ? AND "
+              "state = 'pending' RETURNING id, task_id, machine_id, "
+              "session_id, operation_json, risk_reason, state, decided_by, "
+              "decided_at_ms, created_at_ms;",
+              &ec);
+          if (!gates_stmt) {
+            return RollbackDbFailure<TaskCancelResult>(db, ec.message());
+          }
+          gates_stmt.BindInt64(1, now_ms);
+          gates_stmt.BindInt64(2, task_id);
+          int rc = SQLITE_OK;
+          while ((rc = gates_stmt.Step()) == SQLITE_ROW) {
+            result.denied_gates.push_back(ReadGateRow(gates_stmt));
+          }
+          if (rc != SQLITE_DONE) {
+            ec = SqlError(rc);
+            return RollbackDbFailure<TaskCancelResult>(db, ec.message());
+          }
+        }
+        if (!LoadTaskById(db, task_id, &result.task, &found, &ec)) {
+          return RollbackDbFailure<TaskCancelResult>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackDbFailure<TaskCancelResult>(
+              db, "cancelled task not found");
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<TaskCancelResult>(db, ec.message());
+        }
+        return common::Result<TaskCancelResult>::Success(std::move(result));
+      },
+      std::move(complete));
+}
+
+void Store::AcquireLeaseAsync(std::string machine_id,
+                              protocol::LeaseAcquireRequest request,
+                              ResultCompletion<LeaseRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<LeaseRecord>(
+      [machine_id = std::move(machine_id), request = std::move(request),
+       now_ms](sqlite3* db) mutable {
+        if (request.ttl_ms < 1 || request.ttl_ms > kMaxLeaseTtlMs) {
+          return common::Result<LeaseRecord>::Failure("invalid_lease",
+                                                      "ttl_ms out of range");
+        }
+        std::string glob_error;
+        if (!common::ValidatePathGlob(request.path_glob, &glob_error)) {
+          return common::Result<LeaseRecord>::Failure("invalid_path_glob",
+                                                      glob_error);
+        }
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<LeaseRecord>::Failure(ec.message());
+        }
+        TaskRecord task;
+        bool found = false;
+        if (!LoadTaskById(db, request.task_id, &task, &found, &ec)) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<LeaseRecord>(db, "task_not_found",
+                                                      "task not found");
+        }
+        if (task.owner_machine != machine_id) {
+          return RollbackBusinessFailure<LeaseRecord>(
+              db, "task_not_owned", "task is owned by another machine");
+        }
+        if (task.state != "claimed" && task.state != "running") {
+          return RollbackBusinessFailure<LeaseRecord>(
+              db, "invalid_state", "task is " + task.state);
+        }
+        if (task.repo != request.repo) {
+          return RollbackBusinessFailure<LeaseRecord>(
+              db, "invalid_lease", "lease repo does not match task repo");
+        }
+        {
+          SqliteStatement leases_stmt = PrepareOn(
+              db,
+              LeaseSelectSql(
+                  "FROM leases WHERE repo = ? AND state = 'active' "
+                  "AND expires_at_ms > ?;"),
+              &ec);
+          if (!leases_stmt) {
+            return RollbackDbFailure<LeaseRecord>(db, ec.message());
+          }
+          leases_stmt.BindText(1, request.repo);
+          leases_stmt.BindInt64(2, now_ms);
+          int rc = SQLITE_OK;
+          while ((rc = leases_stmt.Step()) == SQLITE_ROW) {
+            const LeaseRecord lease = ReadLeaseRow(leases_stmt);
+            if (common::PathGlobsOverlap(lease.path_glob,
+                                         request.path_glob)) {
+              return RollbackBusinessFailure<LeaseRecord>(
+                  db, "lease_conflict",
+                  "path glob overlaps lease " + std::to_string(lease.id) +
+                      " for " + lease.path_glob);
+            }
+          }
+          if (rc != SQLITE_DONE) {
+            ec = SqlError(rc);
+            return RollbackDbFailure<LeaseRecord>(db, ec.message());
+          }
+        }
+        const std::string holder_session =
+            request.session_id.empty() ? task.owner_session
+                                       : request.session_id;
+        SqliteStatement insert_stmt = PrepareOn(
+            db,
+            "INSERT INTO leases (repo, path_glob, holder_machine, "
+            "holder_session, task_id, granted_at_ms, expires_at_ms, state) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'active');",
+            &ec);
+        if (!insert_stmt) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        insert_stmt.BindText(1, request.repo);
+        insert_stmt.BindText(2, request.path_glob);
+        insert_stmt.BindText(3, machine_id);
+        insert_stmt.BindText(4, holder_session);
+        insert_stmt.BindInt64(5, task.id);
+        insert_stmt.BindInt64(6, now_ms);
+        insert_stmt.BindInt64(7, now_ms + request.ttl_ms);
+        if (!CheckStep(insert_stmt.Step(), SQLITE_DONE, &ec)) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        const std::int64_t lease_id = sqlite3_last_insert_rowid(db);
+        LeaseRecord lease;
+        if (!LoadLeaseById(db, lease_id, &lease, &found, &ec)) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackDbFailure<LeaseRecord>(db,
+                                                "inserted lease not found");
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        return common::Result<LeaseRecord>::Success(std::move(lease));
+      },
+      std::move(complete));
+}
+
+void Store::RenewLeaseAsync(std::string machine_id,
+                            protocol::LeaseRenewRequest request,
+                            ResultCompletion<LeaseRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<LeaseRecord>(
+      [machine_id = std::move(machine_id), request = std::move(request),
+       now_ms](sqlite3* db) mutable {
+        if (request.ttl_ms < 1 || request.ttl_ms > kMaxLeaseTtlMs) {
+          return common::Result<LeaseRecord>::Failure("invalid_lease",
+                                                      "ttl_ms out of range");
+        }
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<LeaseRecord>::Failure(ec.message());
+        }
+        LeaseRecord lease;
+        bool found = false;
+        if (!LoadLeaseById(db, request.lease_id, &lease, &found, &ec)) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<LeaseRecord>(db,
+                                                      "lease_not_found",
+                                                      "lease not found");
+        }
+        if (lease.holder_machine != machine_id) {
+          return RollbackBusinessFailure<LeaseRecord>(
+              db, "lease_not_held", "lease is held by another machine");
+        }
+        if (lease.state != "active" || lease.expires_at_ms <= now_ms) {
+          return RollbackBusinessFailure<LeaseRecord>(
+              db, "lease_not_held", "lease is no longer active");
+        }
+        SqliteStatement stmt = PrepareOn(
+            db,
+            "UPDATE leases SET expires_at_ms = ? WHERE id = ? AND "
+            "state = 'active';",
+            &ec);
+        if (!stmt) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        stmt.BindInt64(1, now_ms + request.ttl_ms);
+        stmt.BindInt64(2, lease.id);
+        if (!CheckStep(stmt.Step(), SQLITE_DONE, &ec)) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        if (sqlite3_changes(db) != 1) {
+          return RollbackBusinessFailure<LeaseRecord>(
+              db, "lease_not_held", "lease is no longer active");
+        }
+        if (!LoadLeaseById(db, lease.id, &lease, &found, &ec)) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackDbFailure<LeaseRecord>(db, "renewed lease not found");
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        return common::Result<LeaseRecord>::Success(std::move(lease));
+      },
+      std::move(complete));
+}
+
+void Store::ReleaseLeaseAsync(std::string machine_id,
+                              protocol::LeaseReleaseRequest request,
+                              ResultCompletion<LeaseRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<LeaseRecord>(
+      [machine_id = std::move(machine_id), request = std::move(request),
+       now_ms](sqlite3* db) mutable {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<LeaseRecord>::Failure(ec.message());
+        }
+        LeaseRecord lease;
+        bool found = false;
+        if (!LoadLeaseById(db, request.lease_id, &lease, &found, &ec)) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<LeaseRecord>(db,
+                                                      "lease_not_found",
+                                                      "lease not found");
+        }
+        if (lease.holder_machine != machine_id) {
+          return RollbackBusinessFailure<LeaseRecord>(
+              db, "lease_not_held", "lease is held by another machine");
+        }
+        if (lease.state != "active" || lease.expires_at_ms <= now_ms) {
+          return RollbackBusinessFailure<LeaseRecord>(
+              db, "lease_not_held", "lease is no longer active");
+        }
+        SqliteStatement stmt = PrepareOn(
+            db,
+            "UPDATE leases SET state = 'released' WHERE id = ? AND "
+            "state = 'active';",
+            &ec);
+        if (!stmt) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        stmt.BindInt64(1, lease.id);
+        if (!CheckStep(stmt.Step(), SQLITE_DONE, &ec)) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        if (sqlite3_changes(db) != 1) {
+          return RollbackBusinessFailure<LeaseRecord>(
+              db, "lease_not_held", "lease is no longer active");
+        }
+        if (!LoadLeaseById(db, lease.id, &lease, &found, &ec)) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackDbFailure<LeaseRecord>(db,
+                                                "released lease not found");
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        return common::Result<LeaseRecord>::Success(std::move(lease));
+      },
+      std::move(complete));
+}
+
+void Store::RevokeLeaseAsync(std::int64_t lease_id,
+                             ResultCompletion<LeaseRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<LeaseRecord>(
+      [lease_id, now_ms](sqlite3* db) {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<LeaseRecord>::Failure(ec.message());
+        }
+        LeaseRecord lease;
+        bool found = false;
+        if (!LoadLeaseById(db, lease_id, &lease, &found, &ec)) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<LeaseRecord>(
+              db, "lease_not_found", "lease not found");
+        }
+        if (lease.state != "active") {
+          return RollbackBusinessFailure<LeaseRecord>(
+              db, "invalid_state", "lease is already " + lease.state);
+        }
+        const char* next_state =
+            lease.expires_at_ms <= now_ms ? "expired" : "revoked";
+        SqliteStatement stmt = PrepareOn(
+            db,
+            "UPDATE leases SET state = ? WHERE id = ? AND state = 'active';",
+            &ec);
+        if (!stmt) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        stmt.BindText(1, next_state);
+        stmt.BindInt64(2, lease_id);
+        if (!CheckStep(stmt.Step(), SQLITE_DONE, &ec)) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        if (sqlite3_changes(db) != 1) {
+          return RollbackBusinessFailure<LeaseRecord>(
+              db, "invalid_state", "lease state changed");
+        }
+        if (!LoadLeaseById(db, lease_id, &lease, &found, &ec)) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackDbFailure<LeaseRecord>(db,
+                                                "updated lease not found");
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<LeaseRecord>(db, ec.message());
+        }
+        return common::Result<LeaseRecord>::Success(std::move(lease));
+      },
+      std::move(complete));
+}
+
+void Store::ReleaseLeasesForMachineAsync(
+    std::string machine_id,
+    ResultCompletion<LeaseReleaseResult> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<LeaseReleaseResult>(
+      [machine_id = std::move(machine_id), now_ms](sqlite3* db) {
+        ErrorCode ec;
+        SqliteStatement stmt = PrepareOn(
+            db,
+            LeaseReturningSql(
+                "UPDATE leases SET state = 'released' "
+                "WHERE holder_machine = ? AND state = 'active' "
+                "AND expires_at_ms > ?"),
+            &ec);
+        if (!stmt) {
+          return common::Result<LeaseReleaseResult>::Failure(ec.message());
+        }
+        stmt.BindText(1, machine_id);
+        stmt.BindInt64(2, now_ms);
+        LeaseReleaseResult result;
+        int rc = SQLITE_OK;
+        while ((rc = stmt.Step()) == SQLITE_ROW) {
+          result.released_leases.push_back(ReadLeaseRow(stmt));
+        }
+        if (rc != SQLITE_DONE) {
+          return common::Result<LeaseReleaseResult>::Failure(
+              SqlError(rc).message());
+        }
+        return common::Result<LeaseReleaseResult>::Success(std::move(result));
+      },
+      std::move(complete));
+}
+
+void Store::RequestGateAsync(std::string machine_id,
+                             protocol::GateRequest request,
+                             ResultCompletion<GatePendingResult> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<GatePendingResult>(
+      [machine_id = std::move(machine_id), request = std::move(request),
+       now_ms](sqlite3* db) mutable {
+        if (request.risk_reason.empty()) {
+          return common::Result<GatePendingResult>::Failure(
+              "invalid_gate", "risk_reason must not be empty");
+        }
+        if (!request.operation.is_object()) {
+          return common::Result<GatePendingResult>::Failure(
+              "invalid_gate", "operation must be a JSON object");
+        }
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<GatePendingResult>::Failure(ec.message());
+        }
+        TaskRecord task;
+        bool found = false;
+        if (!LoadTaskById(db, request.task_id, &task, &found, &ec)) {
+          return RollbackDbFailure<GatePendingResult>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<GatePendingResult>(
+              db, "task_not_found", "task not found");
+        }
+        if (task.owner_machine != machine_id) {
+          return RollbackBusinessFailure<GatePendingResult>(
+              db, "task_not_owned", "task is owned by another machine");
+        }
+        if (task.state != "running") {
+          return RollbackBusinessFailure<GatePendingResult>(
+              db, "invalid_state", "task is " + task.state);
+        }
+        const std::string session_id = request.session_id.empty()
+                                           ? task.owner_session
+                                           : request.session_id;
+        const std::string operation_json =
+            protocol::SerializeJson(request.operation);
+        SqliteStatement insert_stmt = PrepareOn(
+            db,
+            "INSERT INTO gates (task_id, machine_id, session_id, "
+            "operation_json, risk_reason, state, created_at_ms) "
+            "VALUES (?, ?, ?, ?, ?, 'pending', ?);",
+            &ec);
+        if (!insert_stmt) {
+          return RollbackDbFailure<GatePendingResult>(db, ec.message());
+        }
+        insert_stmt.BindInt64(1, task.id);
+        insert_stmt.BindText(2, machine_id);
+        insert_stmt.BindText(3, session_id);
+        insert_stmt.BindText(4, operation_json);
+        insert_stmt.BindText(5, request.risk_reason);
+        insert_stmt.BindInt64(6, now_ms);
+        if (!CheckStep(insert_stmt.Step(), SQLITE_DONE, &ec)) {
+          return RollbackDbFailure<GatePendingResult>(db, ec.message());
+        }
+        const std::int64_t gate_id = sqlite3_last_insert_rowid(db);
+        SqliteStatement update_stmt = PrepareOn(
+            db,
+            "UPDATE tasks SET state = 'waiting_gate', updated_at_ms = ? "
+            "WHERE id = ? AND state = 'running';",
+            &ec);
+        if (!update_stmt) {
+          return RollbackDbFailure<GatePendingResult>(db, ec.message());
+        }
+        update_stmt.BindInt64(1, now_ms);
+        update_stmt.BindInt64(2, task.id);
+        if (!CheckStep(update_stmt.Step(), SQLITE_DONE, &ec)) {
+          return RollbackDbFailure<GatePendingResult>(db, ec.message());
+        }
+        if (sqlite3_changes(db) != 1) {
+          return RollbackBusinessFailure<GatePendingResult>(
+              db, "invalid_state", "task state changed");
+        }
+        GatePendingResult result;
+        if (!LoadGateById(db, gate_id, &result.gate, &found, &ec)) {
+          return RollbackDbFailure<GatePendingResult>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackDbFailure<GatePendingResult>(
+              db, "inserted gate not found");
+        }
+        if (!LoadTaskById(db, task.id, &result.task, &found, &ec)) {
+          return RollbackDbFailure<GatePendingResult>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackDbFailure<GatePendingResult>(db,
+                                                      "updated task not found");
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<GatePendingResult>(db, ec.message());
+        }
+        return common::Result<GatePendingResult>::Success(std::move(result));
+      },
+      std::move(complete));
+}
+
+void Store::DecideGateAsync(std::int64_t gate_id, bool approve,
+                            ResultCompletion<GateDecisionResult> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<GateDecisionResult>(
+      [this, gate_id, approve, now_ms](sqlite3* db) {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<GateDecisionResult>::Failure(ec.message());
+        }
+        GateRecord gate;
+        bool found = false;
+        if (!LoadGateById(db, gate_id, &gate, &found, &ec)) {
+          return RollbackDbFailure<GateDecisionResult>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<GateDecisionResult>(
+              db, "gate_not_found", "gate not found");
+        }
+        if (gate.state != "pending") {
+          return RollbackBusinessFailure<GateDecisionResult>(
+              db, "invalid_state", "gate is already " + gate.state);
+        }
+        if (now_ms >= gate.created_at_ms &&
+            now_ms - gate.created_at_ms >= gate_ttl_ms_) {
+          return RollbackBusinessFailure<GateDecisionResult>(
+              db, "gate_expired", "gate has expired");
+        }
+        TaskRecord task;
+        if (!LoadTaskById(db, gate.task_id, &task, &found, &ec)) {
+          return RollbackDbFailure<GateDecisionResult>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<GateDecisionResult>(
+              db, "task_not_found", "task not found");
+        }
+        if (task.state != "waiting_gate") {
+          return RollbackBusinessFailure<GateDecisionResult>(
+              db, "invalid_state", "task is not waiting for a gate");
+        }
+        const char* gate_state = approve ? "approved" : "denied";
+        SqliteStatement gate_stmt = PrepareOn(
+            db,
+            "UPDATE gates SET state = ?, decided_by = 'operator', "
+            "decided_at_ms = ? WHERE id = ? AND state = 'pending';",
+            &ec);
+        if (!gate_stmt) {
+          return RollbackDbFailure<GateDecisionResult>(db, ec.message());
+        }
+        gate_stmt.BindText(1, gate_state);
+        gate_stmt.BindInt64(2, now_ms);
+        gate_stmt.BindInt64(3, gate_id);
+        if (!CheckStep(gate_stmt.Step(), SQLITE_DONE, &ec)) {
+          return RollbackDbFailure<GateDecisionResult>(db, ec.message());
+        }
+        if (sqlite3_changes(db) != 1) {
+          return RollbackBusinessFailure<GateDecisionResult>(
+              db, "invalid_state", "gate state changed");
+        }
+        GateDecisionResult result;
+        int changes = 0;
+        if (!TransitionTaskState(db, task.id, "waiting_gate",
+                                 approve ? "running" : "failed", now_ms,
+                                 &changes, &ec)) {
+          return RollbackDbFailure<GateDecisionResult>(db, ec.message());
+        }
+        if (changes != 1) {
+          return RollbackBusinessFailure<GateDecisionResult>(
+              db, "invalid_state", "task state changed");
+        }
+        if (!approve &&
+            !ReleaseActiveLeasesForTask(db, task.id,
+                                        &result.released_leases, &ec)) {
+          return RollbackDbFailure<GateDecisionResult>(db, ec.message());
+        }
+        if (!LoadGateById(db, gate_id, &result.gate, &found, &ec)) {
+          return RollbackDbFailure<GateDecisionResult>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackDbFailure<GateDecisionResult>(
+              db, "decided gate not found");
+        }
+        if (!LoadTaskById(db, task.id, &result.task, &found, &ec)) {
+          return RollbackDbFailure<GateDecisionResult>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackDbFailure<GateDecisionResult>(
+              db, "updated task not found");
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<GateDecisionResult>(db, ec.message());
+        }
+        return common::Result<GateDecisionResult>::Success(std::move(result));
+      },
+      std::move(complete));
+}
+
+void Store::ExpireLedgerAsync(std::int64_t now_ms,
+                              ResultCompletion<ExpireResult> complete) {
+  SubmitDb<ExpireResult>(
+      [this, now_ms](sqlite3* db) {
+        ErrorCode ec;
+        {
+          SqliteStatement due_stmt = PrepareOn(
+              db,
+              "SELECT EXISTS(SELECT 1 FROM leases WHERE state = 'active' "
+              "AND expires_at_ms <= ?) OR EXISTS(SELECT 1 FROM gates "
+              "WHERE state = 'pending' AND created_at_ms + ? <= ?);",
+              &ec);
+          if (!due_stmt) {
+            return common::Result<ExpireResult>::Failure(ec.message());
+          }
+          due_stmt.BindInt64(1, now_ms);
+          due_stmt.BindInt64(2, gate_ttl_ms_);
+          due_stmt.BindInt64(3, now_ms);
+          const int rc = due_stmt.Step();
+          if (rc != SQLITE_ROW) {
+            ec = SqlError(rc == SQLITE_DONE ? SQLITE_ERROR : rc);
+            return common::Result<ExpireResult>::Failure(ec.message());
+          }
+          if (due_stmt.ColumnInt64(0) == 0) {
+            return common::Result<ExpireResult>::Success(ExpireResult{});
+          }
+        }
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<ExpireResult>::Failure(ec.message());
+        }
+        ExpireResult result;
+        {
+          SqliteStatement leases_stmt = PrepareOn(
+              db,
+              LeaseReturningSql(
+                  "UPDATE leases SET state = 'expired' "
+                  "WHERE state = 'active' AND expires_at_ms <= ?"),
+              &ec);
+          if (!leases_stmt) {
+            return RollbackDbFailure<ExpireResult>(db, ec.message());
+          }
+          leases_stmt.BindInt64(1, now_ms);
+          int rc = SQLITE_OK;
+          while ((rc = leases_stmt.Step()) == SQLITE_ROW) {
+            result.leases.push_back(ReadLeaseRow(leases_stmt));
+          }
+          if (rc != SQLITE_DONE) {
+            ec = SqlError(rc);
+            return RollbackDbFailure<ExpireResult>(db, ec.message());
+          }
+        }
+        std::vector<GateRecord> expired_gates;
+        {
+          SqliteStatement gates_stmt = PrepareOn(
+              db,
+              "UPDATE gates SET state = 'denied', decided_by = 'expired', "
+              "decided_at_ms = ? WHERE state = 'pending' AND "
+              "created_at_ms + ? <= ? RETURNING id, task_id, machine_id, "
+              "session_id, operation_json, risk_reason, state, "
+              "decided_by, decided_at_ms, created_at_ms;",
+              &ec);
+          if (!gates_stmt) {
+            return RollbackDbFailure<ExpireResult>(db, ec.message());
+          }
+          gates_stmt.BindInt64(1, now_ms);
+          gates_stmt.BindInt64(2, gate_ttl_ms_);
+          gates_stmt.BindInt64(3, now_ms);
+          int rc = SQLITE_OK;
+          while ((rc = gates_stmt.Step()) == SQLITE_ROW) {
+            expired_gates.push_back(ReadGateRow(gates_stmt));
+          }
+          if (rc != SQLITE_DONE) {
+            ec = SqlError(rc);
+            return RollbackDbFailure<ExpireResult>(db, ec.message());
+          }
+        }
+        for (const GateRecord& gate : expired_gates) {
+          result.gates.push_back(gate);
+          int changes = 0;
+          if (!TransitionTaskState(db, gate.task_id, "waiting_gate", "failed",
+                                   now_ms, &changes, &ec)) {
+            return RollbackDbFailure<ExpireResult>(db, ec.message());
+          }
+          if (changes > 0 &&
+              !ReleaseActiveLeasesForTask(db, gate.task_id, &result.leases,
+                                          &ec)) {
+            return RollbackDbFailure<ExpireResult>(db, ec.message());
+          }
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<ExpireResult>(db, ec.message());
+        }
+        return common::Result<ExpireResult>::Success(std::move(result));
       },
       std::move(complete));
 }

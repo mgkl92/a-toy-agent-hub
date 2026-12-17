@@ -9,6 +9,12 @@
 
 namespace agent_hub::hub {
 
+inline constexpr std::int64_t kMaxLedgerTtlMs = 24LL * 60 * 60 * 1000;
+inline constexpr std::int64_t kDefaultGateTtlMs = 5 * 60 * 1000;
+inline constexpr std::int64_t kMaxGateTtlMs = kMaxLedgerTtlMs;
+static_assert(kDefaultGateTtlMs == 300000,
+              "--gate-ttl-ms usage text must match kDefaultGateTtlMs");
+
 struct WorkerCredential {
   std::string machine_id;
   common::Sha256Digest token_hash;
@@ -20,6 +26,7 @@ struct HubConfig {
   std::string db_path = "agent_hub.sqlite3";
   std::string tls_cert_path;
   std::string tls_key_path;
+  std::int64_t gate_ttl_ms = kDefaultGateTtlMs;
   common::Sha256Digest operator_token_hash;
   std::vector<WorkerCredential> worker_credentials;
 };

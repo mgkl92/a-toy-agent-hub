@@ -24,6 +24,7 @@
     </section>
 
     <div id="dashboard" hidden>
+      <div id="action-error" class="action-error" role="alert" hidden></div>
       <section class="panel">
         <h2>Machines</h2>
         <table>
@@ -50,6 +51,24 @@
       <div class="grid">
         <section class="panel">
           <h2>Tasks</h2>
+          <form id="create-task-form" class="stack-form">
+            <input id="task-title" type="text" placeholder="Title"
+                   aria-label="Task title" required>
+            <input id="task-goal" type="text" placeholder="Goal"
+                   aria-label="Task goal" required>
+            <input id="task-repo" type="text" placeholder="Repo"
+                   aria-label="Task repo" required>
+            <input id="task-base-ref" type="text"
+                   placeholder="Base ref (e.g. main)"
+                   aria-label="Task base ref" required>
+            <input id="task-capabilities" type="text"
+                   placeholder="Required capabilities (comma-separated)"
+                   aria-label="Required capabilities">
+            <input id="task-scope" type="text"
+                   placeholder="Path scope globs (comma-separated)"
+                   aria-label="Task path scope" required>
+            <button type="submit">Create task</button>
+          </form>
           <div id="tasks-panel" class="placeholder">No tasks yet.</div>
         </section>
         <section class="panel">

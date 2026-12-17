@@ -1,6 +1,7 @@
 #include "hub/http_server.h"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstddef>
@@ -44,6 +45,7 @@
 #include "app_js.h"
 #include "common/crypto.h"
 #include "common/http.h"
+#include "common/path_glob.h"
 #include "common/result.h"
 #include "common/time.h"
 #include "common/version.h"
@@ -70,6 +72,8 @@ constexpr std::uint64_t kMaxHeaderBytes = 8 * 1024;
 constexpr std::uint64_t kMaxBodyBytes = 256 * 1024;
 constexpr auto kHttpIdleTimeout = std::chrono::seconds(30);
 constexpr auto kTlsHandshakeTimeout = std::chrono::seconds(10);
+// Balance expiry responsiveness against idle database queue traffic.
+constexpr auto kMaintenanceInterval = std::chrono::milliseconds(500);
 constexpr std::int64_t kSessionTtlMs = 12LL * 60 * 60 * 1000;
 constexpr std::size_t kMaxOutgoingFrames = 64;
 constexpr int kDefaultEventLimit = 200;
@@ -118,6 +122,93 @@ common::Result<json::object> ParseJsonObject(std::string_view text) {
   }
   return common::Result<json::object>::Success(
       std::move(value.as_object()));
+}
+
+common::Result<std::string> GetNonEmptyStringField(
+    const json::object& object, std::string_view key) {
+  auto value = protocol::GetStringField(object, key);
+  if (!value.ok()) {
+    return common::Result<std::string>::Failure(value.error());
+  }
+  if (value.value().empty()) {
+    return common::Result<std::string>::Failure("field must not be empty: " +
+                                                std::string(key));
+  }
+  return value;
+}
+
+common::Result<std::vector<std::string>> GetStringArrayField(
+    const json::object& object, std::string_view key) {
+  const json::value* value = object.if_contains(key);
+  if (value == nullptr) {
+    return common::Result<std::vector<std::string>>::Failure(
+        "missing array field: " + std::string(key));
+  }
+  if (!value->is_array()) {
+    return common::Result<std::vector<std::string>>::Failure(
+        "field is not an array: " + std::string(key));
+  }
+  std::vector<std::string> out;
+  for (const json::value& item : value->get_array()) {
+    if (!item.is_string()) {
+      return common::Result<std::vector<std::string>>::Failure(
+          std::string(key) + " entries must be strings");
+    }
+    if (item.as_string().empty()) {
+      return common::Result<std::vector<std::string>>::Failure(
+          std::string(key) + " entries must not be empty");
+    }
+    out.emplace_back(item.as_string());
+  }
+  return common::Result<std::vector<std::string>>::Success(std::move(out));
+}
+
+bool IsNotFoundMutationCode(std::string_view code) {
+  return code == "task_not_found" || code == "lease_not_found" ||
+         code == "gate_not_found";
+}
+
+bool ParsePositiveId(std::string_view text, std::int64_t* id) {
+  if (text.empty()) {
+    return false;
+  }
+  std::int64_t value = 0;
+  const auto [ptr, ec] =
+      std::from_chars(text.data(), text.data() + text.size(), value);
+  if (ec != std::errc() || ptr != text.data() + text.size() || value < 1) {
+    return false;
+  }
+  *id = value;
+  return true;
+}
+
+std::string_view MatchIdPath(std::string_view path, std::string_view prefix,
+                             std::string_view suffix) {
+  if (!path.starts_with(prefix) || !path.ends_with(suffix) ||
+      path.size() <= prefix.size() + suffix.size()) {
+    return {};
+  }
+  return path.substr(prefix.size(),
+                     path.size() - prefix.size() - suffix.size());
+}
+
+http::response<http::string_body> MakeMutationFailureResponse(
+    std::string_view code, std::string_view message,
+    const http::request<http::string_body>& request,
+    std::string_view log_context) {
+  if (code.empty()) {
+    LOG(ERROR) << log_context << ": " << message;
+    return MakeErrorResponse(http::status::internal_server_error,
+                             "store_error", log_context, request);
+  }
+  if (IsNotFoundMutationCode(code)) {
+    return MakeErrorResponse(http::status::not_found, "not_found", message,
+                             request);
+  }
+  if (code == "invalid_state" || code == "gate_expired") {
+    return MakeErrorResponse(http::status::conflict, code, message, request);
+  }
+  return MakeErrorResponse(http::status::bad_request, code, message, request);
 }
 
 std::string ExtractCookie(const http::request<http::string_body>& request,
@@ -319,6 +410,18 @@ class Broadcaster {
     }
   }
 
+  void NotifyTask(std::int64_t task_id) {
+    Broadcast(protocol::BuildTaskNotification(task_id));
+  }
+
+  void NotifyLease(std::int64_t lease_id) {
+    Broadcast(protocol::BuildLeaseNotification(lease_id));
+  }
+
+  void NotifyGate(std::int64_t gate_id) {
+    Broadcast(protocol::BuildGateNotification(gate_id));
+  }
+
  private:
   std::mutex mutex_;
   std::vector<std::weak_ptr<Subscriber>> subscribers_;
@@ -497,6 +600,7 @@ struct WorkerConnection : public WsConnectionBase {
   std::string machine_id;
   common::Sha256Digest token_hash;
   bool registered = false;
+  std::atomic<bool> ready_for_pushes{false};
 
   WorkerConnection(std::shared_ptr<WsStream> ws_in, Executor ex,
                    Store* store_in,
@@ -552,6 +656,18 @@ struct WorkerConnection : public WsConnectionBase {
       HandleEvents(object, correlation_id);
     } else if (type == protocol::message_type::kError) {
       HandleWorkerError(object, correlation_id);
+    } else if (type == protocol::message_type::kTaskClaim) {
+      HandleTaskClaim(object, correlation_id);
+    } else if (type == protocol::message_type::kTaskUpdate) {
+      HandleTaskUpdate(object, correlation_id);
+    } else if (type == protocol::message_type::kLeaseAcquire) {
+      HandleLeaseAcquire(object, correlation_id);
+    } else if (type == protocol::message_type::kLeaseRenew) {
+      HandleLeaseRenew(object, correlation_id);
+    } else if (type == protocol::message_type::kLeaseRelease) {
+      HandleLeaseRelease(object, correlation_id);
+    } else if (type == protocol::message_type::kGateRequest) {
+      HandleGateRequest(object, correlation_id);
     } else {
       SendError("unknown_type",
                 "unsupported message type: " + std::string(type),
@@ -609,11 +725,271 @@ struct WorkerConnection : public WsConnectionBase {
             }
             self->PushFrame(
                 protocol::BuildWelcome(self->machine_id, correlation));
+            self->ready_for_pushes.store(true);
             if (self->broadcaster != nullptr) {
               self->broadcaster->Broadcast(
                   protocol::BuildMachineNotification(self->machine_id));
             }
           });
+        });
+  }
+
+  bool RequireRegistered(std::string_view type,
+                         std::string_view correlation_id) {
+    if (registered) {
+      return true;
+    }
+    SendError("not_registered",
+              "hello required before " + std::string(type), correlation_id);
+    return false;
+  }
+
+  template <typename T>
+  void HandleStoreError(const common::Result<T>& result,
+                        std::string_view fallback_message,
+                        std::string_view correlation_id) {
+    if (result.error_code().empty()) {
+      LOG(ERROR) << fallback_message << ": " << result.error();
+      SendError("store_error", fallback_message, correlation_id);
+      return;
+    }
+    SendError(result.error_code(), result.error(), correlation_id);
+  }
+
+  void HandleTaskClaim(const json::object& object,
+                       std::string_view correlation_id) {
+    if (!RequireRegistered(protocol::message_type::kTaskClaim,
+                           correlation_id)) {
+      return;
+    }
+    auto parsed = protocol::ParseTaskClaim(object);
+    if (!parsed.ok()) {
+      SendError("invalid_task", parsed.error(), correlation_id);
+      return;
+    }
+    protocol::TaskClaimRequest request = std::move(parsed).TakeValue();
+    const std::int64_t task_id = request.task_id;
+    auto self = std::static_pointer_cast<WorkerConnection>(shared_from_this());
+    std::string correlation(correlation_id);
+    store->ClaimTaskAsync(
+        machine_id, std::move(request),
+        [self, correlation = std::move(correlation), task_id](
+            common::Result<TaskRecord> result) {
+          asio::post(
+              self->executor,
+              [self, result = std::move(result), correlation, task_id]() {
+                if (!result.ok()) {
+                  self->HandleStoreError(result, "failed to claim task",
+                                         correlation);
+                  return;
+                }
+                self->PushFrame(protocol::BuildTaskClaimed(
+                    TaskToJson(result.value()), correlation));
+                if (self->broadcaster != nullptr) {
+                  self->broadcaster->NotifyTask(task_id);
+                }
+                LOG(INFO) << "task claimed: task_id=" << task_id
+                          << " machine_id=" << self->machine_id;
+              });
+        });
+  }
+
+  void HandleTaskUpdate(const json::object& object,
+                        std::string_view correlation_id) {
+    if (!RequireRegistered(protocol::message_type::kTaskUpdate,
+                           correlation_id)) {
+      return;
+    }
+    auto parsed = protocol::ParseTaskUpdate(object);
+    if (!parsed.ok()) {
+      SendError("invalid_task", parsed.error(), correlation_id);
+      return;
+    }
+    protocol::TaskUpdateRequest request = std::move(parsed).TakeValue();
+    auto self = std::static_pointer_cast<WorkerConnection>(shared_from_this());
+    std::string correlation(correlation_id);
+    store->UpdateTaskStateAsync(
+        machine_id, std::move(request),
+        [self, correlation = std::move(correlation)](
+            common::Result<TaskUpdateResult> result) {
+          asio::post(
+              self->executor,
+              [self, result = std::move(result), correlation]() {
+                if (!result.ok()) {
+                  self->HandleStoreError(result, "failed to update task",
+                                         correlation);
+                  return;
+                }
+                const TaskUpdateResult& update = result.value();
+                self->PushFrame(protocol::BuildTaskUpdated(
+                    TaskToJson(update.task), correlation));
+                if (self->broadcaster != nullptr) {
+                  self->broadcaster->NotifyTask(update.task.id);
+                  for (const LeaseRecord& lease : update.released_leases) {
+                    self->broadcaster->NotifyLease(lease.id);
+                  }
+                }
+                LOG(INFO) << "task updated: task_id=" << update.task.id
+                          << " state=" << update.task.state;
+              });
+        });
+  }
+
+  void HandleLeaseAcquire(const json::object& object,
+                          std::string_view correlation_id) {
+    if (!RequireRegistered(protocol::message_type::kLeaseAcquire,
+                           correlation_id)) {
+      return;
+    }
+    auto parsed = protocol::ParseLeaseAcquire(object);
+    if (!parsed.ok()) {
+      SendError("invalid_lease", parsed.error(), correlation_id);
+      return;
+    }
+    protocol::LeaseAcquireRequest request = std::move(parsed).TakeValue();
+    const std::int64_t task_id = request.task_id;
+    auto self = std::static_pointer_cast<WorkerConnection>(shared_from_this());
+    std::string correlation(correlation_id);
+    store->AcquireLeaseAsync(
+        machine_id, std::move(request),
+        [self, correlation = std::move(correlation), task_id](
+            common::Result<LeaseRecord> result) {
+          asio::post(
+              self->executor,
+              [self, result = std::move(result), correlation, task_id]() {
+                if (!result.ok()) {
+                  self->HandleStoreError(result, "failed to acquire lease",
+                                         correlation);
+                  return;
+                }
+                const LeaseRecord& lease = result.value();
+                self->PushFrame(protocol::BuildLeaseGranted(
+                    LeaseToJson(lease), correlation));
+                if (self->broadcaster != nullptr) {
+                  self->broadcaster->NotifyLease(lease.id);
+                }
+                LOG(INFO) << "lease granted: lease_id=" << lease.id
+                          << " task_id=" << task_id
+                          << " holder=" << lease.holder_machine;
+              });
+        });
+  }
+
+  void HandleLeaseRenew(const json::object& object,
+                        std::string_view correlation_id) {
+    if (!RequireRegistered(protocol::message_type::kLeaseRenew,
+                           correlation_id)) {
+      return;
+    }
+    auto parsed = protocol::ParseLeaseRenew(object);
+    if (!parsed.ok()) {
+      SendError("invalid_lease", parsed.error(), correlation_id);
+      return;
+    }
+    protocol::LeaseRenewRequest request = std::move(parsed).TakeValue();
+    const std::int64_t lease_id = request.lease_id;
+    auto self = std::static_pointer_cast<WorkerConnection>(shared_from_this());
+    std::string correlation(correlation_id);
+    store->RenewLeaseAsync(
+        machine_id, std::move(request),
+        [self, correlation = std::move(correlation), lease_id](
+            common::Result<LeaseRecord> result) {
+          asio::post(
+              self->executor,
+              [self, result = std::move(result), correlation, lease_id]() {
+                if (!result.ok()) {
+                  self->HandleStoreError(result, "failed to renew lease",
+                                         correlation);
+                  return;
+                }
+                const LeaseRecord& lease = result.value();
+                self->PushFrame(protocol::BuildLeaseRenewed(
+                    LeaseToJson(lease), correlation));
+                if (self->broadcaster != nullptr) {
+                  self->broadcaster->NotifyLease(lease.id);
+                }
+                LOG(INFO) << "lease renewed: lease_id=" << lease_id
+                          << " task_id=" << lease.task_id;
+              });
+        });
+  }
+
+  void HandleLeaseRelease(const json::object& object,
+                          std::string_view correlation_id) {
+    if (!RequireRegistered(protocol::message_type::kLeaseRelease,
+                           correlation_id)) {
+      return;
+    }
+    auto parsed = protocol::ParseLeaseRelease(object);
+    if (!parsed.ok()) {
+      SendError("invalid_lease", parsed.error(), correlation_id);
+      return;
+    }
+    protocol::LeaseReleaseRequest request = std::move(parsed).TakeValue();
+    const std::int64_t lease_id = request.lease_id;
+    auto self = std::static_pointer_cast<WorkerConnection>(shared_from_this());
+    std::string correlation(correlation_id);
+    store->ReleaseLeaseAsync(
+        machine_id, std::move(request),
+        [self, correlation = std::move(correlation), lease_id](
+            common::Result<LeaseRecord> result) {
+          asio::post(
+              self->executor,
+              [self, result = std::move(result), correlation, lease_id]() {
+                if (!result.ok()) {
+                  self->HandleStoreError(result, "failed to release lease",
+                                         correlation);
+                  return;
+                }
+                const LeaseRecord& lease = result.value();
+                self->PushFrame(protocol::BuildLeaseReleased(
+                    LeaseToJson(lease), correlation));
+                if (self->broadcaster != nullptr) {
+                  self->broadcaster->NotifyLease(lease.id);
+                }
+                LOG(INFO) << "lease released: lease_id=" << lease_id
+                          << " task_id=" << lease.task_id;
+              });
+        });
+  }
+
+  void HandleGateRequest(const json::object& object,
+                         std::string_view correlation_id) {
+    if (!RequireRegistered(protocol::message_type::kGateRequest,
+                           correlation_id)) {
+      return;
+    }
+    auto parsed = protocol::ParseGateRequest(object);
+    if (!parsed.ok()) {
+      SendError("invalid_gate", parsed.error(), correlation_id);
+      return;
+    }
+    protocol::GateRequest request = std::move(parsed).TakeValue();
+    const std::int64_t task_id = request.task_id;
+    auto self = std::static_pointer_cast<WorkerConnection>(shared_from_this());
+    std::string correlation(correlation_id);
+    store->RequestGateAsync(
+        machine_id, std::move(request),
+        [self, correlation = std::move(correlation), task_id](
+            common::Result<GatePendingResult> result) {
+          asio::post(
+              self->executor,
+              [self, result = std::move(result), correlation, task_id]() {
+                if (!result.ok()) {
+                  self->HandleStoreError(
+                      result, "failed to request gate", correlation);
+                  return;
+                }
+                const GatePendingResult& pending = result.value();
+                self->PushFrame(protocol::BuildGatePending(
+                    GateToJson(pending.gate), correlation));
+                if (self->broadcaster != nullptr) {
+                  self->broadcaster->NotifyGate(pending.gate.id);
+                  self->broadcaster->NotifyTask(task_id);
+                }
+                LOG(INFO) << "gate requested: gate_id=" << pending.gate.id
+                          << " task_id=" << task_id;
+              });
         });
   }
 
@@ -911,6 +1287,7 @@ class HttpServer::Impl {
  public:
   Impl(asio::io_context& io, HubConfig config, Store* store)
       : io_(io),
+        maintenance_timer_(io),
         config_(std::move(config)),
         store_(store),
         broadcaster_(std::make_shared<Broadcaster>()) {}
@@ -944,15 +1321,38 @@ class HttpServer::Impl {
   asio::awaitable<http::response<http::string_body>> HandleRevokeMachine(
       std::string machine_id,
       const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>> HandleCreateTask(
+      const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>> HandleCancelTask(
+      std::int64_t task_id,
+      const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>> HandleRevokeLease(
+      std::int64_t lease_id,
+      const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>> HandleDecideGate(
+      std::int64_t gate_id, bool approve,
+      const http::request<http::string_body>& request);
+  asio::awaitable<void> MaintenanceLoop();
+  void HandleExpirations(const ExpireResult& result);
   bool IsOperatorAuthorized(
       const http::request<http::string_body>& request);
   bool FindWorkerCredential(std::string_view token,
                             WorkerCredential* credential);
   void RegisterWorker(const std::shared_ptr<WorkerConnection>& worker);
+  bool UnregisterWorker(
+      const std::shared_ptr<WorkerConnection>& worker);
+  std::vector<std::shared_ptr<WorkerConnection>> CollectWorkersForMachine(
+      const std::string& machine_id);
   void DisconnectRevokedWorkers(const std::string& machine_id);
+  void PushFrameToMachine(const std::string& machine_id,
+                          const std::string& frame);
+  void PushLeaseEnded(const LeaseRecord& lease);
+  void PushGateDecision(const GateRecord& gate);
 
   asio::io_context& io_;
+  asio::steady_timer maintenance_timer_;
   HubConfig config_;
+  std::atomic<bool> stopping_{false};
   Store* store_;
   std::shared_ptr<Broadcaster> broadcaster_;
   CookieSessions cookie_sessions_;
@@ -1026,10 +1426,13 @@ bool HttpServer::Impl::Start(std::string* error) {
   }
   acceptor_ = acceptor;
   asio::co_spawn(io_, AcceptLoop(acceptor), asio::detached);
+  asio::co_spawn(io_, MaintenanceLoop(), asio::detached);
   return true;
 }
 
 void HttpServer::Impl::Stop() {
+  stopping_.store(true);
+  maintenance_timer_.cancel();
   if (acceptor_ != nullptr) {
     ErrorCode ec;
     acceptor_->close(ec);
@@ -1218,7 +1621,30 @@ asio::awaitable<void> HttpServer::Impl::HandleUpgrade(
     LOG(INFO) << "worker connected: machine_id=" << credential.machine_id;
     asio::co_spawn(executor, connection->SenderLoop(), asio::detached);
     co_await connection->ReceiverLoop();
+    connection->ready_for_pushes.store(false);
     LOG(INFO) << "worker disconnected: machine_id=" << credential.machine_id;
+    const bool other_worker = UnregisterWorker(connection);
+    if (!other_worker) {
+      auto release = co_await RunAsync<LeaseReleaseResult>(
+          executor,
+          [this, machine_id = credential.machine_id](
+              Store::ResultCompletion<LeaseReleaseResult> complete) {
+            store_->ReleaseLeasesForMachineAsync(machine_id,
+                                                 std::move(complete));
+          });
+      if (!release.ok()) {
+        if (release.error_code().empty()) {
+          LOG(WARNING) << "failed to release leases for "
+                       << credential.machine_id << ": " << release.error();
+        }
+      } else {
+        for (const LeaseRecord& lease : release.value().released_leases) {
+          broadcaster_->NotifyLease(lease.id);
+          LOG(INFO) << "lease released on disconnect: lease_id=" << lease.id
+                    << " machine_id=" << lease.holder_machine;
+        }
+      }
+    }
     co_return;
   }
 
@@ -1368,22 +1794,50 @@ void HttpServer::Impl::RegisterWorker(
   workers_.push_back(worker);
 }
 
-void HttpServer::Impl::DisconnectRevokedWorkers(const std::string& machine_id) {
-  std::vector<std::shared_ptr<WorkerConnection>> targets;
-  {
-    std::lock_guard<std::mutex> lock(workers_mutex_);
-    auto it = workers_.begin();
-    while (it != workers_.end()) {
-      if (auto worker = it->lock()) {
-        if (worker->machine_id == machine_id) {
-          targets.push_back(std::move(worker));
-        }
-        ++it;
-      } else {
-        it = workers_.erase(it);
-      }
+bool HttpServer::Impl::UnregisterWorker(
+    const std::shared_ptr<WorkerConnection>& worker) {
+  std::lock_guard<std::mutex> lock(workers_mutex_);
+  bool other_worker = false;
+  auto it = workers_.begin();
+  while (it != workers_.end()) {
+    auto existing = it->lock();
+    if (existing == nullptr) {
+      it = workers_.erase(it);
+      continue;
     }
+    if (existing.get() == worker.get()) {
+      it = workers_.erase(it);
+      continue;
+    }
+    if (existing->machine_id == worker->machine_id) {
+      other_worker = true;
+    }
+    ++it;
   }
+  return other_worker;
+}
+
+std::vector<std::shared_ptr<WorkerConnection>>
+HttpServer::Impl::CollectWorkersForMachine(const std::string& machine_id) {
+  std::vector<std::shared_ptr<WorkerConnection>> targets;
+  std::lock_guard<std::mutex> lock(workers_mutex_);
+  auto it = workers_.begin();
+  while (it != workers_.end()) {
+    auto worker = it->lock();
+    if (worker == nullptr) {
+      it = workers_.erase(it);
+      continue;
+    }
+    if (worker->machine_id == machine_id) {
+      targets.push_back(std::move(worker));
+    }
+    ++it;
+  }
+  return targets;
+}
+
+void HttpServer::Impl::DisconnectRevokedWorkers(const std::string& machine_id) {
+  const auto targets = CollectWorkersForMachine(machine_id);
   for (const auto& worker : targets) {
     asio::post(worker->executor, [worker]() {
       worker->PushFrame(protocol::BuildError("machine_revoked",
@@ -1391,6 +1845,247 @@ void HttpServer::Impl::DisconnectRevokedWorkers(const std::string& machine_id) {
       worker->RequestCloseAfterFlush();
     });
   }
+}
+
+void HttpServer::Impl::PushFrameToMachine(const std::string& machine_id,
+                                          const std::string& frame) {
+  const auto targets = CollectWorkersForMachine(machine_id);
+  for (const auto& worker : targets) {
+    if (!worker->ready_for_pushes.load()) {
+      continue;
+    }
+    asio::post(worker->executor, [worker, frame]() {
+      worker->PushFrame(frame);
+    });
+  }
+}
+
+// Sends the lease_revoked frame for any lease that stopped being active
+// (state released, expired or revoked).
+void HttpServer::Impl::PushLeaseEnded(const LeaseRecord& lease) {
+  PushFrameToMachine(lease.holder_machine,
+                     protocol::BuildLeaseRevoked(LeaseToJson(lease)));
+}
+
+void HttpServer::Impl::PushGateDecision(const GateRecord& gate) {
+  PushFrameToMachine(gate.machine_id,
+                     protocol::BuildGateDecision(GateToJson(gate)));
+}
+
+asio::awaitable<void> HttpServer::Impl::MaintenanceLoop() {
+  for (;;) {
+    if (stopping_.load()) {
+      co_return;
+    }
+    maintenance_timer_.expires_after(kMaintenanceInterval);
+    auto [ec] = co_await maintenance_timer_.async_wait(
+        asio::as_tuple(asio::use_awaitable));
+    if (ec || stopping_.load()) {
+      co_return;
+    }
+    const Executor executor = co_await asio::this_coro::executor;
+    auto result = co_await RunAsync<ExpireResult>(
+        executor,
+        [this](Store::ResultCompletion<ExpireResult> complete) {
+          store_->ExpireLedgerAsync(common::NowMillis(), std::move(complete));
+        });
+    if (stopping_.load()) {
+      co_return;
+    }
+    if (!result.ok()) {
+      if (result.error_code().empty()) {
+        LOG(WARNING) << "lease/gate expiry sweep failed: " << result.error();
+      }
+      continue;
+    }
+    HandleExpirations(result.value());
+  }
+}
+
+void HttpServer::Impl::HandleExpirations(const ExpireResult& result) {
+  for (const GateRecord& gate : result.gates) {
+    broadcaster_->NotifyGate(gate.id);
+    broadcaster_->NotifyTask(gate.task_id);
+    PushGateDecision(gate);
+    LOG(INFO) << "gate expired: gate_id=" << gate.id
+              << " task_id=" << gate.task_id << " state=" << gate.state;
+  }
+  for (const LeaseRecord& lease : result.leases) {
+    broadcaster_->NotifyLease(lease.id);
+    PushLeaseEnded(lease);
+    LOG(INFO) << "lease " << lease.state << ": lease_id=" << lease.id
+              << " task_id=" << lease.task_id;
+  }
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleCreateTask(
+    const http::request<http::string_body>& request) {
+  auto parsed = ParseJsonObject(request.body());
+  if (!parsed.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_json",
+                                parsed.error(), request);
+  }
+  const json::object object = std::move(parsed).TakeValue();
+  NewTask task;
+  auto title = GetNonEmptyStringField(object, "title");
+  if (!title.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                title.error(), request);
+  }
+  task.title = std::move(title).TakeValue();
+  auto goal = GetNonEmptyStringField(object, "goal");
+  if (!goal.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                goal.error(), request);
+  }
+  task.goal = std::move(goal).TakeValue();
+  auto repo = GetNonEmptyStringField(object, "repo");
+  if (!repo.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                repo.error(), request);
+  }
+  task.repo = std::move(repo).TakeValue();
+  auto base_ref = GetNonEmptyStringField(object, "base_ref");
+  if (!base_ref.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                base_ref.error(), request);
+  }
+  task.base_ref = std::move(base_ref).TakeValue();
+  auto capabilities = GetStringArrayField(object, "required_capabilities");
+  if (!capabilities.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                capabilities.error(), request);
+  }
+  task.required_capabilities = std::move(capabilities).TakeValue();
+  auto path_scope = GetStringArrayField(object, "path_scope");
+  if (!path_scope.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                path_scope.error(), request);
+  }
+  if (path_scope.value().empty()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                "path_scope must not be empty", request);
+  }
+  for (const std::string& glob : path_scope.value()) {
+    std::string glob_error;
+    if (!common::ValidatePathGlob(glob, &glob_error)) {
+      co_return MakeErrorResponse(http::status::bad_request,
+                                  "invalid_path_glob", glob_error, request);
+    }
+  }
+  task.path_scope = std::move(path_scope).TakeValue();
+  const Executor executor = co_await asio::this_coro::executor;
+  auto result = co_await RunAsync<TaskRecord>(
+      executor,
+      [this, task = std::move(task)](
+          Store::ResultCompletion<TaskRecord> complete) mutable {
+        store_->CreateTaskAsync(std::move(task), std::move(complete));
+      });
+  if (!result.ok()) {
+    co_return MakeMutationFailureResponse(
+        result.error_code(), result.error(), request, "task creation failed");
+  }
+  const TaskRecord& created = result.value();
+  broadcaster_->NotifyTask(created.id);
+  LOG(INFO) << "created task: task_id=" << created.id
+            << " repo=" << created.repo;
+  json::object body;
+  body["ok"] = true;
+  body["task"] = TaskToJson(created);
+  co_return MakeJsonResponse(http::status::ok,
+                             json::value(std::move(body)), request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleCancelTask(
+    std::int64_t task_id, const http::request<http::string_body>& request) {
+  const Executor executor = co_await asio::this_coro::executor;
+  auto result = co_await RunAsync<TaskCancelResult>(
+      executor,
+      [this, task_id](Store::ResultCompletion<TaskCancelResult> complete) {
+        store_->CancelTaskAsync(task_id, std::move(complete));
+      });
+  if (!result.ok()) {
+    co_return MakeMutationFailureResponse(
+        result.error_code(), result.error(), request,
+        "task cancellation failed");
+  }
+  const TaskCancelResult& cancelled = result.value();
+  broadcaster_->NotifyTask(cancelled.task.id);
+  for (const LeaseRecord& lease : cancelled.released_leases) {
+    broadcaster_->NotifyLease(lease.id);
+    PushLeaseEnded(lease);
+  }
+  for (const GateRecord& gate : cancelled.denied_gates) {
+    broadcaster_->NotifyGate(gate.id);
+    PushGateDecision(gate);
+  }
+  LOG(INFO) << "cancelled task: task_id=" << cancelled.task.id;
+  json::object body;
+  body["ok"] = true;
+  body["task"] = TaskToJson(cancelled.task);
+  co_return MakeJsonResponse(http::status::ok,
+                             json::value(std::move(body)), request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleRevokeLease(
+    std::int64_t lease_id, const http::request<http::string_body>& request) {
+  const Executor executor = co_await asio::this_coro::executor;
+  auto result = co_await RunAsync<LeaseRecord>(
+      executor,
+      [this, lease_id](Store::ResultCompletion<LeaseRecord> complete) {
+        store_->RevokeLeaseAsync(lease_id, std::move(complete));
+      });
+  if (!result.ok()) {
+    co_return MakeMutationFailureResponse(
+        result.error_code(), result.error(), request, "lease revoke failed");
+  }
+  const LeaseRecord& lease = result.value();
+  broadcaster_->NotifyLease(lease.id);
+  PushLeaseEnded(lease);
+  LOG(INFO) << "lease revoke processed: lease_id=" << lease.id
+            << " task_id=" << lease.task_id << " state=" << lease.state;
+  json::object body;
+  body["ok"] = true;
+  body["lease"] = LeaseToJson(lease);
+  body["revoked"] = lease.state == "revoked";
+  co_return MakeJsonResponse(http::status::ok,
+                             json::value(std::move(body)), request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleDecideGate(
+    std::int64_t gate_id, bool approve,
+    const http::request<http::string_body>& request) {
+  const Executor executor = co_await asio::this_coro::executor;
+  auto result = co_await RunAsync<GateDecisionResult>(
+      executor, [this, gate_id, approve](
+                    Store::ResultCompletion<GateDecisionResult> complete) {
+        store_->DecideGateAsync(gate_id, approve, std::move(complete));
+      });
+  if (!result.ok()) {
+    co_return MakeMutationFailureResponse(
+        result.error_code(), result.error(), request, "gate decision failed");
+  }
+  const GateDecisionResult& decided = result.value();
+  broadcaster_->NotifyTask(decided.task.id);
+  broadcaster_->NotifyGate(decided.gate.id);
+  PushGateDecision(decided.gate);
+  for (const LeaseRecord& lease : decided.released_leases) {
+    broadcaster_->NotifyLease(lease.id);
+    PushLeaseEnded(lease);
+  }
+  LOG(INFO) << (approve ? "approved" : "denied")
+            << " gate: gate_id=" << decided.gate.id
+            << " task_id=" << decided.task.id;
+  json::object body;
+  body["ok"] = true;
+  body["gate"] = GateToJson(decided.gate);
+  body["task"] = TaskToJson(decided.task);
+  co_return MakeJsonResponse(http::status::ok,
+                             json::value(std::move(body)), request);
 }
 
 asio::awaitable<http::response<http::string_body>>
@@ -1442,19 +2137,57 @@ HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
     }
     if (is_post && path.starts_with("/api/machines/") &&
         path.ends_with("/revoke")) {
-      constexpr std::string_view kPrefix = "/api/machines/";
-      constexpr std::string_view kSuffix = "/revoke";
-      if (path.size() > kPrefix.size() + kSuffix.size()) {
-        const std::string_view machine_id = path.substr(
-            kPrefix.size(), path.size() - kPrefix.size() - kSuffix.size());
-        if (!machine_id.empty() &&
-            machine_id.find('/') == std::string_view::npos) {
-          co_return co_await HandleRevokeMachine(std::string(machine_id),
-                                                 request);
-        }
+      const std::string_view machine_id =
+          MatchIdPath(path, "/api/machines/", "/revoke");
+      if (!machine_id.empty() &&
+          machine_id.find('/') == std::string_view::npos) {
+        co_return co_await HandleRevokeMachine(std::string(machine_id),
+                                               request);
       }
       co_return MakeErrorResponse(http::status::not_found, "not_found",
                                   "machine not found", request);
+    }
+    if (is_post && path == "/api/tasks") {
+      co_return co_await HandleCreateTask(request);
+    }
+    if (is_post && path.starts_with("/api/tasks/") &&
+        path.ends_with("/cancel")) {
+      std::int64_t task_id = 0;
+      if (ParsePositiveId(MatchIdPath(path, "/api/tasks/", "/cancel"),
+                          &task_id)) {
+        co_return co_await HandleCancelTask(task_id, request);
+      }
+      co_return MakeErrorResponse(http::status::not_found, "not_found",
+                                  "task not found", request);
+    }
+    if (is_post && path.starts_with("/api/leases/") &&
+        path.ends_with("/revoke")) {
+      std::int64_t lease_id = 0;
+      if (ParsePositiveId(MatchIdPath(path, "/api/leases/", "/revoke"),
+                          &lease_id)) {
+        co_return co_await HandleRevokeLease(lease_id, request);
+      }
+      co_return MakeErrorResponse(http::status::not_found, "not_found",
+                                  "lease not found", request);
+    }
+    if (is_post && path.starts_with("/api/gates/")) {
+      std::string_view suffix;
+      bool approve = false;
+      if (path.ends_with("/approve")) {
+        suffix = "/approve";
+        approve = true;
+      } else if (path.ends_with("/deny")) {
+        suffix = "/deny";
+      }
+      if (!suffix.empty()) {
+        std::int64_t gate_id = 0;
+        if (ParsePositiveId(MatchIdPath(path, "/api/gates/", suffix),
+                            &gate_id)) {
+          co_return co_await HandleDecideGate(gate_id, approve, request);
+        }
+      }
+      co_return MakeErrorResponse(http::status::not_found, "not_found",
+                                  "gate not found", request);
     }
     if (is_get) {
       const SnapshotRoute* route = FindSnapshotRoute(path);

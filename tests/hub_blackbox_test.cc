@@ -53,8 +53,10 @@ std::string ExtractCookieValue(const std::string& set_cookie) {
   return set_cookie.substr(start, end == std::string::npos ? end : end - start);
 }
 
-std::string MakeHello(const std::string& machine_id, int protocol_version = 1,
-                      const std::string& correlation_id = {}) {
+std::string MakeHelloWithCapabilities(
+    const std::string& machine_id,
+    const std::vector<std::string>& capability_list, int protocol_version = 1,
+    const std::string& correlation_id = {}) {
   boost::json::object object;
   object["type"] = "hello";
   object["protocol_version"] = protocol_version;
@@ -64,13 +66,20 @@ std::string MakeHello(const std::string& machine_id, int protocol_version = 1,
   object["arch"] = "x64";
   object["worker_version"] = "0.1.0";
   boost::json::array capabilities;
-  capabilities.push_back("os:linux");
-  capabilities.push_back("shell:bash");
+  for (const std::string& capability : capability_list) {
+    capabilities.push_back(boost::json::value(std::string_view(capability)));
+  }
   object["capabilities"] = std::move(capabilities);
   if (!correlation_id.empty()) {
     object["correlation_id"] = correlation_id;
   }
   return protocol::SerializeJson(object);
+}
+
+std::string MakeHello(const std::string& machine_id, int protocol_version = 1,
+                      const std::string& correlation_id = {}) {
+  return MakeHelloWithCapabilities(
+      machine_id, {"os:linux", "shell:bash"}, protocol_version, correlation_id);
 }
 
 std::string MakeEvents(
@@ -194,6 +203,187 @@ bool BoolField(const boost::json::object& object, std::string_view key) {
     return false;
   }
   return value->get_bool();
+}
+
+boost::json::object ObjectField(const boost::json::object& object,
+                                std::string_view key) {
+  const boost::json::value* value = object.if_contains(key);
+  if (value == nullptr || !value->is_object()) {
+    ADD_FAILURE() << "missing object field: " << key;
+    return {};
+  }
+  return value->as_object();
+}
+
+std::string WithCorrelation(boost::json::object object,
+                            std::string_view correlation_id) {
+  if (!correlation_id.empty()) {
+    object["correlation_id"] = correlation_id;
+  }
+  return protocol::SerializeJson(object);
+}
+
+std::string ClaimTaskFrame(std::int64_t task_id,
+                           const std::string& session_id = {},
+                           const std::string& correlation_id = {}) {
+  boost::json::object object;
+  object["type"] = "task_claim";
+  object["task_id"] = task_id;
+  if (!session_id.empty()) {
+    object["session_id"] = session_id;
+  }
+  return WithCorrelation(std::move(object), correlation_id);
+}
+
+std::string UpdateTaskFrame(std::int64_t task_id, const std::string& state,
+                            const std::string& session_id = {},
+                            const std::string& correlation_id = {}) {
+  boost::json::object object;
+  object["type"] = "task_update";
+  object["task_id"] = task_id;
+  object["state"] = state;
+  if (!session_id.empty()) {
+    object["session_id"] = session_id;
+  }
+  return WithCorrelation(std::move(object), correlation_id);
+}
+
+std::string AcquireLeaseFrame(std::int64_t task_id, const std::string& repo,
+                              const std::string& path_glob,
+                              std::int64_t ttl_ms,
+                              const std::string& session_id = {},
+                              const std::string& correlation_id = {}) {
+  boost::json::object object;
+  object["type"] = "lease_acquire";
+  object["task_id"] = task_id;
+  object["repo"] = repo;
+  object["path_glob"] = path_glob;
+  object["ttl_ms"] = ttl_ms;
+  if (!session_id.empty()) {
+    object["session_id"] = session_id;
+  }
+  return WithCorrelation(std::move(object), correlation_id);
+}
+
+std::string RenewLeaseFrame(std::int64_t lease_id, std::int64_t ttl_ms,
+                            const std::string& correlation_id = {}) {
+  boost::json::object object;
+  object["type"] = "lease_renew";
+  object["lease_id"] = lease_id;
+  object["ttl_ms"] = ttl_ms;
+  return WithCorrelation(std::move(object), correlation_id);
+}
+
+std::string ReleaseLeaseFrame(std::int64_t lease_id,
+                              const std::string& correlation_id = {}) {
+  boost::json::object object;
+  object["type"] = "lease_release";
+  object["lease_id"] = lease_id;
+  return WithCorrelation(std::move(object), correlation_id);
+}
+
+std::string GateRequestFrame(std::int64_t task_id,
+                             const std::string& session_id,
+                             const boost::json::object& operation,
+                             const std::string& risk_reason,
+                             const std::string& correlation_id = {}) {
+  boost::json::object object;
+  object["type"] = "gate_request";
+  object["task_id"] = task_id;
+  if (!session_id.empty()) {
+    object["session_id"] = session_id;
+  }
+  object["operation"] = operation;
+  object["risk_reason"] = risk_reason;
+  return WithCorrelation(std::move(object), correlation_id);
+}
+
+bool RequestJson(WsClient* client, const std::string& frame,
+                 boost::json::object* out) {
+  if (!client->Send(frame)) {
+    return false;
+  }
+  std::string response;
+  if (!client->Recv(&response)) {
+    return false;
+  }
+  auto parsed = protocol::ParseJson(response);
+  if (!parsed.ok()) {
+    return false;
+  }
+  boost::json::value value = std::move(parsed).TakeValue();
+  if (!value.is_object()) {
+    return false;
+  }
+  *out = std::move(value.as_object());
+  return true;
+}
+
+bool RecvNotifications(WsClient* client,
+                       const std::vector<std::string>& expected_types,
+                       std::vector<boost::json::object>* out) {
+  std::vector<bool> seen(expected_types.size(), false);
+  std::size_t remaining = expected_types.size();
+  for (int attempt = 0; attempt < 12 && remaining > 0; ++attempt) {
+    std::string frame;
+    if (!client->Recv(&frame)) {
+      return false;
+    }
+    auto parsed = protocol::ParseJson(frame);
+    if (!parsed.ok()) {
+      return false;
+    }
+    boost::json::value value = std::move(parsed).TakeValue();
+    if (!value.is_object()) {
+      return false;
+    }
+    boost::json::object object = std::move(value.as_object());
+    const boost::json::value* type_value = object.if_contains("type");
+    if (type_value == nullptr || !type_value->is_string()) {
+      return false;
+    }
+    const std::string_view type = type_value->as_string();
+    bool matched = false;
+    for (std::size_t i = 0; i < expected_types.size(); ++i) {
+      if (!seen[i] && expected_types[i] == type) {
+        seen[i] = true;
+        --remaining;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      return false;
+    }
+    out->push_back(std::move(object));
+  }
+  return remaining == 0;
+}
+
+bool RecvNotificationOfType(WsClient* client, std::string_view type,
+                            boost::json::object* out) {
+  for (int attempt = 0; attempt < 12; ++attempt) {
+    std::string frame;
+    if (!client->Recv(&frame)) {
+      return false;
+    }
+    auto parsed = protocol::ParseJson(frame);
+    if (!parsed.ok()) {
+      return false;
+    }
+    boost::json::value value = std::move(parsed).TakeValue();
+    if (!value.is_object()) {
+      return false;
+    }
+    boost::json::object object = std::move(value.as_object());
+    const boost::json::value* type_value = object.if_contains("type");
+    if (type_value != nullptr && type_value->is_string() &&
+        type_value->as_string() == type) {
+      *out = std::move(object);
+      return true;
+    }
+  }
+  return false;
 }
 
 std::string CreateTempDir() {
@@ -323,6 +513,138 @@ class HubBlackBoxTest : public ::testing::Test {
                       {{"Cookie", "agent_hub_session=" + cookie}}, response);
   }
 
+  bool PostApi(const std::string& cookie, const std::string& target,
+               const std::string& body, HttpResponse* response) {
+    return HubRequest(
+        port_, "POST", target, body,
+        {{"Content-Type", "application/json"},
+         {"Cookie", "agent_hub_session=" + cookie}},
+        response);
+  }
+
+  bool CreateTask(const std::string& cookie, const std::string& title,
+                  const std::string& repo,
+                  const std::vector<std::string>& capabilities,
+                  const std::vector<std::string>& path_scope,
+                  std::int64_t* task_id) {
+    boost::json::object body;
+    body["title"] = title;
+    body["goal"] = "test goal";
+    body["repo"] = repo;
+    body["base_ref"] = "main";
+    boost::json::array capability_array;
+    for (const std::string& capability : capabilities) {
+      capability_array.push_back(
+          boost::json::value(std::string_view(capability)));
+    }
+    body["required_capabilities"] = std::move(capability_array);
+    boost::json::array scope_array;
+    for (const std::string& glob : path_scope) {
+      scope_array.push_back(boost::json::value(std::string_view(glob)));
+    }
+    body["path_scope"] = std::move(scope_array);
+    HttpResponse response;
+    if (!PostApi(cookie, "/api/tasks", protocol::SerializeJson(body),
+                 &response) ||
+        response.status != 200) {
+      return false;
+    }
+    auto parsed = protocol::ParseJson(response.body);
+    if (!parsed.ok()) {
+      return false;
+    }
+    boost::json::value value = std::move(parsed).TakeValue();
+    if (!value.is_object()) {
+      return false;
+    }
+    const boost::json::value* task = value.as_object().if_contains("task");
+    if (task == nullptr || !task->is_object()) {
+      return false;
+    }
+    const boost::json::value* id = task->as_object().if_contains("id");
+    if (id == nullptr || !id->is_int64()) {
+      return false;
+    }
+    *task_id = id->get_int64();
+    return true;
+  }
+
+  bool ClaimAndStart(WsClient* worker, std::int64_t task_id,
+                     const std::string& session_id) {
+    boost::json::object response;
+    if (!RequestJson(worker, ClaimTaskFrame(task_id, session_id), &response)) {
+      return false;
+    }
+    if (StringField(response, "type") != "task_claimed") {
+      ADD_FAILURE() << "claim failed: " << protocol::SerializeJson(response);
+      return false;
+    }
+    if (!RequestJson(worker, UpdateTaskFrame(task_id, "running", session_id),
+                     &response)) {
+      return false;
+    }
+    if (StringField(response, "type") != "task_updated") {
+      ADD_FAILURE() << "update failed: " << protocol::SerializeJson(response);
+      return false;
+    }
+    return StringField(ObjectField(response, "task"), "state") == "running";
+  }
+
+  std::int64_t AcquireLease(WsClient* worker, std::int64_t task_id,
+                            const std::string& repo,
+                            const std::string& path_glob,
+                            std::int64_t ttl_ms,
+                            const std::string& session_id = {}) {
+    boost::json::object response;
+    if (!RequestJson(worker,
+                     AcquireLeaseFrame(task_id, repo, path_glob, ttl_ms,
+                                       session_id),
+                     &response)) {
+      ADD_FAILURE() << "lease acquire failed";
+      return 0;
+    }
+    if (StringField(response, "type") != "lease_granted") {
+      ADD_FAILURE() << "lease acquire rejected: "
+                    << protocol::SerializeJson(response);
+      return 0;
+    }
+    return IntField(ObjectField(response, "lease"), "id");
+  }
+
+  bool WaitForItemState(const std::string& cookie, const std::string& path,
+                        std::string_view id_key, std::int64_t id,
+                        const std::string& expected_state,
+                        std::chrono::milliseconds timeout,
+                        boost::json::object* out = nullptr) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      boost::json::value value;
+      if (GetApiJson(cookie, path, &value) && value.is_array()) {
+        for (const boost::json::value& item : value.get_array()) {
+          if (!item.is_object()) {
+            continue;
+          }
+          const boost::json::object& object = item.as_object();
+          const boost::json::value* id_value = object.if_contains(id_key);
+          const boost::json::value* state_value = object.if_contains("state");
+          if (id_value != nullptr && id_value->is_int64() &&
+              id_value->get_int64() == id && state_value != nullptr &&
+              state_value->is_string() &&
+              state_value->as_string() == expected_state) {
+            if (out != nullptr) {
+              *out = object;
+            }
+            return true;
+          }
+        }
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+
   bool ConnectWorker(WsClient* client, const std::string& token) {
     return client->Connect(
         port_, "/ws/worker",
@@ -333,6 +655,21 @@ class HubBlackBoxTest : public ::testing::Test {
     return client->Connect(
         port_, "/ws/ui",
         {{"Cookie", "agent_hub_session=" + cookie}});
+  }
+
+  bool ConnectAndRegisterWorker(WsClient* client, const std::string& token,
+                                const std::string& machine_id) {
+    if (!ConnectWorker(client, token)) {
+      return false;
+    }
+    if (!client->Send(MakeHello(machine_id))) {
+      return false;
+    }
+    std::string frame;
+    if (!client->Recv(&frame)) {
+      return false;
+    }
+    return StringField(ParseObject(frame), "type") == "welcome";
   }
 
   bool StartWorker(const std::string& subcommand,
@@ -1488,6 +1825,968 @@ TEST_F(HubBlackBoxTest, WorkerRejectsEventsBeyondSpoolCap) {
                               boost::json::value(payload), &response));
   EXPECT_EQ(response.status, 507u);
   EXPECT_EQ(StringField(ParseObject(response.body), "error"), "spool_full");
+}
+
+TEST_F(HubBlackBoxTest, TaskValidationAndUiNotifications) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  WsClient ui;
+  ASSERT_TRUE(ConnectUi(&ui, cookie));
+
+  HttpResponse response;
+  ASSERT_TRUE(PostApi(cookie, "/api/tasks", "{", &response));
+  EXPECT_EQ(response.status, 400u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_json");
+
+  auto base_task = []() {
+    boost::json::object body;
+    body["title"] = "Fix parser";
+    body["goal"] = "Make tests pass";
+    body["repo"] = "demo";
+    body["base_ref"] = "main";
+    body["required_capabilities"] = boost::json::array();
+    boost::json::array scope;
+    scope.push_back("src/**");
+    body["path_scope"] = std::move(scope);
+    return body;
+  };
+
+  boost::json::object body = base_task();
+  body.erase("title");
+  ASSERT_TRUE(PostApi(cookie, "/api/tasks", protocol::SerializeJson(body),
+                      &response));
+  EXPECT_EQ(response.status, 400u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_request");
+
+  body = base_task();
+  body["path_scope"] = boost::json::array();
+  ASSERT_TRUE(PostApi(cookie, "/api/tasks", protocol::SerializeJson(body),
+                      &response));
+  EXPECT_EQ(response.status, 400u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_request");
+
+  body = base_task();
+  boost::json::array bad_capabilities;
+  bad_capabilities.push_back(7);
+  body["required_capabilities"] = std::move(bad_capabilities);
+  ASSERT_TRUE(PostApi(cookie, "/api/tasks", protocol::SerializeJson(body),
+                      &response));
+  EXPECT_EQ(response.status, 400u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_request");
+
+  for (const char* invalid_glob :
+       {"../secret", "/abs/path", "C:/repo/file", "src\\file",
+        "src//file", "src/./file"}) {
+    body = base_task();
+    boost::json::array scope;
+    scope.push_back(invalid_glob);
+    body["path_scope"] = std::move(scope);
+    ASSERT_TRUE(PostApi(cookie, "/api/tasks", protocol::SerializeJson(body),
+                        &response))
+        << invalid_glob;
+    EXPECT_EQ(response.status, 400u) << invalid_glob;
+    EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+              "invalid_path_glob")
+        << invalid_glob;
+  }
+
+  body = base_task();
+  boost::json::array capabilities;
+  capabilities.push_back("os:linux");
+  body["required_capabilities"] = std::move(capabilities);
+  ASSERT_TRUE(PostApi(cookie, "/api/tasks", protocol::SerializeJson(body),
+                      &response));
+  ASSERT_EQ(response.status, 200u);
+  const boost::json::object create_body = ParseObject(response.body);
+  EXPECT_TRUE(BoolField(create_body, "ok"));
+  const boost::json::object task = ObjectField(create_body, "task");
+  const std::int64_t task_id = IntField(task, "id");
+  EXPECT_GT(task_id, 0);
+  EXPECT_EQ(StringField(task, "title"), "Fix parser");
+  EXPECT_EQ(StringField(task, "repo"), "demo");
+  EXPECT_EQ(StringField(task, "state"), "pending");
+  EXPECT_EQ(StringField(task, "branch"), "");
+  EXPECT_EQ(StringField(task, "owner_machine"), "");
+  EXPECT_EQ(StringField(task, "owner_session"), "");
+  const boost::json::value* caps = task.if_contains("required_capabilities");
+  ASSERT_NE(caps, nullptr);
+  ASSERT_TRUE(caps->is_array());
+  EXPECT_EQ(caps->get_array().size(), 1u);
+
+  boost::json::object notification;
+  ASSERT_TRUE(RecvNotificationOfType(&ui, "task", &notification));
+  EXPECT_EQ(IntField(notification, "task_id"), task_id);
+
+  ASSERT_TRUE(GetApi(cookie, "/api/tasks", &response));
+  ASSERT_EQ(response.status, 200u);
+  const boost::json::array tasks = ParseArray(response.body);
+  ASSERT_EQ(tasks.size(), 1u);
+  EXPECT_EQ(IntField(tasks[0].as_object(), "id"), task_id);
+  EXPECT_EQ(StringField(tasks[0].as_object(), "state"), "pending");
+
+  ASSERT_TRUE(HubRequest(port_, "POST", "/api/tasks",
+                         protocol::SerializeJson(body),
+                         {{"Content-Type", "application/json"}}, &response));
+  EXPECT_EQ(response.status, 401u);
+}
+
+TEST_F(HubBlackBoxTest, TaskClaimCapabilityGateContentionAndLeaseConflict) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  std::int64_t task_missing = 0;
+  std::int64_t task_main = 0;
+  std::int64_t task_race = 0;
+  std::int64_t task_lease = 0;
+  std::int64_t task_blocked = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Needs magic", "demo", {"tool:magic"},
+                         {"src/**"}, &task_missing));
+  ASSERT_TRUE(CreateTask(cookie, "Main task", "demo", {}, {"src/**"},
+                         &task_main));
+  ASSERT_TRUE(CreateTask(cookie, "Race task", "demo", {"os:linux"},
+                         {"docs/**"}, &task_race));
+  ASSERT_TRUE(CreateTask(cookie, "Lease owner", "demo", {}, {"src/app/**"},
+                         &task_lease));
+  ASSERT_TRUE(CreateTask(cookie, "Blocked task", "demo", {},
+                         {"src/app/**"}, &task_blocked));
+
+  WsClient raw;
+  ASSERT_TRUE(ConnectWorker(&raw, kWorkerTokenA));
+  boost::json::object response;
+  ASSERT_TRUE(RequestJson(&raw, ClaimTaskFrame(task_main), &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "not_registered");
+  raw.Close();
+
+  WsClient worker_a;
+  WsClient worker_b;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_a, kWorkerTokenA, "machine-a"));
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_b, kWorkerTokenB, "machine-b"));
+
+  ASSERT_TRUE(RequestJson(&worker_a, ClaimTaskFrame(task_missing), &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "capability_missing");
+
+  ASSERT_TRUE(RequestJson(
+      &worker_a, ClaimTaskFrame(task_main, "session-a", "claim-1"),
+      &response));
+  EXPECT_EQ(StringField(response, "type"), "task_claimed");
+  EXPECT_EQ(StringField(response, "correlation_id"), "claim-1");
+  const boost::json::object claimed = ObjectField(response, "task");
+  EXPECT_EQ(StringField(claimed, "state"), "claimed");
+  EXPECT_EQ(StringField(claimed, "owner_machine"), "machine-a");
+  EXPECT_EQ(StringField(claimed, "owner_session"), "session-a");
+  EXPECT_EQ(StringField(claimed, "branch"),
+            "agent/machine-a-" + std::to_string(task_main));
+
+  ASSERT_TRUE(RequestJson(&worker_b, ClaimTaskFrame(task_main), &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "task_conflict");
+
+  ASSERT_TRUE(RequestJson(&worker_b, UpdateTaskFrame(task_main, "running"),
+                         &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "task_not_owned");
+
+  boost::json::object response_a;
+  boost::json::object response_b;
+  bool race_a_sent = false;
+  bool race_b_sent = false;
+  std::thread thread_a([&]() {
+    race_a_sent = RequestJson(
+        &worker_a, ClaimTaskFrame(task_race, "race-a", "race-a"), &response_a);
+  });
+  std::thread thread_b([&]() {
+    race_b_sent = RequestJson(
+        &worker_b, ClaimTaskFrame(task_race, "race-b", "race-b"), &response_b);
+  });
+  thread_a.join();
+  thread_b.join();
+  ASSERT_TRUE(race_a_sent);
+  ASSERT_TRUE(race_b_sent);
+  const bool a_won = StringField(response_a, "type") == "task_claimed";
+  const bool b_won = StringField(response_b, "type") == "task_claimed";
+  EXPECT_NE(a_won, b_won);
+  const boost::json::object& loser = a_won ? response_b : response_a;
+  EXPECT_EQ(StringField(loser, "type"), "error");
+  EXPECT_EQ(StringField(loser, "code"), "task_conflict");
+
+  ASSERT_TRUE(ClaimAndStart(&worker_a, task_lease, "lease-owner"));
+  const std::int64_t held_lease = AcquireLease(
+      &worker_a, task_lease, "demo", "src/app/main.cc", 60000);
+  ASSERT_GT(held_lease, 0);
+
+  ASSERT_TRUE(RequestJson(&worker_a, ClaimTaskFrame(task_blocked), &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "lease_conflict");
+  EXPECT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", task_blocked,
+                               "pending", std::chrono::seconds(2)));
+
+  ASSERT_TRUE(RequestJson(&worker_b, ClaimTaskFrame(task_blocked), &response));
+  EXPECT_EQ(StringField(response, "type"), "task_claimed");
+  EXPECT_EQ(StringField(ObjectField(response, "task"), "owner_machine"),
+            "machine-b");
+
+  ASSERT_TRUE(RequestJson(&worker_b, ClaimTaskFrame(999999), &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "task_not_found");
+}
+
+TEST_F(HubBlackBoxTest, TaskLifecycleAndCancellation) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  std::int64_t task_done = 0;
+  std::int64_t task_cancel = 0;
+  std::int64_t task_fail = 0;
+  std::int64_t task_pending_cancel = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Finish task", "demo", {}, {"src/**"},
+                         &task_done));
+  ASSERT_TRUE(CreateTask(cookie, "Cancel task", "demo", {}, {"src/**"},
+                         &task_cancel));
+  ASSERT_TRUE(CreateTask(cookie, "Fail task", "demo", {}, {"src/**"},
+                         &task_fail));
+  ASSERT_TRUE(CreateTask(cookie, "Pending cancel", "demo", {},
+                         {"src/**"}, &task_pending_cancel));
+  WsClient worker_a;
+  WsClient worker_b;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_a, kWorkerTokenA, "machine-a"));
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_b, kWorkerTokenB, "machine-b"));
+
+  boost::json::object response;
+  ASSERT_TRUE(RequestJson(
+      &worker_a, ClaimTaskFrame(task_done, "s1", "claim-1"), &response));
+  EXPECT_EQ(StringField(response, "type"), "task_claimed");
+  ASSERT_TRUE(RequestJson(&worker_a,
+                         UpdateTaskFrame(task_done, "running", "s1-run",
+                                         "run-1"),
+                         &response));
+  EXPECT_EQ(StringField(response, "type"), "task_updated");
+  EXPECT_EQ(StringField(response, "correlation_id"), "run-1");
+  EXPECT_EQ(StringField(ObjectField(response, "task"), "state"), "running");
+  EXPECT_EQ(StringField(ObjectField(response, "task"), "owner_session"),
+            "s1-run");
+  const std::int64_t done_lease =
+      AcquireLease(&worker_a, task_done, "demo", "src/**", 60000);
+  ASSERT_GT(done_lease, 0);
+
+  ASSERT_TRUE(RequestJson(
+      &worker_a, UpdateTaskFrame(task_done, "done", {}, "done-1"),
+      &response));
+  EXPECT_EQ(StringField(response, "type"), "task_updated");
+  EXPECT_EQ(StringField(response, "correlation_id"), "done-1");
+  EXPECT_EQ(StringField(ObjectField(response, "task"), "state"), "done");
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/leases", "id", done_lease,
+                               "released", std::chrono::seconds(2)));
+  ASSERT_TRUE(RequestJson(&worker_a, RenewLeaseFrame(done_lease, 60000),
+                         &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "lease_not_held");
+  ASSERT_TRUE(RequestJson(&worker_a, UpdateTaskFrame(task_done, "running"),
+                         &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "invalid_state");
+
+  ASSERT_TRUE(ClaimAndStart(&worker_a, task_fail, "sf"));
+  const std::int64_t fail_lease =
+      AcquireLease(&worker_a, task_fail, "demo", "src/**", 60000);
+  ASSERT_GT(fail_lease, 0);
+  ASSERT_TRUE(RequestJson(&worker_a,
+                         UpdateTaskFrame(task_fail, "failed", {}, "fail-1"),
+                         &response));
+  EXPECT_EQ(StringField(response, "type"), "task_updated");
+  EXPECT_EQ(StringField(ObjectField(response, "task"), "state"), "failed");
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/leases", "id", fail_lease,
+                               "released", std::chrono::seconds(2)));
+
+  HttpResponse pending_cancel_response;
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(task_pending_cancel) +
+                          "/cancel",
+                      "", &pending_cancel_response));
+  ASSERT_EQ(pending_cancel_response.status, 200u);
+  EXPECT_EQ(StringField(ObjectField(ParseObject(pending_cancel_response.body),
+                                    "task"),
+                        "state"),
+            "cancelled");
+
+  ASSERT_TRUE(ClaimAndStart(&worker_a, task_cancel, "s2"));
+  const std::int64_t cancel_lease =
+      AcquireLease(&worker_a, task_cancel, "demo", "src/**", 60000);
+  ASSERT_GT(cancel_lease, 0);
+  boost::json::object operation;
+  operation["kind"] = "argv";
+  boost::json::array argv;
+  argv.push_back("rm");
+  argv.push_back("-rf");
+  argv.push_back("tmp");
+  operation["argv"] = std::move(argv);
+  ASSERT_TRUE(RequestJson(
+      &worker_a, GateRequestFrame(task_cancel, "s2", operation,
+                                  "destructive command", "gate-1"),
+      &response));
+  EXPECT_EQ(StringField(response, "type"), "gate_pending");
+  EXPECT_EQ(StringField(response, "correlation_id"), "gate-1");
+  const boost::json::object pending_gate = ObjectField(response, "gate");
+  const std::int64_t gate_id = IntField(pending_gate, "id");
+  EXPECT_EQ(StringField(pending_gate, "state"), "pending");
+  EXPECT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", task_cancel,
+                               "waiting_gate", std::chrono::seconds(2)));
+
+  ASSERT_TRUE(RequestJson(&worker_a, UpdateTaskFrame(task_cancel, "done"),
+                         &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "invalid_state");
+
+  const std::string cancel_target =
+      "/api/tasks/" + std::to_string(task_cancel) + "/cancel";
+  HttpResponse http_response;
+  ASSERT_TRUE(PostApi(cookie, cancel_target, "", &http_response));
+  ASSERT_EQ(http_response.status, 200u);
+  const boost::json::object cancel_body = ParseObject(http_response.body);
+  EXPECT_TRUE(BoolField(cancel_body, "ok"));
+  EXPECT_EQ(StringField(ObjectField(cancel_body, "task"), "state"),
+            "cancelled");
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/leases", "id", cancel_lease,
+                               "released", std::chrono::seconds(2)));
+  boost::json::object gate_snapshot;
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/gates", "id", gate_id, "denied",
+                               std::chrono::seconds(2), &gate_snapshot));
+  EXPECT_EQ(StringField(gate_snapshot, "decided_by"), "task_cancelled");
+
+  std::vector<boost::json::object> pushes;
+  ASSERT_TRUE(RecvNotifications(&worker_a,
+                                {"lease_revoked", "gate_decision"}, &pushes))
+      << ReadFileOrEmpty(log_path_);
+  bool saw_lease_push = false;
+  bool saw_gate_push = false;
+  for (const boost::json::object& push : pushes) {
+    const std::string type = StringField(push, "type");
+    if (type == "lease_revoked") {
+      const boost::json::object lease = ObjectField(push, "lease");
+      EXPECT_EQ(IntField(lease, "id"), cancel_lease);
+      EXPECT_EQ(StringField(lease, "state"), "released");
+      saw_lease_push = true;
+    } else if (type == "gate_decision") {
+      const boost::json::object gate = ObjectField(push, "gate");
+      EXPECT_EQ(IntField(gate, "id"), gate_id);
+      EXPECT_EQ(StringField(gate, "state"), "denied");
+      EXPECT_EQ(StringField(gate, "decided_by"), "task_cancelled");
+      saw_gate_push = true;
+    }
+  }
+  EXPECT_TRUE(saw_lease_push);
+  EXPECT_TRUE(saw_gate_push);
+
+  ASSERT_TRUE(PostApi(cookie, cancel_target, "", &http_response));
+  EXPECT_EQ(http_response.status, 409u);
+  EXPECT_EQ(StringField(ParseObject(http_response.body), "error"),
+            "invalid_state");
+  ASSERT_TRUE(PostApi(cookie, "/api/tasks/999999/cancel", "", &http_response));
+  EXPECT_EQ(http_response.status, 404u);
+  EXPECT_EQ(StringField(ParseObject(http_response.body), "error"),
+            "not_found");
+  ASSERT_TRUE(HubRequest(port_, "POST", cancel_target, "", {},
+                         &http_response));
+  EXPECT_EQ(http_response.status, 401u);
+
+  ASSERT_TRUE(RequestJson(&worker_b, ClaimTaskFrame(task_cancel), &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "invalid_state");
+}
+
+TEST_F(HubBlackBoxTest, LeaseLifecycleOverlapRenewRevokeExpiryDisconnect) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  std::int64_t task_a = 0;
+  std::int64_t task_b = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Lease A", "demo", {}, {"src/**", "docs/**"},
+                         &task_a));
+  ASSERT_TRUE(CreateTask(cookie, "Lease B", "demo", {}, {"src/**", "docs/**"},
+                         &task_b));
+  WsClient worker_a;
+  WsClient worker_b;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_a, kWorkerTokenA, "machine-a"));
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_b, kWorkerTokenB, "machine-b"));
+  ASSERT_TRUE(ClaimAndStart(&worker_a, task_a, "s1"));
+  ASSERT_TRUE(ClaimAndStart(&worker_b, task_b, "s2"));
+
+  boost::json::object response;
+  ASSERT_TRUE(RequestJson(
+      &worker_a, AcquireLeaseFrame(task_a, "demo", "../escape", 5000),
+      &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "invalid_path_glob");
+  ASSERT_TRUE(RequestJson(
+      &worker_a, AcquireLeaseFrame(task_a, "other", "src/a", 5000),
+      &response));
+  EXPECT_EQ(StringField(response, "code"), "invalid_lease");
+  ASSERT_TRUE(RequestJson(
+      &worker_a, AcquireLeaseFrame(task_a, "demo", "src/a", 0),
+      &response));
+  EXPECT_EQ(StringField(response, "code"), "invalid_lease");
+  ASSERT_TRUE(RequestJson(
+      &worker_a,
+      AcquireLeaseFrame(task_a, "demo", "src/a", 86400001), &response));
+  EXPECT_EQ(StringField(response, "code"), "invalid_lease");
+  ASSERT_TRUE(RequestJson(
+      &worker_b, AcquireLeaseFrame(task_a, "demo", "docs/a", 5000),
+      &response));
+  EXPECT_EQ(StringField(response, "code"), "task_not_owned");
+
+  ASSERT_TRUE(RequestJson(
+      &worker_a,
+      AcquireLeaseFrame(task_a, "demo", "src/app/**", 60000, "s1",
+                        "lease-1"),
+      &response));
+  EXPECT_EQ(StringField(response, "type"), "lease_granted");
+  EXPECT_EQ(StringField(response, "correlation_id"), "lease-1");
+  const boost::json::object first_lease = ObjectField(response, "lease");
+  const std::int64_t lease_a1 = IntField(first_lease, "id");
+  EXPECT_EQ(StringField(first_lease, "state"), "active");
+  EXPECT_EQ(StringField(first_lease, "holder_machine"), "machine-a");
+  EXPECT_EQ(StringField(first_lease, "holder_session"), "s1");
+  EXPECT_EQ(IntField(first_lease, "task_id"), task_a);
+  const std::int64_t first_expires =
+      IntField(first_lease, "expires_at_ms");
+  EXPECT_GT(first_expires, IntField(first_lease, "granted_at_ms"));
+
+  ASSERT_TRUE(RequestJson(
+      &worker_a,
+      AcquireLeaseFrame(task_a, "demo", "src/app/main.cc", 5000),
+      &response));
+  EXPECT_EQ(StringField(response, "code"), "lease_conflict");
+  ASSERT_TRUE(RequestJson(
+      &worker_b,
+      AcquireLeaseFrame(task_b, "demo", "src/app/*.cc", 5000), &response));
+  EXPECT_EQ(StringField(response, "code"), "lease_conflict");
+  ASSERT_TRUE(RequestJson(
+      &worker_b,
+      AcquireLeaseFrame(task_b, "demo", "src/App/main.cc", 5000),
+      &response));
+  EXPECT_EQ(StringField(response, "code"), "lease_conflict");
+  const std::int64_t lease_b1 =
+      AcquireLease(&worker_b, task_b, "demo", "src/app2/**", 60000, "s2");
+  ASSERT_GT(lease_b1, 0);
+  const std::int64_t lease_a_docs =
+      AcquireLease(&worker_a, task_a, "demo", "docs/main.md", 60000, "s1");
+  ASSERT_GT(lease_a_docs, 0);
+  ASSERT_TRUE(RequestJson(
+      &worker_b,
+      AcquireLeaseFrame(task_b, "demo", "docs/????.md", 5000),
+      &response));
+  EXPECT_EQ(StringField(response, "code"), "lease_conflict");
+  ASSERT_TRUE(RequestJson(
+      &worker_b,
+      AcquireLeaseFrame(task_b, "demo", "docs/m?in.md", 5000),
+      &response));
+  EXPECT_EQ(StringField(response, "code"), "lease_conflict");
+  ASSERT_TRUE(RequestJson(&worker_a, ReleaseLeaseFrame(lease_a_docs),
+                         &response));
+  EXPECT_EQ(StringField(response, "type"), "lease_released");
+  const std::int64_t lease_a_docs_wildcard = AcquireLease(
+      &worker_a, task_a, "demo", "docs/m?in.md", 60000, "s1");
+  ASSERT_GT(lease_a_docs_wildcard, 0);
+  std::int64_t task_scope_conflict = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Scope conflict", "demo", {},
+                         {"docs/main.md"}, &task_scope_conflict));
+  ASSERT_TRUE(
+      RequestJson(&worker_a, ClaimTaskFrame(task_scope_conflict), &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "lease_conflict");
+  ASSERT_TRUE(RequestJson(&worker_a,
+                         ReleaseLeaseFrame(lease_a_docs_wildcard),
+                         &response));
+  EXPECT_EQ(StringField(response, "type"), "lease_released");
+
+  ASSERT_TRUE(RequestJson(
+      &worker_a, RenewLeaseFrame(lease_a1, 60000, "renew-1"), &response));
+  EXPECT_EQ(StringField(response, "type"), "lease_renewed");
+  EXPECT_EQ(StringField(response, "correlation_id"), "renew-1");
+  const boost::json::object renewed = ObjectField(response, "lease");
+  EXPECT_EQ(IntField(renewed, "id"), lease_a1);
+  EXPECT_GE(IntField(renewed, "expires_at_ms"), first_expires);
+  ASSERT_TRUE(RequestJson(&worker_b, RenewLeaseFrame(lease_a1, 60000),
+                         &response));
+  EXPECT_EQ(StringField(response, "code"), "lease_not_held");
+  ASSERT_TRUE(RequestJson(&worker_a, RenewLeaseFrame(999999, 60000),
+                         &response));
+  EXPECT_EQ(StringField(response, "code"), "lease_not_found");
+  ASSERT_TRUE(RequestJson(&worker_a, RenewLeaseFrame(lease_a1, 0),
+                         &response));
+  EXPECT_EQ(StringField(response, "code"), "invalid_lease");
+  ASSERT_TRUE(RequestJson(&worker_a,
+                         RenewLeaseFrame(lease_a1, 86400001), &response));
+  EXPECT_EQ(StringField(response, "code"), "invalid_lease");
+
+  ASSERT_TRUE(RequestJson(
+      &worker_b, ReleaseLeaseFrame(lease_b1, "release-1"), &response));
+  EXPECT_EQ(StringField(response, "type"), "lease_released");
+  EXPECT_EQ(StringField(response, "correlation_id"), "release-1");
+  EXPECT_EQ(StringField(ObjectField(response, "lease"), "state"),
+            "released");
+  ASSERT_TRUE(RequestJson(&worker_b, RenewLeaseFrame(lease_b1, 60000),
+                         &response));
+  EXPECT_EQ(StringField(response, "code"), "lease_not_held");
+  ASSERT_TRUE(RequestJson(&worker_b, ReleaseLeaseFrame(lease_b1),
+                         &response));
+  EXPECT_EQ(StringField(response, "code"), "lease_not_held");
+
+  const std::int64_t lease_a2 =
+      AcquireLease(&worker_a, task_a, "demo", "src/lib/**", 60000, "s1");
+  ASSERT_GT(lease_a2, 0);
+  const std::string revoke_target =
+      "/api/leases/" + std::to_string(lease_a2) + "/revoke";
+  HttpResponse http_response;
+  ASSERT_TRUE(PostApi(cookie, revoke_target, "", &http_response));
+  ASSERT_EQ(http_response.status, 200u);
+  const boost::json::object revoke_body = ParseObject(http_response.body);
+  EXPECT_TRUE(BoolField(revoke_body, "revoked"));
+  const boost::json::object revoked_lease =
+      ObjectField(revoke_body, "lease");
+  EXPECT_EQ(IntField(revoked_lease, "id"), lease_a2);
+  EXPECT_EQ(StringField(revoked_lease, "state"), "revoked");
+  std::vector<boost::json::object> pushes;
+  ASSERT_TRUE(RecvNotifications(&worker_a, {"lease_revoked"}, &pushes));
+  const boost::json::object pushed_revoke =
+      ObjectField(pushes[0], "lease");
+  EXPECT_EQ(IntField(pushed_revoke, "id"), lease_a2);
+  EXPECT_EQ(StringField(pushed_revoke, "state"), "revoked");
+  ASSERT_TRUE(PostApi(cookie, revoke_target, "", &http_response));
+  EXPECT_EQ(http_response.status, 409u);
+  EXPECT_EQ(StringField(ParseObject(http_response.body), "error"),
+            "invalid_state");
+  ASSERT_TRUE(PostApi(cookie, "/api/leases/999999/revoke", "",
+                      &http_response));
+  EXPECT_EQ(http_response.status, 404u);
+  ASSERT_TRUE(HubRequest(port_, "POST", revoke_target, "", {},
+                         &http_response));
+  EXPECT_EQ(http_response.status, 401u);
+
+  const std::int64_t lease_a3 =
+      AcquireLease(&worker_a, task_a, "demo", "src/tmp/**", 150, "s1");
+  ASSERT_GT(lease_a3, 0);
+  boost::json::object expired_lease;
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/leases", "id", lease_a3,
+                               "expired", std::chrono::seconds(5),
+                               &expired_lease));
+  pushes.clear();
+  ASSERT_TRUE(RecvNotifications(&worker_a, {"lease_revoked"}, &pushes));
+  const boost::json::object pushed_expiry =
+      ObjectField(pushes[0], "lease");
+  EXPECT_EQ(IntField(pushed_expiry, "id"), lease_a3);
+  EXPECT_EQ(StringField(pushed_expiry, "state"), "expired");
+
+  const std::int64_t lease_b3 =
+      AcquireLease(&worker_b, task_b, "demo", "src/tmp/file", 60000, "s2");
+  ASSERT_GT(lease_b3, 0);
+  ASSERT_TRUE(RequestJson(&worker_b, ReleaseLeaseFrame(lease_b3),
+                         &response));
+  EXPECT_EQ(StringField(response, "type"), "lease_released");
+
+  const std::int64_t lease_a4 =
+      AcquireLease(&worker_a, task_a, "demo", "src/disc/**", 60000, "s1");
+  ASSERT_GT(lease_a4, 0);
+  worker_a.Close();
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/leases", "id", lease_a4,
+                               "released", std::chrono::seconds(5)));
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/leases", "id", lease_a1,
+                               "released", std::chrono::seconds(5)));
+  const std::int64_t lease_b4 =
+      AcquireLease(&worker_b, task_b, "demo", "src/app/**", 60000, "s2");
+  ASSERT_GT(lease_b4, 0);
+  worker_b.Close();
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/leases", "id", lease_b4,
+                               "released", std::chrono::seconds(5)));
+}
+
+TEST_F(HubBlackBoxTest, WorkerReconnectKeepsLeasesUntilReplacementEnds) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  std::int64_t task_id = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Reconnect lease", "demo", {},
+                         {"src/**"}, &task_id));
+  WsClient worker_a;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_a, kWorkerTokenA, "machine-a"));
+  ASSERT_TRUE(ClaimAndStart(&worker_a, task_id, "s1"));
+  const std::int64_t lease_id = AcquireLease(
+      &worker_a, task_id, "demo", "src/reconnect/**", 60000, "s1");
+  ASSERT_GT(lease_id, 0);
+
+  WsClient replacement;
+  ASSERT_TRUE(ConnectWorker(&replacement, kWorkerTokenA));
+  ASSERT_TRUE(replacement.Send("{"));
+  std::string frame;
+  ASSERT_TRUE(replacement.Recv(&frame));
+  const boost::json::object bad_frame = ParseObject(frame);
+  EXPECT_EQ(StringField(bad_frame, "type"), "error");
+  EXPECT_EQ(StringField(bad_frame, "code"), "bad_json");
+  worker_a.Close();
+  const auto observe_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+  bool lease_active = true;
+  while (std::chrono::steady_clock::now() < observe_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    boost::json::value leases;
+    ASSERT_TRUE(GetApiJson(cookie, "/api/leases", &leases));
+    for (const boost::json::value& item : leases.as_array()) {
+      if (!item.is_object()) {
+        continue;
+      }
+      const boost::json::object& lease = item.as_object();
+      if (IntField(lease, "id") == lease_id &&
+          StringField(lease, "state") != "active") {
+        lease_active = false;
+      }
+    }
+    if (!lease_active) {
+      break;
+    }
+  }
+  EXPECT_TRUE(lease_active);
+
+  replacement.Close();
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/leases", "id", lease_id,
+                               "released", std::chrono::seconds(5)));
+}
+
+TEST_F(HubBlackBoxTest, RevokeExpiredUnsweptLeaseMarksExpired) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  std::int64_t task_id = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Expired revoke", "demo", {},
+                         {"src/**"}, &task_id));
+  WsClient worker_a;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_a, kWorkerTokenA, "machine-a"));
+  ASSERT_TRUE(ClaimAndStart(&worker_a, task_id, "s1"));
+  // Align just after a sweep so the short lease is still active when revoked.
+  const std::int64_t align_lease = AcquireLease(
+      &worker_a, task_id, "demo", "src/align/**", 1, "s1");
+  ASSERT_GT(align_lease, 0);
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/leases", "id", align_lease,
+                               "expired", std::chrono::seconds(5)));
+  std::vector<boost::json::object> pushes;
+  ASSERT_TRUE(RecvNotifications(&worker_a, {"lease_revoked"}, &pushes));
+  const std::int64_t lease_id = AcquireLease(
+      &worker_a, task_id, "demo", "src/revoke/**", 1, "s1");
+  ASSERT_GT(lease_id, 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  HttpResponse response;
+  const std::string target =
+      "/api/leases/" + std::to_string(lease_id) + "/revoke";
+  ASSERT_TRUE(PostApi(cookie, target, "", &response));
+  ASSERT_EQ(response.status, 200u);
+  const boost::json::object body = ParseObject(response.body);
+  EXPECT_FALSE(BoolField(body, "revoked"));
+  const boost::json::object lease = ObjectField(body, "lease");
+  EXPECT_EQ(StringField(lease, "state"), "expired");
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/leases", "id", lease_id,
+                               "expired", std::chrono::seconds(2)));
+}
+
+TEST_F(HubBlackBoxTest, GateLifecycleApproveDenyAndLeaseRelease) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  std::int64_t task_id = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Risky task", "demo", {}, {"src/**"},
+                         &task_id));
+  WsClient worker_a;
+  WsClient worker_b;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_a, kWorkerTokenA, "machine-a"));
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_b, kWorkerTokenB, "machine-b"));
+
+  boost::json::object response;
+  ASSERT_TRUE(RequestJson(
+      &worker_a, ClaimTaskFrame(task_id, "s1", "claim-1"), &response));
+  EXPECT_EQ(StringField(response, "type"), "task_claimed");
+  boost::json::object push_op;
+  push_op["kind"] = "argv";
+  boost::json::array push_argv;
+  push_argv.push_back("git");
+  push_argv.push_back("push");
+  push_argv.push_back("--force-with-lease");
+  push_argv.push_back("origin");
+  push_argv.push_back("main");
+  push_op["argv"] = std::move(push_argv);
+  ASSERT_TRUE(RequestJson(
+      &worker_a,
+      GateRequestFrame(task_id, "s1", push_op, "forced push", "gate-0"),
+      &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "invalid_state");
+  ASSERT_TRUE(RequestJson(
+      &worker_b, GateRequestFrame(task_id, "s1", push_op, "forced push"),
+      &response));
+  EXPECT_EQ(StringField(response, "code"), "task_not_owned");
+
+  ASSERT_TRUE(RequestJson(&worker_a, UpdateTaskFrame(task_id, "running", "s1"),
+                         &response));
+  EXPECT_EQ(StringField(response, "type"), "task_updated");
+  const std::int64_t lease_id =
+      AcquireLease(&worker_a, task_id, "demo", "src/**", 60000, "s1");
+  ASSERT_GT(lease_id, 0);
+
+  ASSERT_TRUE(RequestJson(
+      &worker_a,
+      GateRequestFrame(task_id, "s1", push_op, "forced push", "gate-1"),
+      &response));
+  EXPECT_EQ(StringField(response, "type"), "gate_pending");
+  EXPECT_EQ(StringField(response, "correlation_id"), "gate-1");
+  const boost::json::object first_gate = ObjectField(response, "gate");
+  const std::int64_t gate_1 = IntField(first_gate, "id");
+  EXPECT_EQ(StringField(first_gate, "state"), "pending");
+  EXPECT_EQ(StringField(first_gate, "machine_id"), "machine-a");
+  EXPECT_EQ(StringField(first_gate, "session_id"), "s1");
+  EXPECT_EQ(StringField(first_gate, "risk_reason"), "forced push");
+  EXPECT_EQ(StringField(first_gate, "decided_by"), "");
+  const boost::json::value* decided_at =
+      first_gate.if_contains("decided_at_ms");
+  ASSERT_NE(decided_at, nullptr);
+  EXPECT_TRUE(decided_at->is_null());
+  const boost::json::object recorded_op = ObjectField(first_gate, "operation");
+  EXPECT_EQ(StringField(recorded_op, "kind"), "argv");
+  const boost::json::value* recorded_argv = recorded_op.if_contains("argv");
+  ASSERT_NE(recorded_argv, nullptr);
+  ASSERT_TRUE(recorded_argv->is_array());
+  ASSERT_EQ(recorded_argv->get_array().size(), 5u);
+  EXPECT_EQ(recorded_argv->get_array()[2].as_string(), "--force-with-lease");
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", task_id,
+                               "waiting_gate", std::chrono::seconds(2)));
+  ASSERT_TRUE(RequestJson(&worker_a, UpdateTaskFrame(task_id, "done"),
+                         &response));
+  EXPECT_EQ(StringField(response, "code"), "invalid_state");
+
+  const std::string approve_target =
+      "/api/gates/" + std::to_string(gate_1) + "/approve";
+  HttpResponse http_response;
+  ASSERT_TRUE(PostApi(cookie, approve_target, "", &http_response));
+  ASSERT_EQ(http_response.status, 200u);
+  const boost::json::object approve_body = ParseObject(http_response.body);
+  EXPECT_TRUE(BoolField(approve_body, "ok"));
+  const boost::json::object approved_gate =
+      ObjectField(approve_body, "gate");
+  EXPECT_EQ(StringField(approved_gate, "state"), "approved");
+  EXPECT_EQ(StringField(approved_gate, "decided_by"), "operator");
+  EXPECT_GT(IntField(approved_gate, "decided_at_ms"), 0);
+  EXPECT_EQ(StringField(ObjectField(approve_body, "task"), "state"),
+            "running");
+  std::vector<boost::json::object> pushes;
+  ASSERT_TRUE(RecvNotifications(&worker_a, {"gate_decision"}, &pushes));
+  const boost::json::object approved_push =
+      ObjectField(pushes[0], "gate");
+  EXPECT_EQ(IntField(approved_push, "id"), gate_1);
+  EXPECT_EQ(StringField(approved_push, "state"), "approved");
+  EXPECT_EQ(StringField(approved_push, "decided_by"), "operator");
+  ASSERT_TRUE(PostApi(cookie, approve_target, "", &http_response));
+  EXPECT_EQ(http_response.status, 409u);
+  EXPECT_EQ(StringField(ParseObject(http_response.body), "error"),
+            "invalid_state");
+  ASSERT_TRUE(PostApi(cookie, "/api/gates/999999/approve", "",
+                      &http_response));
+  EXPECT_EQ(http_response.status, 404u);
+  ASSERT_TRUE(HubRequest(port_, "POST", approve_target, "", {},
+                         &http_response));
+  EXPECT_EQ(http_response.status, 401u);
+
+  boost::json::object rm_op;
+  rm_op["kind"] = "argv";
+  boost::json::array rm_argv;
+  rm_argv.push_back("rm");
+  rm_argv.push_back("-rf");
+  rm_argv.push_back(".");
+  rm_op["argv"] = std::move(rm_argv);
+  ASSERT_TRUE(RequestJson(
+      &worker_a,
+      GateRequestFrame(task_id, "s1", rm_op, "destructive rm", "gate-2"),
+      &response));
+  EXPECT_EQ(StringField(response, "type"), "gate_pending");
+  const std::int64_t gate_2 = IntField(ObjectField(response, "gate"), "id");
+
+  const std::string deny_target =
+      "/api/gates/" + std::to_string(gate_2) + "/deny";
+  ASSERT_TRUE(PostApi(cookie, deny_target, "", &http_response));
+  ASSERT_EQ(http_response.status, 200u);
+  const boost::json::object deny_body = ParseObject(http_response.body);
+  EXPECT_EQ(StringField(ObjectField(deny_body, "gate"), "state"),
+            "denied");
+  EXPECT_EQ(StringField(ObjectField(deny_body, "task"), "state"), "failed");
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/leases", "id", lease_id,
+                               "released", std::chrono::seconds(2)));
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", task_id,
+                               "failed", std::chrono::seconds(2)));
+  pushes.clear();
+  ASSERT_TRUE(RecvNotifications(
+      &worker_a, {"gate_decision", "lease_revoked"}, &pushes));
+  bool saw_gate_push = false;
+  bool saw_lease_push = false;
+  for (const boost::json::object& push : pushes) {
+    const std::string type = StringField(push, "type");
+    if (type == "gate_decision") {
+      const boost::json::object gate = ObjectField(push, "gate");
+      EXPECT_EQ(IntField(gate, "id"), gate_2);
+      EXPECT_EQ(StringField(gate, "state"), "denied");
+      saw_gate_push = true;
+    } else if (type == "lease_revoked") {
+      const boost::json::object lease = ObjectField(push, "lease");
+      EXPECT_EQ(IntField(lease, "id"), lease_id);
+      EXPECT_EQ(StringField(lease, "state"), "released");
+      saw_lease_push = true;
+    }
+  }
+  EXPECT_TRUE(saw_gate_push);
+  EXPECT_TRUE(saw_lease_push);
+  ASSERT_TRUE(RequestJson(
+      &worker_a, GateRequestFrame(task_id, "s1", rm_op, "destructive rm"),
+      &response));
+  EXPECT_EQ(StringField(response, "code"), "invalid_state");
+  ASSERT_TRUE(RequestJson(&worker_a, UpdateTaskFrame(task_id, "running"),
+                         &response));
+  EXPECT_EQ(StringField(response, "code"), "invalid_state");
+}
+
+TEST_F(HubBlackBoxTest, GateExpiresAsDenied) {
+  process_.Stop(false);
+  port_ = PickFreePort();
+  ASSERT_NE(port_, 0);
+  std::string error_text;
+  ASSERT_TRUE(StartHub(port_, &error_text, kWorkerTokenA,
+                       {"--gate-ttl-ms", "150"}))
+      << error_text;
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  std::int64_t task_id = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Expiring task", "demo", {}, {"src/**"},
+                         &task_id));
+  WsClient worker_a;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_a, kWorkerTokenA, "machine-a"));
+  ASSERT_TRUE(ClaimAndStart(&worker_a, task_id, "s1"));
+  const std::int64_t lease_id =
+      AcquireLease(&worker_a, task_id, "demo", "src/**", 60000, "s1");
+  ASSERT_GT(lease_id, 0);
+  boost::json::object operation;
+  operation["kind"] = "git";
+  operation["action"] = "force-push";
+  boost::json::object response;
+  ASSERT_TRUE(RequestJson(
+      &worker_a,
+      GateRequestFrame(task_id, "s1", operation, "forced push", "gate-1"),
+      &response));
+  ASSERT_EQ(StringField(response, "type"), "gate_pending");
+  const std::int64_t gate_id = IntField(ObjectField(response, "gate"), "id");
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", task_id,
+                               "waiting_gate", std::chrono::seconds(2)));
+
+  boost::json::object expired_gate;
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/gates", "id", gate_id, "denied",
+                               std::chrono::seconds(5), &expired_gate));
+  EXPECT_EQ(StringField(expired_gate, "decided_by"), "expired");
+  const boost::json::value* decided_at =
+      expired_gate.if_contains("decided_at_ms");
+  ASSERT_NE(decided_at, nullptr);
+  EXPECT_TRUE(decided_at->is_int64());
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", task_id,
+                               "failed", std::chrono::seconds(5)));
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/leases", "id", lease_id,
+                               "released", std::chrono::seconds(5)));
+
+  std::vector<boost::json::object> pushes;
+  ASSERT_TRUE(RecvNotifications(
+      &worker_a, {"gate_decision", "lease_revoked"}, &pushes));
+  bool saw_gate_push = false;
+  bool saw_lease_push = false;
+  for (const boost::json::object& push : pushes) {
+    const std::string type = StringField(push, "type");
+    if (type == "gate_decision") {
+      const boost::json::object gate = ObjectField(push, "gate");
+      EXPECT_EQ(IntField(gate, "id"), gate_id);
+      EXPECT_EQ(StringField(gate, "state"), "denied");
+      EXPECT_EQ(StringField(gate, "decided_by"), "expired");
+      saw_gate_push = true;
+    } else if (type == "lease_revoked") {
+      const boost::json::object lease = ObjectField(push, "lease");
+      EXPECT_EQ(IntField(lease, "id"), lease_id);
+      EXPECT_EQ(StringField(lease, "state"), "released");
+      saw_lease_push = true;
+    }
+  }
+  EXPECT_TRUE(saw_gate_push);
+  EXPECT_TRUE(saw_lease_push);
+
+  HttpResponse http_response;
+  const std::string approve_target =
+      "/api/gates/" + std::to_string(gate_id) + "/approve";
+  ASSERT_TRUE(PostApi(cookie, approve_target, "", &http_response));
+  EXPECT_EQ(http_response.status, 409u);
+  EXPECT_EQ(StringField(ParseObject(http_response.body), "error"),
+            "invalid_state");
+}
+
+TEST_F(HubBlackBoxTest, LedgerMutationsNotifyUi) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  WsClient worker_a;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_a, kWorkerTokenA, "machine-a"));
+  WsClient ui;
+  ASSERT_TRUE(ConnectUi(&ui, cookie));
+
+  std::int64_t task_id = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Notify task", "demo", {}, {"src/**"},
+                         &task_id));
+  boost::json::object notification;
+  ASSERT_TRUE(RecvNotificationOfType(&ui, "task", &notification));
+  EXPECT_EQ(IntField(notification, "task_id"), task_id);
+
+  boost::json::object response;
+  ASSERT_TRUE(RequestJson(&worker_a, ClaimTaskFrame(task_id, "s1"),
+                         &response));
+  ASSERT_TRUE(RecvNotificationOfType(&ui, "task", &notification));
+  EXPECT_EQ(IntField(notification, "task_id"), task_id);
+  ASSERT_TRUE(RequestJson(&worker_a, UpdateTaskFrame(task_id, "running", "s1"),
+                         &response));
+  ASSERT_TRUE(RecvNotificationOfType(&ui, "task", &notification));
+  EXPECT_EQ(IntField(notification, "task_id"), task_id);
+
+  const std::int64_t lease_id =
+      AcquireLease(&worker_a, task_id, "demo", "src/**", 60000, "s1");
+  ASSERT_GT(lease_id, 0);
+  ASSERT_TRUE(RecvNotificationOfType(&ui, "lease", &notification));
+  EXPECT_EQ(IntField(notification, "lease_id"), lease_id);
+
+  HttpResponse http_response;
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/leases/" + std::to_string(lease_id) + "/revoke",
+                      "", &http_response));
+  ASSERT_EQ(http_response.status, 200u);
+  std::vector<boost::json::object> pushes;
+  ASSERT_TRUE(RecvNotifications(&worker_a, {"lease_revoked"}, &pushes));
+  ASSERT_TRUE(RecvNotificationOfType(&ui, "lease", &notification));
+  EXPECT_EQ(IntField(notification, "lease_id"), lease_id);
+
+  boost::json::object operation;
+  operation["kind"] = "argv";
+  boost::json::array argv;
+  argv.push_back("git");
+  argv.push_back("push");
+  argv.push_back("--force");
+  operation["argv"] = std::move(argv);
+  ASSERT_TRUE(RequestJson(
+      &worker_a,
+      GateRequestFrame(task_id, "s1", operation, "forced push"), &response));
+  ASSERT_EQ(StringField(response, "type"), "gate_pending");
+  const std::int64_t gate_id = IntField(ObjectField(response, "gate"), "id");
+  ASSERT_TRUE(RecvNotificationOfType(&ui, "gate", &notification));
+  EXPECT_EQ(IntField(notification, "gate_id"), gate_id);
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/gates/" + std::to_string(gate_id) + "/approve",
+                      "", &http_response));
+  ASSERT_EQ(http_response.status, 200u);
+  pushes.clear();
+  ASSERT_TRUE(RecvNotifications(&worker_a, {"gate_decision"}, &pushes));
+  ASSERT_TRUE(RecvNotificationOfType(&ui, "gate", &notification));
+  EXPECT_EQ(IntField(notification, "gate_id"), gate_id);
 }
 
 TEST_F(HubBlackBoxTest, TlsWorkerConnectsAndVerifiesCaBundle) {

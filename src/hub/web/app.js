@@ -6,6 +6,7 @@ const state = {
   maxActivityItems: 200,
   filters: { q: "", machine_id: "", session_id: "", task_id: "" },
   activityRefreshScheduled: false,
+  ledgerRefreshScheduled: false,
 };
 
 function el(id) {
@@ -27,6 +28,13 @@ function showLogin(message) {
 function showDashboard() {
   el("login-panel").hidden = true;
   el("dashboard").hidden = false;
+  showActionError("");
+}
+
+function showActionError(message) {
+  const banner = el("action-error");
+  banner.textContent = message || "";
+  banner.hidden = !message;
 }
 
 async function api(path, options = {}) {
@@ -159,7 +167,14 @@ function prependActivityEvent(event) {
   }
 }
 
-function renderSimplePanel(panelId, items, describe, emptyText) {
+function appendMeta(parent, text) {
+  const meta = document.createElement("div");
+  meta.className = "card-meta";
+  meta.textContent = text;
+  parent.append(meta);
+}
+
+function renderLedgerList(panelId, items, emptyText, buildItem) {
   const panel = el(panelId);
   panel.replaceChildren();
   if (!items.length) {
@@ -169,13 +184,157 @@ function renderSimplePanel(panelId, items, describe, emptyText) {
   }
   panel.className = "";
   const list = document.createElement("ul");
-  list.className = "feed";
+  list.className = "card-list";
   for (const item of items) {
     const entry = document.createElement("li");
-    entry.textContent = describe(item);
+    buildItem(entry, item);
     list.append(entry);
   }
   panel.append(list);
+}
+
+function addAction(entry, label, className, handler) {
+  let actions = entry.querySelector(".card-actions");
+  if (!actions) {
+    actions = document.createElement("div");
+    actions.className = "card-actions";
+    entry.append(actions);
+  }
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  if (className) {
+    button.className = className;
+  }
+  button.addEventListener("click", () => {
+    Promise.resolve(handler()).catch((error) => console.error(error));
+  });
+  actions.append(button);
+}
+
+async function postJson(path, body) {
+  const options = { method: "POST" };
+  if (body !== null && body !== undefined) {
+    options.headers = { "Content-Type": "application/json" };
+    options.body = JSON.stringify(body);
+  }
+  let response;
+  try {
+    response = await api(path, options);
+  } catch (error) {
+    showActionError("Request failed: " + error.message);
+    return false;
+  }
+  if (response.status === 401) {
+    showLogin("Session expired; sign in again.");
+    return false;
+  }
+  if (!response.ok) {
+    let message = "request failed (" + response.status + ")";
+    try {
+      const payload = await response.json();
+      if (payload && payload.message) {
+        message = payload.message;
+      } else if (payload && payload.error) {
+        message = payload.error;
+      }
+    } catch (error) {
+      console.error(error);
+    }
+    showActionError(message);
+    console.error("action failed: " + path + ": " + message);
+    return false;
+  }
+  showActionError("");
+  return true;
+}
+
+function renderTasks(tasks) {
+  renderLedgerList("tasks-panel", tasks, "No tasks yet.", (entry, task) => {
+    const title = document.createElement("div");
+    title.className = "card-title";
+    title.textContent =
+      "#" + task.id + " " + task.title + " [" + task.state + "]";
+    entry.append(title);
+    const owner = task.owner_machine
+      ? task.owner_machine +
+        (task.owner_session ? "/" + task.owner_session : "")
+      : "-";
+    appendMeta(
+      entry,
+      "repo " + task.repo + " @ " + task.base_ref +
+        " · owner " + owner + " · branch " + (task.branch || "-")
+    );
+    appendMeta(
+      entry,
+      "caps: " +
+        ((task.required_capabilities || []).join(", ") || "-") +
+        " · scope: " + ((task.path_scope || []).join(", ") || "-")
+    );
+    if (!["done", "failed", "cancelled"].includes(task.state)) {
+      addAction(entry, "Cancel", "secondary", async () => {
+        if (await postJson("/api/tasks/" + task.id + "/cancel")) {
+          await refreshLedgerPanels();
+        }
+      });
+    }
+  });
+}
+
+function renderLeases(leases) {
+  renderLedgerList("leases-panel", leases, "No leases yet.", (entry, lease) => {
+    const title = document.createElement("div");
+    title.className = "card-title";
+    title.textContent =
+      "#" + lease.id + " " + lease.holder_machine + " -> " +
+      lease.repo + ":" + lease.path_glob + " [" + lease.state + "]";
+    entry.append(title);
+    appendMeta(
+      entry,
+      "task #" + lease.task_id +
+        (lease.holder_session ? " / " + lease.holder_session : "") +
+        " · expires " + formatTime(lease.expires_at_ms)
+    );
+    if (lease.state === "active") {
+      addAction(entry, "Revoke", "secondary", async () => {
+        if (await postJson("/api/leases/" + lease.id + "/revoke")) {
+          await refreshLedgerPanels();
+        }
+      });
+    }
+  });
+}
+
+function renderGates(gates) {
+  renderLedgerList("gates-panel", gates, "No gates yet.", (entry, gate) => {
+    const title = document.createElement("div");
+    title.className = "card-title";
+    title.textContent =
+      "#" + gate.id + " " + gate.risk_reason + " [" + gate.state + "]";
+    entry.append(title);
+    appendMeta(
+      entry,
+      "task #" + gate.task_id + " · " + gate.machine_id + "/" +
+        (gate.session_id || "-") +
+        (gate.decided_by ? " · decided by " + gate.decided_by : "")
+    );
+    const operation = document.createElement("pre");
+    operation.className = "code";
+    operation.textContent = JSON.stringify(gate.operation, null, 2);
+    entry.append(operation);
+    if (gate.state === "pending") {
+      addAction(entry, "Approve", "approve", async () => {
+        if (await postJson("/api/gates/" + gate.id + "/approve")) {
+          await refreshLedgerPanels();
+        }
+      });
+      addAction(entry, "Deny", "deny", async () => {
+        if (await postJson("/api/gates/" + gate.id + "/deny")) {
+          await refreshLedgerPanels();
+        }
+      });
+    }
+  });
 }
 
 function hasActiveFilters() {
@@ -211,41 +370,34 @@ async function refreshMachines() {
   }
 }
 
-async function refreshAll() {
-  const [machines, events, tasks, leases, gates] = await Promise.all([
-    fetchJson("/api/machines"),
-    fetchJson(activityUrl()),
+async function refreshLedgerPanels() {
+  const [tasks, leases, gates] = await Promise.all([
     fetchJson("/api/tasks"),
     fetchJson("/api/leases"),
     fetchJson("/api/gates"),
+  ]);
+  if (tasks) {
+    renderTasks(tasks);
+  }
+  if (leases) {
+    renderLeases(leases);
+  }
+  if (gates) {
+    renderGates(gates);
+  }
+}
+
+async function refreshAll() {
+  const [machines, events] = await Promise.all([
+    fetchJson("/api/machines"),
+    fetchJson(activityUrl()),
   ]);
   if (!machines) {
     return;
   }
   renderMachines(machines);
   renderActivity(events || []);
-  renderSimplePanel(
-    "tasks-panel",
-    tasks || [],
-    (task) => "#" + task.id + " " + task.title + " [" + task.state + "]",
-    "No tasks yet."
-  );
-  renderSimplePanel(
-    "leases-panel",
-    leases || [],
-    (lease) =>
-      lease.holder_machine + " -> " + lease.repo + ":" + lease.path_glob +
-      " (expires " + formatTime(lease.expires_at_ms) + ")",
-    "No leases yet."
-  );
-  renderSimplePanel(
-    "gates-panel",
-    gates || [],
-    (gate) =>
-      "#" + gate.id + " " + gate.risk_reason + " [" + gate.state + "] " +
-      gate.machine_id + "/" + gate.session_id,
-    "No gates yet."
-  );
+  await refreshLedgerPanels();
 }
 
 function scheduleActivityRefresh() {
@@ -256,6 +408,17 @@ function scheduleActivityRefresh() {
   window.setTimeout(() => {
     state.activityRefreshScheduled = false;
     refreshActivity().catch((error) => console.error(error));
+  }, 100);
+}
+
+function scheduleLedgerRefresh() {
+  if (state.ledgerRefreshScheduled) {
+    return;
+  }
+  state.ledgerRefreshScheduled = true;
+  window.setTimeout(() => {
+    state.ledgerRefreshScheduled = false;
+    refreshLedgerPanels().catch((error) => console.error(error));
   }, 100);
 }
 
@@ -271,6 +434,12 @@ function handleNotification(message) {
     } else {
       prependActivityEvent(message);
     }
+  } else if (
+    message.type === "task" ||
+    message.type === "lease" ||
+    message.type === "gate"
+  ) {
+    scheduleLedgerRefresh();
   }
 }
 
@@ -345,12 +514,36 @@ function handleActivityFilterSubmit(event) {
   refreshActivity().catch((error) => console.error(error));
 }
 
+function parseCommaList(text) {
+  return text
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+async function handleCreateTask(event) {
+  event.preventDefault();
+  const task = {
+    title: el("task-title").value.trim(),
+    goal: el("task-goal").value.trim(),
+    repo: el("task-repo").value.trim(),
+    base_ref: el("task-base-ref").value.trim(),
+    required_capabilities: parseCommaList(el("task-capabilities").value),
+    path_scope: parseCommaList(el("task-scope").value),
+  };
+  if (await postJson("/api/tasks", task)) {
+    el("create-task-form").reset();
+    await refreshLedgerPanels();
+  }
+}
+
 async function boot() {
   el("login-form").addEventListener("submit", handleSubmitLogin);
   el("activity-filter-form").addEventListener(
     "submit",
     handleActivityFilterSubmit
   );
+  el("create-task-form").addEventListener("submit", handleCreateTask);
   try {
     const machines = await fetchJson("/api/machines");
     if (!machines) {

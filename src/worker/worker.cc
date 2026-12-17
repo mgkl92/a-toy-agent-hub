@@ -506,6 +506,11 @@ class Connection : public ConnectionControl,
       }
       return;
     }
+    if (type == protocol::message_type::kLeaseRevoked ||
+        type == protocol::message_type::kGateDecision) {
+      LOG(INFO) << "worker received hub notification: type=" << type;
+      return;
+    }
     LOG(WARNING) << "worker received unsupported hub message type: " << type;
   }
 

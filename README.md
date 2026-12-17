@@ -16,17 +16,37 @@ Implemented and exercised by the black-box test suite:
   checkpoints. Event snapshots support `limit`, `machine_id`, `session_id`,
   `task_id` and FTS5 full-text `q` filters; `POST
   /api/machines/{machine_id}/revoke` revokes a worker token.
+- Coordination API and state machines on the single-writer ledger:
+  `POST /api/tasks` creates a pending task, `POST /api/tasks/{id}/cancel`
+  cancels it and releases its leases, `POST /api/leases/{id}/revoke` revokes an
+  active lease, and `POST /api/gates/{id}/approve` or `/deny` records an
+  operator gate decision. Workers claim and update tasks over `/ws/worker`
+  (`task_claim`, `task_update`), acquire, renew and release time-bounded path
+  leases (`lease_acquire`, `lease_renew`, `lease_release`) and request risky
+  operation gates (`gate_request`). Claims check declared capabilities and
+  same-machine lease conflicts atomically; lease scopes are validated
+  repo-relative POSIX globs with conservative overlap checks (`*`, `?`,
+  `**`). TTL expiry, disconnects, task completion/cancellation and operator
+  revocation end active leases; undecided gates expire as denied after
+  `--gate-ttl-ms` (default 300000) and fail their waiting task. The hub pushes
+  `lease_revoked` and `gate_decision` frames to the owning worker and emits
+  `task`, `lease` and `gate` notifications to WebUI subscribers.
 - Worker WebSocket `/ws/worker`: bearer-token auth (with persisted revocation),
   `hello` → `welcome`, heartbeat, sequenced `events` batches with idempotent
   dedupe on `(machine_id, session_id, seq)`, `cursor_ack` replies and echoed
   `correlation_id` values.
-- WebUI WebSocket `/ws/ui`: HttpOnly-cookie auth, live `machine` and `event`
-  notifications, bounded per-client queue that disconnects slow consumers.
+- WebUI WebSocket `/ws/ui`: HttpOnly-cookie auth, live `machine`, `event`,
+  `task`, `lease` and `gate` notifications, bounded per-client queue that
+  disconnects slow consumers.
+- WebUI panels surface the coordination workflow: create and cancel tasks,
+  inspect and revoke leases, and inspect the exact proposed operation JSON
+  before approving or denying a gate.
 - SQLite (vendored 3.55.0 amalgamation) in WAL mode with the full v1 schema,
   an FTS5 event index, one database worker thread behind a bounded queue,
   read-only snapshot connections and transactional startup migrations.
   Snapshot queries run on the database worker thread, never on the
-  io_context, and all database handlers complete asynchronously.
+  io_context, and all database handlers complete asynchronously. A steady
+  timer runs the lease/gate expiry sweep asynchronously.
 - The hub refuses to bind anywhere except loopback or Tailscale addresses,
   and handles termination signals by cancelling timers/sockets, closing live
   connections, draining queued database work and exiting cleanly; a second
@@ -51,9 +71,8 @@ Implemented and exercised by the black-box test suite:
   `GET /healthz` reports local readiness. Non-loopback ingest bind addresses
   are rejected.
 
-Next slices (tracked in the spec): task/lease/gate APIs and scheduler, git
-worktrees and hooks, checkpoint handoff, pi hook, alerts, service packaging
-and CI matrix.
+Next slices (tracked in the spec): git worktrees and hooks, checkpoint
+handoff, pi hook, alerts, service packaging and CI matrix.
 
 ## Build and test
 
@@ -99,15 +118,18 @@ Options: `--bind` (loopback or Tailscale address only; other addresses are
 refused), `--port`, `--db`, `--operator-token` (required), `--worker-token
 MACHINE_ID=TOKEN` (repeatable, at least one required), `--tls-cert PATH` and
 `--tls-key PATH` (PEM certificate chain and private key; provide both or
-neither), `-h` / `--help`. With both TLS options the same listener serves
-HTTPS and WSS; without them it serves plain HTTP/WS for local development.
+neither), `--gate-ttl-ms N` (undecided gate lifetime, default 300000,
+maximum 24 hours), `-h` / `--help`. With both TLS options the same listener
+serves HTTPS and WSS; without them it serves plain HTTP/WS for local
+development.
 
 The WebUI Activity panel accepts free-text search and machine/session/task
-filters backed by the hub's FTS index, and the Machines panel can revoke a
-worker token. `GET /api/events` accepts `limit`, `machine_id`, `session_id`,
-`task_id` and `q`; `POST /api/machines/{machine_id}/revoke` requires the
-operator session cookie. Revocation persists across restarts and blocks
-reconnection with the same token; re-provisioning the machine with a
+filters backed by the hub's FTS index. The Machines panel can revoke a
+worker token; the Tasks panel can create and cancel tasks; the Leases panel
+can revoke active leases; the Gates panel shows the proposed operation JSON
+with approve/deny controls. `GET /api/events` accepts `limit`, `machine_id`,
+`session_id`, `task_id` and `q`. Revocation persists across restarts and
+blocks reconnection with the same token; re-provisioning the machine with a
 different `--worker-token` clears the revoked flag.
 
 Open `http://127.0.0.1:8787/`, sign in with the operator token, and watch
@@ -146,7 +168,8 @@ curl -X POST http://127.0.0.1:8788/events \
 ## Repository layout
 
 - `src/common/` – logging, crypto helpers (SHA-256, RNG, constant-time
-  compare), clock, Boost exception termination hooks.
+  compare), clock, path-glob validation/overlap, Boost exception
+  termination hooks.
 - `src/protocol/` – shared protocol constants, JSON message parsing and
   frame builders.
 - `src/hub/` – hub executable, HTTP/WebSocket server, SQLite wrapper, ledger
