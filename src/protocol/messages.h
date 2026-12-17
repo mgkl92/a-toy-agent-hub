@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -126,6 +127,47 @@ struct GateRequest {
   std::string risk_reason;
 };
 
+struct TaskInfo {
+  std::int64_t id = 0;
+  std::string title;
+  std::string goal;
+  std::string repo;
+  std::string base_ref;
+  std::string branch;
+  std::vector<std::string> required_capabilities;
+  std::vector<std::string> path_scope;
+  std::string state;
+  std::string owner_machine;
+  std::string owner_session;
+  std::int64_t created_at_ms = 0;
+  std::int64_t updated_at_ms = 0;
+};
+
+struct LeaseInfo {
+  std::int64_t id = 0;
+  std::string repo;
+  std::string path_glob;
+  std::string holder_machine;
+  std::string holder_session;
+  std::int64_t task_id = 0;
+  std::int64_t granted_at_ms = 0;
+  std::int64_t expires_at_ms = 0;
+  std::string state;
+};
+
+struct GateInfo {
+  std::int64_t id = 0;
+  std::int64_t task_id = 0;
+  std::string machine_id;
+  std::string session_id;
+  boost::json::value operation;
+  std::string risk_reason;
+  std::string state;
+  std::string decided_by;
+  std::optional<std::int64_t> decided_at_ms;
+  std::int64_t created_at_ms = 0;
+};
+
 // JSON text helpers. Parsing never throws; failures are returned as values.
 common::Result<boost::json::value> ParseJson(std::string_view text);
 std::string SerializeJson(const boost::json::value& value);
@@ -160,18 +202,46 @@ common::Result<LeaseReleaseRequest> ParseLeaseRelease(
     const boost::json::object& message);
 common::Result<GateRequest> ParseGateRequest(
     const boost::json::object& message);
+common::Result<TaskInfo> ParseTaskInfo(const boost::json::object& object);
+common::Result<LeaseInfo> ParseLeaseInfo(const boost::json::object& object);
+common::Result<GateInfo> ParseGateInfo(const boost::json::object& object);
 
 // Parses hub -> worker frames whose type discriminator has already been
 // checked.
 common::Result<Welcome> ParseWelcome(const boost::json::object& message);
 common::Result<CursorAck> ParseCursorAck(const boost::json::object& message);
 common::Result<ErrorFrame> ParseError(const boost::json::object& message);
+common::Result<TaskInfo> ParseTaskClaimed(const boost::json::object& message);
+common::Result<TaskInfo> ParseTaskUpdated(const boost::json::object& message);
+common::Result<LeaseInfo> ParseLeaseGranted(
+    const boost::json::object& message);
+common::Result<LeaseInfo> ParseLeaseRenewed(
+    const boost::json::object& message);
+common::Result<LeaseInfo> ParseLeaseReleased(
+    const boost::json::object& message);
+common::Result<LeaseInfo> ParseLeaseRevoked(
+    const boost::json::object& message);
+common::Result<GateInfo> ParseGatePending(const boost::json::object& message);
+common::Result<GateInfo> ParseGateDecision(
+    const boost::json::object& message);
 
 // Builds serialized worker -> hub frames.
 std::string BuildHello(const Hello& hello);
 std::string BuildHeartbeat();
 std::string BuildEvents(const std::vector<IncomingEvent>& events,
                         std::string_view correlation_id = {});
+std::string BuildTaskClaim(const TaskClaimRequest& request,
+                           std::string_view correlation_id = {});
+std::string BuildTaskUpdate(const TaskUpdateRequest& request,
+                            std::string_view correlation_id = {});
+std::string BuildLeaseAcquire(const LeaseAcquireRequest& request,
+                              std::string_view correlation_id = {});
+std::string BuildLeaseRenew(const LeaseRenewRequest& request,
+                            std::string_view correlation_id = {});
+std::string BuildLeaseRelease(const LeaseReleaseRequest& request,
+                              std::string_view correlation_id = {});
+std::string BuildGateRequestFrame(const GateRequest& request,
+                                  std::string_view correlation_id = {});
 
 // Builds serialized hub -> worker frames. Responses echo the correlation id
 // of the request they answer when one was supplied.

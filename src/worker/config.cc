@@ -27,6 +27,13 @@ constexpr std::size_t kMinSpoolBytes = 256;
 constexpr std::size_t kMaxSpoolBytes = 1024ULL * 1024ULL * 1024ULL;
 constexpr int kMinIntervalMs = 10;
 constexpr int kMaxIntervalMs = 24 * 60 * 60 * 1000;
+constexpr int kMinPollMs = 20;
+constexpr int kMaxPollMs = 60 * 60 * 1000;
+constexpr int kMinRequestTimeoutMs = 10;
+constexpr int kMaxRequestTimeoutMs = 60 * 60 * 1000;
+constexpr int kMaxTaskTimeoutMs = 24 * 60 * 60 * 1000;
+constexpr int kMinLeaseTtlMs = 1;
+constexpr int kMaxLeaseTtlMs = 24 * 60 * 60 * 1000;
 
 std::string DetectHostname() {
 #ifdef _WIN32
@@ -308,6 +315,73 @@ bool ParseWorkerArgs(int argc, char** argv, WorkerConfig* config, bool* help,
         return false;
       }
       ingest_token = std::string(value);
+    } else if (argument == "--runtime-command") {
+      if (value.empty()) {
+        *error = "--runtime-command must not be empty";
+        return false;
+      }
+      config->runtime_command = std::string(value);
+    } else if (argument == "--runtime-arg") {
+      config->runtime_args.emplace_back(value);
+    } else if (argument == "--worktree-root") {
+      if (value.empty()) {
+        *error = "--worktree-root must not be empty";
+        return false;
+      }
+      config->worktree_root = std::string(value);
+    } else if (argument == "--repo") {
+      const std::size_t equals = value.find('=');
+      if (equals == std::string_view::npos || equals == 0 ||
+          equals + 1 >= value.size()) {
+        *error = "--repo expects NAME=PATH";
+        return false;
+      }
+      config->repos[std::string(value.substr(0, equals))] =
+          std::string(value.substr(equals + 1));
+    } else if (argument == "--git-command") {
+      if (value.empty()) {
+        *error = "--git-command must not be empty";
+        return false;
+      }
+      config->git_command = std::string(value);
+    } else if (argument == "--task-poll-ms") {
+      if (!ParseIntOption(value, kMinPollMs, kMaxPollMs,
+                          &config->task_poll_ms)) {
+        *error = "invalid --task-poll-ms: " + std::string(value);
+        return false;
+      }
+    } else if (argument == "--lease-ttl-ms") {
+      if (!ParseIntOption(value, kMinLeaseTtlMs, kMaxLeaseTtlMs,
+                          &config->lease_ttl_ms)) {
+        *error = "invalid --lease-ttl-ms: " + std::string(value);
+        return false;
+      }
+    } else if (argument == "--task-request-timeout-ms") {
+      if (!ParseIntOption(value, kMinRequestTimeoutMs,
+                          kMaxRequestTimeoutMs,
+                          &config->task_request_timeout_ms)) {
+        *error = "invalid --task-request-timeout-ms: " +
+                 std::string(value);
+        return false;
+      }
+    } else if (argument == "--task-timeout-ms") {
+      if (!ParseIntOption(value, 0, kMaxTaskTimeoutMs,
+                          &config->task_timeout_ms)) {
+        *error = "invalid --task-timeout-ms: " + std::string(value);
+        return false;
+      }
+    } else if (argument == "--protected-branch") {
+      if (value.empty()) {
+        *error = "--protected-branch must not be empty";
+        return false;
+      }
+      config->protected_branches.emplace_back(value);
+    } else if (argument == "--network-allowlist") {
+      if (value.empty()) {
+        *error = "--network-allowlist must not be empty";
+        return false;
+      }
+      config->network_allowlist.emplace_back(value);
     } else {
       *error = "unknown option: " + std::string(argument);
       return false;
@@ -336,6 +410,10 @@ bool ParseWorkerArgs(int argc, char** argv, WorkerConfig* config, bool* help,
   }
   if (config->reconnect_min_ms > config->reconnect_max_ms) {
     *error = "--reconnect-min-ms must not exceed --reconnect-max-ms";
+    return false;
+  }
+  if (!config->runtime_args.empty() && config->runtime_command.empty()) {
+    *error = "--runtime-arg requires --runtime-command";
     return false;
   }
   if (config->command == "run" && ingest_token.empty()) {

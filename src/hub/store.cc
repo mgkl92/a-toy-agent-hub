@@ -1328,50 +1328,29 @@ void Store::ClaimTaskAsync(std::string machine_id,
         if (!BeginTransaction(db, &ec)) {
           return common::Result<TaskRecord>::Failure(ec.message());
         }
-        TaskRecord task;
-        bool found = false;
-        if (!LoadTaskById(db, request.task_id, &task, &found, &ec)) {
-          return RollbackDbFailure<TaskRecord>(db, ec.message());
-        }
-        if (!found) {
-          return RollbackBusinessFailure<TaskRecord>(db, "task_not_found",
-                                                     "task not found");
-        }
-        if (task.state != "pending") {
-          if (task.state == "claimed" || task.state == "running" ||
-              task.state == "waiting_gate") {
-            return RollbackBusinessFailure<TaskRecord>(
-                db, "task_conflict", "task is already claimed");
-          }
-          return RollbackBusinessFailure<TaskRecord>(
-              db, "invalid_state", "task is " + task.state);
-        }
-
         std::vector<std::string> machine_capabilities;
         bool machine_found = false;
-        if (!LoadMachineCapabilities(db, machine_id, &machine_capabilities,
-                                     &machine_found, &ec)) {
-          return RollbackDbFailure<TaskRecord>(db, ec.message());
-        }
-        if (!machine_found) {
-          return RollbackBusinessFailure<TaskRecord>(
-              db, "not_registered", "machine is not registered");
-        }
-        std::vector<std::string> missing;
-        for (const std::string& required : task.required_capabilities) {
-          if (std::find(machine_capabilities.begin(),
-                        machine_capabilities.end(),
-                        required) == machine_capabilities.end()) {
-            missing.push_back(required);
-          }
-        }
-        if (!missing.empty()) {
-          return RollbackBusinessFailure<TaskRecord>(
-              db, "capability_missing",
-              "worker lacks required capabilities: " + JoinStrings(missing));
-        }
-
-        {
+        auto load_machine = [&]() -> bool {
+          return LoadMachineCapabilities(db, machine_id,
+                                         &machine_capabilities, &machine_found,
+                                         &ec);
+        };
+        auto find_missing_capabilities =
+            [&](const TaskRecord& candidate) {
+              std::vector<std::string> missing;
+              for (const std::string& required :
+                   candidate.required_capabilities) {
+                if (std::find(machine_capabilities.begin(),
+                              machine_capabilities.end(),
+                              required) == machine_capabilities.end()) {
+                  missing.push_back(required);
+                }
+              }
+              return missing;
+            };
+        auto find_own_lease_conflict =
+            [&](const TaskRecord& candidate)
+            -> common::Result<std::optional<LeaseRecord>> {
           SqliteStatement leases_stmt = PrepareOn(
               db,
               LeaseSelectSql(
@@ -1379,27 +1358,162 @@ void Store::ClaimTaskAsync(std::string machine_id,
                   "AND state = 'active' AND expires_at_ms > ?;"),
               &ec);
           if (!leases_stmt) {
-            return RollbackDbFailure<TaskRecord>(db, ec.message());
+            return common::Result<std::optional<LeaseRecord>>::Failure(
+                ec.message());
           }
           leases_stmt.BindText(1, machine_id);
-          leases_stmt.BindText(2, task.repo);
+          leases_stmt.BindText(2, candidate.repo);
           leases_stmt.BindInt64(3, now_ms);
           int rc = SQLITE_OK;
           while ((rc = leases_stmt.Step()) == SQLITE_ROW) {
             const LeaseRecord lease = ReadLeaseRow(leases_stmt);
-            for (const std::string& scope : task.path_scope) {
+            for (const std::string& scope : candidate.path_scope) {
               if (common::PathGlobsOverlap(scope, lease.path_glob)) {
-                return RollbackBusinessFailure<TaskRecord>(
-                    db, "lease_conflict",
-                    "worker holds conflicting lease " +
-                        std::to_string(lease.id) + " for " +
-                        lease.path_glob);
+                return common::Result<std::optional<LeaseRecord>>::Success(
+                    lease);
               }
             }
           }
           if (rc != SQLITE_DONE) {
-            ec = SqlError(rc);
+            return common::Result<std::optional<LeaseRecord>>::Failure(
+                SqlError(rc).message());
+          }
+          return common::Result<std::optional<LeaseRecord>>::Success(
+              std::nullopt);
+        };
+        struct EligibilityFailure {
+          std::string code;
+          std::string message;
+        };
+        auto evaluate_candidate =
+            [&](const TaskRecord& candidate, bool require_repo,
+                EligibilityFailure* failure) -> common::Result<bool> {
+          const std::vector<std::string> missing =
+              find_missing_capabilities(candidate);
+          if (!missing.empty()) {
+            failure->code = "capability_missing";
+            failure->message =
+                "worker lacks required capabilities: " + JoinStrings(missing);
+            return common::Result<bool>::Success(false);
+          }
+          if (require_repo) {
+            const std::string repo_capability = "repo:" + candidate.repo;
+            if (std::find(machine_capabilities.begin(),
+                          machine_capabilities.end(),
+                          repo_capability) == machine_capabilities.end()) {
+              failure->code = "repo_unavailable";
+              failure->message =
+                  "worker has no configured repository capability: " +
+                  repo_capability;
+              return common::Result<bool>::Success(false);
+            }
+          }
+          auto conflict_result = find_own_lease_conflict(candidate);
+          if (!conflict_result.ok()) {
+            return common::Result<bool>::Failure(conflict_result.error());
+          }
+          if (conflict_result.value().has_value()) {
+            const LeaseRecord& conflict = conflict_result.value().value();
+            failure->code = "lease_conflict";
+            failure->message = "worker holds conflicting lease " +
+                               std::to_string(conflict.id) + " for " +
+                               conflict.path_glob;
+            return common::Result<bool>::Success(false);
+          }
+          return common::Result<bool>::Success(true);
+        };
+
+        TaskRecord task;
+        bool found = false;
+        if (request.task_id > 0) {
+          if (!LoadTaskById(db, request.task_id, &task, &found, &ec)) {
             return RollbackDbFailure<TaskRecord>(db, ec.message());
+          }
+          if (!found) {
+            return RollbackBusinessFailure<TaskRecord>(
+                db, "task_not_found", "task not found");
+          }
+          if (task.state != "pending") {
+            if (task.state == "claimed" || task.state == "running" ||
+                task.state == "waiting_gate") {
+              return RollbackBusinessFailure<TaskRecord>(
+                  db, "task_conflict", "task is already claimed");
+            }
+            return RollbackBusinessFailure<TaskRecord>(
+                db, "invalid_state", "task is " + task.state);
+          }
+          if (!load_machine()) {
+            return RollbackDbFailure<TaskRecord>(db, ec.message());
+          }
+          if (!machine_found) {
+            return RollbackBusinessFailure<TaskRecord>(
+                db, "not_registered", "machine is not registered");
+          }
+          EligibilityFailure failure;
+          auto eligible = evaluate_candidate(task, false, &failure);
+          if (!eligible.ok()) {
+            return RollbackDbFailure<TaskRecord>(db, eligible.error());
+          }
+          if (!eligible.value()) {
+            return RollbackBusinessFailure<TaskRecord>(
+                db, failure.code, failure.message);
+          }
+        } else {
+          if (!load_machine()) {
+            return RollbackDbFailure<TaskRecord>(db, ec.message());
+          }
+          if (!machine_found) {
+            return RollbackBusinessFailure<TaskRecord>(
+                db, "not_registered", "machine is not registered");
+          }
+          std::vector<std::int64_t> candidates;
+          {
+            SqliteStatement stmt = PrepareOn(
+                db,
+                "SELECT id FROM tasks WHERE state = 'pending' "
+                "ORDER BY id ASC;",
+                &ec);
+            if (!stmt) {
+              return RollbackDbFailure<TaskRecord>(db, ec.message());
+            }
+            int rc = SQLITE_OK;
+            while ((rc = stmt.Step()) == SQLITE_ROW) {
+              candidates.push_back(stmt.ColumnInt64(0));
+            }
+            if (rc != SQLITE_DONE) {
+              ec = SqlError(rc);
+              return RollbackDbFailure<TaskRecord>(db, ec.message());
+            }
+          }
+          if (candidates.empty()) {
+            return RollbackBusinessFailure<TaskRecord>(
+                db, "no_pending_task", "no pending task");
+          }
+          for (const std::int64_t candidate_id : candidates) {
+            TaskRecord candidate;
+            bool candidate_found = false;
+            if (!LoadTaskById(db, candidate_id, &candidate, &candidate_found,
+                              &ec)) {
+              return RollbackDbFailure<TaskRecord>(db, ec.message());
+            }
+            if (!candidate_found) {
+              continue;
+            }
+            EligibilityFailure failure;
+            auto eligible = evaluate_candidate(candidate, true, &failure);
+            if (!eligible.ok()) {
+              return RollbackDbFailure<TaskRecord>(db, eligible.error());
+            }
+            if (!eligible.value()) {
+              continue;
+            }
+            task = std::move(candidate);
+            found = true;
+            break;
+          }
+          if (!found) {
+            return RollbackBusinessFailure<TaskRecord>(
+                db, "no_pending_task", "no eligible pending task");
           }
         }
 

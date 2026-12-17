@@ -31,6 +31,12 @@ Implemented and exercised by the black-box test suite:
   `--gate-ttl-ms` (default 300000) and fail their waiting task. The hub pushes
   `lease_revoked` and `gate_decision` frames to the owning worker and emits
   `task`, `lease` and `gate` notifications to WebUI subscribers.
+  `task_claim` accepts either an explicit `task_id` (preserving conflict
+  errors) or no `task_id`, in which case the hub atomically picks the first
+  eligible pending task for the worker's capabilities and active leases.
+  Auto-claim candidates must also match a `repo:<repo>` capability token,
+  which workers advertise automatically for each configured `--repo
+  NAME=PATH`.
 - Worker WebSocket `/ws/worker`: bearer-token auth (with persisted revocation),
   `hello` → `welcome`, heartbeat, sequenced `events` batches with idempotent
   dedupe on `(machine_id, session_id, seq)`, `cursor_ack` replies and echoed
@@ -70,9 +76,25 @@ Implemented and exercised by the black-box test suite:
   spools the event and returns `{ok, session_id, seq}`; authenticated
   `GET /healthz` reports local readiness. Non-loopback ingest bind addresses
   are rejected.
+- Worker task execution loop (enabled by `--runtime-command` in `run` mode):
+  polls the next eligible task with `task_claim`, advances it to `running`,
+  acquires/renews/releases its path-scope leases, creates or reuses a per-task
+  git worktree under `--worktree-root` from `--repo NAME=PATH` on branch
+  `agent/<machine_id>-<task_id>`, evaluates gate rules (destructive argv and
+  shell patterns, forced pushes, pushes to protected branches, network
+  egress outside `--network-allowlist`) and waits for gate decisions,
+  executes `--runtime-command`/`--runtime-arg` argv arrays with `{task_id}`,
+  `{repo}`, `{branch}`, `{base_ref}`, `{title}`, `{goal}`, `{worktree}`,
+  `{session_id}` and `{machine_id}` expansion plus `AGENT_HUB_*` environment
+  variables, enforces `--task-timeout-ms`, kills process trees on timeout or
+  cancellation, normalizes captured stdout/stderr to UTF-8, refuses shell
+  argv operations unless the task declares the matching `shell:*` capability
+  and uses an explicit `-c`, `/c` or `-Command` argv form, and reports
+  lifecycle/output events through the spool.
 
-Next slices (tracked in the spec): git worktrees and hooks, checkpoint
-handoff, pi hook, alerts, service packaging and CI matrix.
+Next slices (tracked in the spec): branch commit/push progress reporting, git
+hooks (forced-push and branch-name validation), checkpoint handoff, pi hook,
+alerts, service packaging and CI matrix.
 
 ## Build and test
 
@@ -156,6 +178,41 @@ TLS. A `wss://` URL requires `--ca-bundle PATH`, a PEM CA bundle used to
 verify the hub with hostname verification on; `--ca-bundle` is rejected with
 `ws://`.
 
+To execute claimed tasks in `run` mode, configure a runtime command and the
+repositories it may check out:
+
+```bash
+./build/mingw-debug/src/worker/agent_worker.exe run \
+  --hub-url ws://127.0.0.1:8787/ws/worker \
+  --machine-id machine-a --token worker-secret-a \
+  --spool agent_worker.spool \
+  --ingest-bind 127.0.0.1 --ingest-port 8788 \
+  --ingest-token local-hook-secret \
+  --capability os:windows --capability shell:pwsh \
+  --runtime-command C:/tools/agent-runtime.exe \
+  --runtime-arg --task --runtime-arg {task_id} \
+  --repo demo=C:/src/demo \
+  --worktree-root C:/worktrees \
+  --git-command git \
+  --protected-branch main --protected-branch master \
+  --network-allowlist api.example.com \
+  --task-timeout-ms 300000 --lease-ttl-ms 30000
+```
+
+Task runtime argv templates expand `{task_id}`, `{repo}`, `{branch}`,
+`{base_ref}`, `{title}`, `{goal}`, `{worktree}`, `{session_id}` and
+`{machine_id}`; the child also receives matching `AGENT_HUB_*` environment
+variables and runs with the task worktree as its working directory. The
+worker renews path leases while worktree preparation, gate waits and runtime
+execution are in progress. Other options: `--repo NAME=PATH` (repeatable),
+`--runtime-arg VALUE` (repeatable), `--worktree-root PATH`, `--git-command
+PATH`, `--task-poll-ms N`, `--task-request-timeout-ms N`,
+`--protected-branch NAME` (repeatable), and `--network-allowlist HOST`
+(repeatable; exact host or `*.suffix` wildcard). Each configured `--repo`
+adds a `repo:<name>` token to the worker's hello capabilities for auto-claim
+eligibility. Shell argv operations also require the task to declare the
+matching `shell:*` capability and use an explicit command option.
+
 Local hooks submit events to the loopback endpoint:
 
 ```bash
@@ -175,7 +232,8 @@ curl -X POST http://127.0.0.1:8788/events \
 - `src/hub/` – hub executable, HTTP/WebSocket server, SQLite wrapper, ledger
   store and the embedded WebUI assets (`src/hub/web/`).
 - `src/worker/` – worker executable, outbound WebSocket client, heartbeat and
-  reconnect manager, loopback ingestion endpoint and durable event spool.
+  reconnect manager, durable event spool, loopback ingestion endpoint, task
+  execution loop, process executor, git worktree manager and gate policy.
 - `third_party/sqlite/` – vendored SQLite amalgamation (3.55.0).
 - `tests/` – process-level black-box suite: spawns the real hub and worker
   binaries and drives them through the public HTTP/WS protocol.

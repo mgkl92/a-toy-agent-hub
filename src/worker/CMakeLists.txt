@@ -1,8 +1,12 @@
 add_executable(agent_hub_worker
   config.cc
+  gate_policy.cc
+  git_worktree.cc
   ingest_server.cc
   main.cc
+  process_executor.cc
   spool.cc
+  task_runner.cc
   worker.cc
 )
 set_target_properties(agent_hub_worker PROPERTIES OUTPUT_NAME agent_worker)
@@ -14,6 +18,7 @@ target_link_libraries(agent_hub_worker
     Boost::asio
     Boost::beast
     Boost::json
+    Boost::process
     OpenSSL::SSL
     OpenSSL::Crypto
     glog::glog

@@ -768,27 +768,27 @@ struct WorkerConnection : public WsConnectionBase {
       return;
     }
     protocol::TaskClaimRequest request = std::move(parsed).TakeValue();
-    const std::int64_t task_id = request.task_id;
     auto self = std::static_pointer_cast<WorkerConnection>(shared_from_this());
     std::string correlation(correlation_id);
     store->ClaimTaskAsync(
         machine_id, std::move(request),
-        [self, correlation = std::move(correlation), task_id](
+        [self, correlation = std::move(correlation)](
             common::Result<TaskRecord> result) {
           asio::post(
               self->executor,
-              [self, result = std::move(result), correlation, task_id]() {
+              [self, result = std::move(result), correlation]() {
                 if (!result.ok()) {
                   self->HandleStoreError(result, "failed to claim task",
                                          correlation);
                   return;
                 }
+                const TaskRecord& task = result.value();
                 self->PushFrame(protocol::BuildTaskClaimed(
-                    TaskToJson(result.value()), correlation));
+                    TaskToJson(task), correlation));
                 if (self->broadcaster != nullptr) {
-                  self->broadcaster->NotifyTask(task_id);
+                  self->broadcaster->NotifyTask(task.id);
                 }
-                LOG(INFO) << "task claimed: task_id=" << task_id
+                LOG(INFO) << "task claimed: task_id=" << task.id
                           << " machine_id=" << self->machine_id;
               });
         });

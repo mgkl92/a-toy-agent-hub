@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -37,6 +38,7 @@
 #include "common/result.h"
 #include "common/version.h"
 #include "protocol/messages.h"
+#include "worker/task_runner.h"
 
 namespace agent_hub::worker {
 namespace {
@@ -145,6 +147,7 @@ class Connection : public ConnectionControl,
     }
 
     auto self = this->shared_from_this();
+    StartTaskRunner();
     asio::co_spawn(
         executor_,
         [self]() -> asio::awaitable<void> { co_await self->ReaderLoop(); },
@@ -155,6 +158,7 @@ class Connection : public ConnectionControl,
     closed_ = true;
     wake_timer_.cancel();
     CloseSocket();
+    ShutdownTaskRunner();
     if (!reader_done_) {
       reader_done_timer_.expires_at(Clock::time_point::max());
       co_await reader_done_timer_.async_wait(
@@ -279,8 +283,16 @@ class Connection : public ConnectionControl,
     hello.arch = config_->arch;
     hello.worker_version = config_->worker_version;
     hello.capabilities = config_->capabilities;
+    for (const auto& [repo_name, repo_path] : config_->repos) {
+      (void)repo_path;
+      const std::string repo_capability = "repo:" + repo_name;
+      if (std::find(hello.capabilities.begin(), hello.capabilities.end(),
+                    repo_capability) == hello.capabilities.end()) {
+        hello.capabilities.push_back(repo_capability);
+      }
+    }
     hello.resume_cursors = spool_->ResumeCursors();
-    const bool sent = co_await SendFrame(protocol::BuildHello(hello));
+    const bool sent = co_await WriteFrameNow(protocol::BuildHello(hello));
     co_return sent;
   }
 
@@ -310,14 +322,14 @@ class Connection : public ConnectionControl,
       if (welcome.value().protocol_version != protocol::kProtocolVersion) {
         LOG(WARNING) << "worker rejected welcome protocol_version="
                      << welcome.value().protocol_version;
-        co_await SendFrame(protocol::BuildError(
+        co_await WriteFrameNow(protocol::BuildError(
             "unsupported_version", "worker protocol version mismatch"));
         co_return false;
       }
       if (welcome.value().machine_id != config_->machine_id) {
         LOG(WARNING) << "worker rejected welcome for machine_id="
                      << welcome.value().machine_id;
-        co_await SendFrame(protocol::BuildError(
+        co_await WriteFrameNow(protocol::BuildError(
             "machine_mismatch", "welcome machine_id mismatch"));
         co_return false;
       }
@@ -359,7 +371,7 @@ class Connection : public ConnectionControl,
         beast::buffers_to_string(buffer.data()));
   }
 
-  asio::awaitable<bool> SendFrame(const std::string& text) {
+  asio::awaitable<bool> WriteFrameNow(const std::string& text) {
     if (closed_ || ws_ == nullptr) {
       co_return false;
     }
@@ -374,11 +386,88 @@ class Connection : public ConnectionControl,
     co_return true;
   }
 
+  void StartTaskRunner() {
+    if (once_ || config_ == nullptr || config_->runtime_command.empty()) {
+      return;
+    }
+    auto weak_self = this->weak_from_this();
+    TaskRunner::Callbacks callbacks;
+    callbacks.send_request =
+        [weak_self](std::string frame, std::string correlation_id,
+                    TaskRunner::RequestCompletion complete) {
+          if (auto self = weak_self.lock()) {
+            self->SendRequestFrame(std::move(frame),
+                                   std::move(correlation_id),
+                                   std::move(complete));
+            return;
+          }
+          if (complete) {
+            complete(common::Result<boost::json::object>::Failure(
+                "connection_closed", "connection closed"));
+          }
+        };
+    callbacks.wake = [weak_self]() {
+      if (auto self = weak_self.lock()) {
+        self->Wake();
+      }
+    };
+    task_runner_ = std::make_shared<TaskRunner>(
+        executor_, config_, spool_, std::move(callbacks));
+    task_runner_->Start();
+  }
+
+  void ShutdownTaskRunner() {
+    if (task_runner_ != nullptr) {
+      task_runner_->Stop();
+      task_runner_.reset();
+    }
+    write_queue_.clear();
+    std::map<std::string, TaskRunner::RequestCompletion> pending =
+        std::move(pending_requests_);
+    pending_requests_.clear();
+    for (auto& [correlation_id, completion] : pending) {
+      (void)correlation_id;
+      if (completion) {
+        completion(common::Result<boost::json::object>::Failure(
+            "connection_closed", "connection closed"));
+      }
+    }
+  }
+
+  void SendRequestFrame(std::string frame, std::string correlation_id,
+                        TaskRunner::RequestCompletion complete) {
+    if (closed_ || stop_requested_) {
+      if (complete) {
+        complete(common::Result<boost::json::object>::Failure(
+            "connection_closed", "connection closed"));
+      }
+      return;
+    }
+    if (pending_requests_.size() >= 256) {
+      if (complete) {
+        complete(common::Result<boost::json::object>::Failure(
+            "too_many_requests", "too many outstanding hub requests"));
+      }
+      return;
+    }
+    pending_requests_[correlation_id] = std::move(complete);
+    write_queue_.push_back(std::move(frame));
+    wake_timer_.cancel();
+  }
+
   asio::awaitable<void> SendLoop() {
     Clock::time_point next_heartbeat =
         Clock::now() +
         std::chrono::milliseconds(config_->heartbeat_interval_ms);
     while (!closed_ && !stop_requested_) {
+      if (!write_queue_.empty()) {
+        std::string frame = std::move(write_queue_.front());
+        write_queue_.pop_front();
+        if (!co_await WriteFrameNow(frame)) {
+          break;
+        }
+        continue;
+      }
       if (once_ && spool_->Pending().empty()) {
         once_drained_ = true;
         closed_ = true;
@@ -387,7 +476,7 @@ class Connection : public ConnectionControl,
       if (!once_) {
         const Clock::time_point now = Clock::now();
         if (now >= next_heartbeat) {
-          if (!co_await SendFrame(protocol::BuildHeartbeat())) {
+          if (!co_await WriteFrameNow(protocol::BuildHeartbeat())) {
             break;
           }
           next_heartbeat =
@@ -421,7 +510,7 @@ class Connection : public ConnectionControl,
         }
       }
       if (!batch.empty()) {
-        if (!co_await SendFrame(protocol::BuildEvents(batch))) {
+        if (!co_await WriteFrameNow(protocol::BuildEvents(batch))) {
           break;
         }
         for (const auto& [session_id, seq] : batch_max) {
@@ -474,6 +563,11 @@ class Connection : public ConnectionControl,
     }
     const json::object& object = value.as_object();
     const std::string_view type = type_result.value();
+    std::string correlation_id;
+    auto correlation = protocol::GetCorrelationId(object);
+    if (correlation.ok()) {
+      correlation_id = std::move(correlation).TakeValue();
+    }
     if (type == protocol::message_type::kCursorAck) {
       auto ack = protocol::ParseCursorAck(object);
       if (!ack.ok()) {
@@ -491,14 +585,29 @@ class Connection : public ConnectionControl,
         LOG(WARNING) << "worker received malformed error frame";
         return;
       }
-      LOG(WARNING) << "hub reported error: code=" << error.value().code
-                   << " message=" << error.value().message;
+      if (error.value().code != "no_pending_task") {
+        LOG(WARNING) << "hub reported error: code=" << error.value().code
+                     << " message=" << error.value().message;
+      }
+      bool delivered = false;
+      if (!correlation_id.empty()) {
+        auto pending = pending_requests_.find(correlation_id);
+        if (pending != pending_requests_.end()) {
+          auto completion = std::move(pending->second);
+          pending_requests_.erase(pending);
+          delivered = true;
+          if (completion) {
+            completion(common::Result<boost::json::object>::Failure(
+                error.value().code, error.value().message));
+          }
+        }
+      }
       if (error.value().code == "machine_revoked" ||
           error.value().code == "token_revoked" ||
           error.value().code == "unsupported_version" ||
           error.value().code == "machine_mismatch") {
         closed_ = true;
-      } else {
+      } else if (!delivered) {
         // The hub may have rejected a batch or heartbeat without closing the
         // socket; clear send state so unacknowledged events are retried.
         sent_seq_.clear();
@@ -506,9 +615,56 @@ class Connection : public ConnectionControl,
       }
       return;
     }
-    if (type == protocol::message_type::kLeaseRevoked ||
-        type == protocol::message_type::kGateDecision) {
-      LOG(INFO) << "worker received hub notification: type=" << type;
+    if (type == protocol::message_type::kTaskClaimed ||
+        type == protocol::message_type::kTaskUpdated ||
+        type == protocol::message_type::kLeaseGranted ||
+        type == protocol::message_type::kLeaseRenewed ||
+        type == protocol::message_type::kLeaseReleased ||
+        type == protocol::message_type::kGatePending) {
+      if (correlation_id.empty()) {
+        LOG(WARNING) << "worker received response without correlation_id: type="
+                     << type;
+        return;
+      }
+      auto pending = pending_requests_.find(correlation_id);
+      if (pending == pending_requests_.end()) {
+        LOG(WARNING) << "worker received response for unknown correlation_id="
+                     << correlation_id << " type=" << type;
+        return;
+      }
+      auto completion = std::move(pending->second);
+      pending_requests_.erase(pending);
+      if (completion) {
+        completion(common::Result<boost::json::object>::Success(object));
+      }
+      return;
+    }
+    if (type == protocol::message_type::kLeaseRevoked) {
+      auto lease = protocol::ParseLeaseRevoked(object);
+      if (!lease.ok()) {
+        LOG(WARNING) << "worker received invalid lease_revoked: "
+                     << lease.error();
+        return;
+      }
+      LOG(INFO) << "worker received lease_revoked: lease_id="
+                << lease.value().id;
+      if (task_runner_ != nullptr) {
+        task_runner_->OnLeaseRevoked(lease.value());
+      }
+      return;
+    }
+    if (type == protocol::message_type::kGateDecision) {
+      auto gate = protocol::ParseGateDecision(object);
+      if (!gate.ok()) {
+        LOG(WARNING) << "worker received invalid gate_decision: "
+                     << gate.error();
+        return;
+      }
+      LOG(INFO) << "worker received gate_decision: gate_id="
+                << gate.value().id << " state=" << gate.value().state;
+      if (task_runner_ != nullptr) {
+        task_runner_->OnGateDecision(gate.value());
+      }
       return;
     }
     LOG(WARNING) << "worker received unsupported hub message type: " << type;
@@ -523,6 +679,9 @@ class Connection : public ConnectionControl,
   asio::steady_timer wake_timer_;
   asio::steady_timer reader_done_timer_;
   std::map<std::string, std::int64_t> sent_seq_;
+  std::deque<std::string> write_queue_;
+  std::map<std::string, TaskRunner::RequestCompletion> pending_requests_;
+  std::shared_ptr<TaskRunner> task_runner_;
   bool closed_ = false;
   bool stop_requested_ = false;
   bool reader_done_ = false;

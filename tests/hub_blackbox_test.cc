@@ -1,11 +1,14 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <string>
 #include <string_view>
@@ -402,6 +405,100 @@ std::string CreateTempDir() {
   return directory.string();
 }
 
+std::string TrimWhitespace(std::string text) {
+  std::size_t begin = 0;
+  while (begin < text.size() &&
+         std::isspace(static_cast<unsigned char>(text[begin])) != 0) {
+    ++begin;
+  }
+  std::size_t end = text.size();
+  while (end > begin &&
+         std::isspace(static_cast<unsigned char>(text[end - 1])) != 0) {
+    --end;
+  }
+  return text.substr(begin, end - begin);
+}
+
+std::string FindExecutableOnPath(std::string_view name) {
+  const char* path_env = std::getenv("PATH");
+  if (path_env == nullptr || name.empty()) {
+    return {};
+  }
+  const std::string_view path(path_env);
+#ifdef _WIN32
+  constexpr char kDelimiter = ';';
+#else
+  constexpr char kDelimiter = ':';
+#endif
+  std::size_t start = 0;
+  while (start <= path.size()) {
+    const std::size_t end = path.find(kDelimiter, start);
+    std::string entry(path.substr(
+        start, end == std::string_view::npos ? std::string_view::npos
+                                             : end - start));
+    if (entry.size() >= 2 && entry.front() == '"' && entry.back() == '"') {
+      entry = entry.substr(1, entry.size() - 2);
+    }
+    if (!entry.empty()) {
+      std::vector<std::string> candidates = {entry + "/" + std::string(name)};
+#ifdef _WIN32
+      if (!name.ends_with(".exe")) {
+        candidates.push_back(entry + "/" + std::string(name) + ".exe");
+      }
+#endif
+      for (const std::string& candidate : candidates) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(candidate, ec)) {
+          return candidate;
+        }
+      }
+    }
+    if (end == std::string_view::npos) {
+      break;
+    }
+    start = end + 1;
+  }
+  return {};
+}
+
+bool RunProcessArgs(const std::vector<std::string>& args,
+                    const std::string& log_path) {
+  ChildProcess process;
+  if (!process.Start(args, log_path)) {
+    return false;
+  }
+  int exit_code = -1;
+  if (!process.WaitForExit(std::chrono::seconds(20), &exit_code)) {
+    process.Stop(false);
+    return false;
+  }
+  return exit_code == 0;
+}
+
+bool HasStringField(const boost::json::object& object, std::string_view key,
+                    std::string_view expected) {
+  const boost::json::value* value = object.if_contains(key);
+  return value != nullptr && value->is_string() &&
+         value->as_string() == expected;
+}
+
+std::string StringFieldOrEmpty(const boost::json::object& object,
+                               std::string_view key) {
+  const boost::json::value* value = object.if_contains(key);
+  if (value == nullptr || !value->is_string()) {
+    return {};
+  }
+  return std::string(value->as_string());
+}
+
+const boost::json::object* EventPayload(const boost::json::object& event) {
+  const boost::json::value* payload = event.if_contains("payload");
+  if (payload == nullptr || !payload->is_object()) {
+    return nullptr;
+  }
+  return &payload->as_object();
+}
+
 class HubBlackBoxTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -781,7 +878,9 @@ class HubBlackBoxTest : public ::testing::Test {
           if (id != nullptr && id->is_string() &&
               id->as_string() == machine_id && online != nullptr &&
               online->is_bool() && online->get_bool()) {
-            *out = object;
+            if (out != nullptr) {
+              *out = object;
+            }
             return true;
           }
         }
@@ -813,6 +912,101 @@ class HubBlackBoxTest : public ::testing::Test {
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(30));
     }
+  }
+
+  bool WaitForEventMatching(
+      const std::string& cookie, const std::string& machine_id,
+      const std::function<bool(const boost::json::object&)>& matches,
+      std::chrono::milliseconds timeout, boost::json::object* out = nullptr) {
+    const std::string target =
+        "/api/events?limit=500&machine_id=" + machine_id;
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      boost::json::value value;
+      if (GetApiJson(cookie, target, &value) && value.is_array()) {
+        for (const boost::json::value& item : value.get_array()) {
+          if (item.is_object() && matches(item.as_object())) {
+            if (out != nullptr) {
+              *out = item.as_object();
+            }
+            return true;
+          }
+        }
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+  }
+
+  bool WaitForGateForTask(const std::string& cookie, std::int64_t task_id,
+                          const std::string& expected_state,
+                          std::chrono::milliseconds timeout,
+                          boost::json::object* out = nullptr) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      boost::json::value value;
+      if (GetApiJson(cookie, "/api/gates", &value) && value.is_array()) {
+        for (const boost::json::value& item : value.get_array()) {
+          if (!item.is_object()) {
+            continue;
+          }
+          const boost::json::object& gate = item.as_object();
+          const boost::json::value* gate_task = gate.if_contains("task_id");
+          if (gate_task != nullptr && gate_task->is_int64() &&
+              gate_task->get_int64() == task_id &&
+              HasStringField(gate, "state", expected_state)) {
+            if (out != nullptr) {
+              *out = gate;
+            }
+            return true;
+          }
+        }
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+  }
+
+  bool InitGitRepo(const std::string& git_path,
+                   const std::string& repo_path) {
+    std::error_code ec;
+    std::filesystem::create_directories(repo_path, ec);
+    if (ec) {
+      return false;
+    }
+    const std::string log_path = temp_dir_ + "/git_test.log";
+    if (!RunProcessArgs({git_path, "init", "-b", "main", repo_path},
+                        log_path)) {
+      return false;
+    }
+    if (!RunProcessArgs({git_path, "-C", repo_path, "config",
+                         "user.email", "test@example.com"},
+                        log_path)) {
+      return false;
+    }
+    if (!RunProcessArgs({git_path, "-C", repo_path, "config", "user.name",
+                         "Agent Hub Test"},
+                        log_path)) {
+      return false;
+    }
+    {
+      std::ofstream readme(repo_path + "/README.md");
+      if (!readme) {
+        return false;
+      }
+      readme << "# test repo\n";
+    }
+    if (!RunProcessArgs(
+            {git_path, "-C", repo_path, "add", "README.md"}, log_path)) {
+      return false;
+    }
+    return RunProcessArgs(
+        {git_path, "-C", repo_path, "commit", "-m", "initial commit"},
+        log_path);
   }
 
   void ResetHubStorage() {
@@ -2989,6 +3183,456 @@ TEST(HubProcessTest, RejectsUnsafeBindAddress) {
   EXPECT_EQ(exit_code, 1);
   std::error_code ec;
   std::filesystem::remove_all(temp_dir, ec);
+}
+
+TEST_F(HubBlackBoxTest, WorkerExecutesTaskThroughLeaseWorktreeAndRuntime) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  const std::string git_path = FindExecutableOnPath("git");
+  ASSERT_FALSE(git_path.empty());
+  const std::string repo_path = temp_dir_ + "/repo";
+  ASSERT_TRUE(InitGitRepo(git_path, repo_path));
+  const std::string worktree_root = temp_dir_ + "/worktrees";
+
+  ASSERT_TRUE(StartWorker(
+      "run", {"--runtime-command", agent_hub::tests::g_worker_bin,
+              "--runtime-arg", "--help", "--worktree-root", worktree_root,
+              "--repo", "demo=" + repo_path, "--git-command", git_path,
+              "--task-poll-ms", "50", "--task-request-timeout-ms", "3000",
+              "--lease-ttl-ms", "2000", "--task-timeout-ms", "8000"}))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  std::int64_t skipped_task = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Unconfigured repo", "other", {},
+                         {"src/**"}, &skipped_task));
+  std::int64_t task_id = 0;
+  ASSERT_TRUE(
+      CreateTask(cookie, "Worker task", "demo", {}, {"src/**"}, &task_id));
+  boost::json::object task;
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", task_id, "done",
+                               std::chrono::seconds(15), &task))
+      << ReadFileOrEmpty(worker_log_path_) << "\n"
+      << ReadFileOrEmpty(log_path_);
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", skipped_task,
+                               "pending", std::chrono::seconds(2)));
+  const std::string expected_branch =
+      "agent/machine-a-" + std::to_string(task_id);
+  EXPECT_EQ(StringField(task, "branch"), expected_branch);
+
+  const std::filesystem::path worktree_path =
+      std::filesystem::path(worktree_root) / "demo" /
+      ("machine-a-" + std::to_string(task_id));
+  EXPECT_TRUE(std::filesystem::is_directory(worktree_path))
+      << worktree_path.string();
+  EXPECT_TRUE(std::filesystem::exists(worktree_path / ".git"));
+  EXPECT_TRUE(std::filesystem::exists(worktree_path / "README.md"));
+  const std::string branch_log = temp_dir_ + "/git_branch.log";
+  ASSERT_TRUE(RunProcessArgs({git_path, "-C", worktree_path.string(),
+                              "rev-parse", "--abbrev-ref", "HEAD"},
+                             branch_log));
+  EXPECT_EQ(TrimWhitespace(ReadFileOrEmpty(branch_log)), expected_branch);
+
+  boost::json::object lease_event;
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [](const boost::json::object& event) {
+        return HasStringField(event, "event_type", "lease_acquired");
+      },
+      std::chrono::seconds(5), &lease_event))
+      << ReadFileOrEmpty(worker_log_path_);
+  const boost::json::object* lease_payload = EventPayload(lease_event);
+  ASSERT_NE(lease_payload, nullptr);
+  EXPECT_EQ(StringField(*lease_payload, "path_glob"), "src/**");
+  const std::int64_t lease_id = IntField(*lease_payload, "lease_id");
+  ASSERT_GT(lease_id, 0);
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/leases", "id", lease_id,
+                               "released", std::chrono::seconds(5)));
+
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "runtime_output")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        return payload != nullptr &&
+               HasStringField(*payload, "stream", "stdout") &&
+               StringFieldOrEmpty(*payload, "text").find(
+                   "Usage: agent_worker") != std::string::npos;
+      },
+      std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [task_id](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "task_completed")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        const boost::json::value* id =
+            payload != nullptr ? payload->if_contains("task_id") : nullptr;
+        return id != nullptr && id->is_int64() && id->get_int64() == task_id;
+      },
+      std::chrono::seconds(5)));
+}
+
+TEST_F(HubBlackBoxTest, WorkerGateApprovesOrDeniesRuntimeOperation) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  const std::string git_path = FindExecutableOnPath("git");
+  ASSERT_FALSE(git_path.empty());
+  const std::string repo_path = temp_dir_ + "/repo";
+  ASSERT_TRUE(InitGitRepo(git_path, repo_path));
+  const std::string worktree_root = temp_dir_ + "/worktrees";
+
+  ASSERT_TRUE(StartWorker(
+      "run", {"--runtime-command", git_path, "--runtime-arg", "clean",
+              "--runtime-arg", "-f", "--worktree-root", worktree_root,
+              "--repo", "demo=" + repo_path, "--git-command", git_path,
+              "--task-poll-ms", "50", "--task-request-timeout-ms", "3000",
+              "--lease-ttl-ms", "3000", "--task-timeout-ms", "8000"}))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  std::int64_t approved_task = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Gate approve", "demo", {}, {"src/**"},
+                         &approved_task));
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", approved_task,
+                               "waiting_gate", std::chrono::seconds(15)))
+      << ReadFileOrEmpty(worker_log_path_);
+  boost::json::object approve_gate;
+  ASSERT_TRUE(WaitForGateForTask(cookie, approved_task, "pending",
+                                 std::chrono::seconds(5), &approve_gate));
+  const std::int64_t approve_gate_id = IntField(approve_gate, "id");
+  HttpResponse response;
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/gates/" + std::to_string(approve_gate_id) +
+                          "/approve",
+                      "", &response));
+  ASSERT_EQ(response.status, 200u);
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", approved_task,
+                               "done", std::chrono::seconds(15)))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [approved_task](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "gate_decided")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        const boost::json::value* id =
+            payload != nullptr ? payload->if_contains("task_id") : nullptr;
+        return payload != nullptr && id != nullptr && id->is_int64() &&
+               id->get_int64() == approved_task &&
+               HasStringField(*payload, "state", "approved");
+      },
+      std::chrono::seconds(5)));
+
+  std::int64_t denied_task = 0;
+  ASSERT_TRUE(
+      CreateTask(cookie, "Gate deny", "demo", {}, {"src/**"}, &denied_task));
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", denied_task,
+                               "waiting_gate", std::chrono::seconds(15)))
+      << ReadFileOrEmpty(worker_log_path_);
+  boost::json::object deny_gate;
+  ASSERT_TRUE(WaitForGateForTask(cookie, denied_task, "pending",
+                                 std::chrono::seconds(5), &deny_gate));
+  const std::int64_t deny_gate_id = IntField(deny_gate, "id");
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/gates/" + std::to_string(deny_gate_id) +
+                          "/deny",
+                      "", &response));
+  ASSERT_EQ(response.status, 200u);
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", denied_task,
+                               "failed", std::chrono::seconds(10)))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [denied_task](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "gate_denied")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        const boost::json::value* id =
+            payload != nullptr ? payload->if_contains("task_id") : nullptr;
+        return id != nullptr && id->is_int64() &&
+               id->get_int64() == denied_task;
+      },
+      std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+}
+
+TEST_F(HubBlackBoxTest, WorkerTaskFailureAndTimeout) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  const std::string git_path = FindExecutableOnPath("git");
+  ASSERT_FALSE(git_path.empty());
+  const std::string repo_path = temp_dir_ + "/repo";
+  ASSERT_TRUE(InitGitRepo(git_path, repo_path));
+  const std::string worktree_root = temp_dir_ + "/worktrees";
+
+  ASSERT_TRUE(StartWorker(
+      "run", {"--runtime-command", agent_hub::tests::g_worker_bin,
+              "--runtime-arg", "once", "--worktree-root", worktree_root,
+              "--repo", "demo=" + repo_path, "--git-command", git_path,
+              "--task-poll-ms", "50", "--task-request-timeout-ms", "3000",
+              "--lease-ttl-ms", "2000", "--task-timeout-ms", "8000"}))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+  std::int64_t failed_task = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Failing runtime", "demo", {}, {"src/**"},
+                         &failed_task));
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", failed_task,
+                               "failed", std::chrono::seconds(15)))
+      << ReadFileOrEmpty(worker_log_path_);
+  boost::json::object failed_event;
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [failed_task](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "task_failed")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        const boost::json::value* id =
+            payload != nullptr ? payload->if_contains("task_id") : nullptr;
+        return payload != nullptr && id != nullptr && id->is_int64() &&
+               id->get_int64() == failed_task &&
+               HasStringField(*payload, "reason", "exit_code_2");
+      },
+      std::chrono::seconds(5), &failed_event))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  worker_process_.Stop(false);
+  std::error_code spool_ec;
+  std::filesystem::remove(spool_path_, spool_ec);
+#ifdef _WIN32
+  const std::string sleeper = FindExecutableOnPath("ping");
+  std::vector<std::string> runtime_args = {"--runtime-arg", "-n",
+                                           "--runtime-arg", "15",
+                                           "--runtime-arg", "127.0.0.1"};
+#else
+  const std::string sleeper = FindExecutableOnPath("sleep");
+  std::vector<std::string> runtime_args = {"--runtime-arg", "15"};
+#endif
+  ASSERT_FALSE(sleeper.empty());
+  std::vector<std::string> timeout_worker_args = {
+      "--runtime-command", sleeper,
+      "--worktree-root", worktree_root,
+      "--repo", "demo=" + repo_path,
+      "--git-command", git_path,
+      "--task-poll-ms", "50",
+      "--task-request-timeout-ms", "3000",
+      "--lease-ttl-ms", "2000",
+      "--task-timeout-ms", "400",
+  };
+  timeout_worker_args.insert(timeout_worker_args.end(),
+                             runtime_args.begin(), runtime_args.end());
+  ASSERT_TRUE(StartWorker("run", timeout_worker_args, kWorkerTokenB,
+                          "machine-b"))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-b",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+  std::int64_t timeout_task = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Timeout runtime", "demo", {}, {"src/**"},
+                         &timeout_task));
+  const auto timeout_start = std::chrono::steady_clock::now();
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", timeout_task,
+                               "failed", std::chrono::seconds(15)))
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_LT(std::chrono::steady_clock::now() - timeout_start,
+            std::chrono::seconds(10));
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-b",
+      [timeout_task](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "task_failed")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        const boost::json::value* id =
+            payload != nullptr ? payload->if_contains("task_id") : nullptr;
+        return payload != nullptr && id != nullptr && id->is_int64() &&
+               id->get_int64() == timeout_task &&
+               HasStringField(*payload, "reason", "operation_timeout");
+      },
+      std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+}
+
+TEST_F(HubBlackBoxTest, WorkerCancellationKillsRunningOperation) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  const std::string git_path = FindExecutableOnPath("git");
+  ASSERT_FALSE(git_path.empty());
+  const std::string repo_path = temp_dir_ + "/repo";
+  ASSERT_TRUE(InitGitRepo(git_path, repo_path));
+  const std::string worktree_root = temp_dir_ + "/worktrees";
+#ifdef _WIN32
+  const std::string sleeper = FindExecutableOnPath("ping");
+  std::vector<std::string> runtime_args = {"--runtime-arg", "-n",
+                                           "--runtime-arg", "15",
+                                           "--runtime-arg", "127.0.0.1"};
+#else
+  const std::string sleeper = FindExecutableOnPath("sleep");
+  std::vector<std::string> runtime_args = {"--runtime-arg", "15"};
+#endif
+  ASSERT_FALSE(sleeper.empty());
+  std::vector<std::string> worker_args = {
+      "--runtime-command", sleeper,
+      "--worktree-root", worktree_root,
+      "--repo", "demo=" + repo_path,
+      "--git-command", git_path,
+      "--task-poll-ms", "50",
+      "--task-request-timeout-ms", "3000",
+      "--lease-ttl-ms", "5000",
+      "--task-timeout-ms", "60000",
+  };
+  worker_args.insert(worker_args.end(), runtime_args.begin(),
+                     runtime_args.end());
+  ASSERT_TRUE(StartWorker("run", worker_args))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+  std::int64_t task_id = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Cancel running", "demo", {}, {"src/**"},
+                         &task_id));
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", task_id, "running",
+                               std::chrono::seconds(10)))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [task_id](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "runtime_started")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        const boost::json::value* id =
+            payload != nullptr ? payload->if_contains("task_id") : nullptr;
+        return id != nullptr && id->is_int64() && id->get_int64() == task_id;
+      },
+      std::chrono::seconds(10)))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  HttpResponse response;
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(task_id) + "/cancel",
+                      "", &response));
+  ASSERT_EQ(response.status, 200u);
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", task_id,
+                               "cancelled", std::chrono::seconds(5)));
+  const auto cancel_time = std::chrono::steady_clock::now();
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [task_id](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "operation_cancelled")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        const boost::json::value* id =
+            payload != nullptr ? payload->if_contains("task_id") : nullptr;
+        return payload != nullptr && id != nullptr && id->is_int64() &&
+               id->get_int64() == task_id &&
+               StringFieldOrEmpty(*payload, "reason")
+                   .starts_with("lease_revoked");
+      },
+      std::chrono::seconds(10)))
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_LT(std::chrono::steady_clock::now() - cancel_time,
+            std::chrono::seconds(8));
+  boost::json::object lease_event;
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [task_id](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "lease_acquired")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        const boost::json::value* id =
+            payload != nullptr ? payload->if_contains("task_id") : nullptr;
+        return id != nullptr && id->is_int64() && id->get_int64() == task_id;
+      },
+      std::chrono::seconds(5), &lease_event));
+  const boost::json::object* lease_payload = EventPayload(lease_event);
+  ASSERT_NE(lease_payload, nullptr);
+  const std::int64_t lease_id = IntField(*lease_payload, "lease_id");
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/leases", "id", lease_id,
+                               "released", std::chrono::seconds(5)));
+}
+
+TEST_F(HubBlackBoxTest, WorkerRequiresShellCapabilityForShellArgv) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  const std::string git_path = FindExecutableOnPath("git");
+  const std::string bash_path = FindExecutableOnPath("bash");
+  ASSERT_FALSE(git_path.empty());
+  ASSERT_FALSE(bash_path.empty());
+  const std::string repo_path = temp_dir_ + "/repo";
+  ASSERT_TRUE(InitGitRepo(git_path, repo_path));
+  const std::string worktree_root = temp_dir_ + "/worktrees";
+
+  ASSERT_TRUE(StartWorker(
+      "run", {"--runtime-command", bash_path, "--runtime-arg", "-c",
+              "--runtime-arg", "echo shell-ok", "--worktree-root",
+              worktree_root, "--repo", "demo=" + repo_path,
+              "--git-command", git_path, "--task-poll-ms", "50",
+              "--task-request-timeout-ms", "3000", "--lease-ttl-ms",
+              "2000", "--task-timeout-ms", "8000"}))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  std::int64_t refused_task = 0;
+  ASSERT_TRUE(CreateTask(cookie, "No shell capability", "demo", {},
+                         {"src/**"}, &refused_task));
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", refused_task,
+                               "failed", std::chrono::seconds(10)))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [refused_task](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "operation_refused")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        const boost::json::value* id =
+            payload != nullptr ? payload->if_contains("task_id") : nullptr;
+        return payload != nullptr && id != nullptr && id->is_int64() &&
+               id->get_int64() == refused_task &&
+               HasStringField(*payload, "code", "shell_capability_missing");
+      },
+      std::chrono::seconds(5)));
+
+  std::int64_t allowed_task = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Shell capability", "demo",
+                         {"shell:bash"}, {"src/**"}, &allowed_task));
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", allowed_task,
+                               "done", std::chrono::seconds(10)))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [allowed_task](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "runtime_output")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        const boost::json::value* id =
+            payload != nullptr ? payload->if_contains("task_id") : nullptr;
+        return payload != nullptr && id != nullptr && id->is_int64() &&
+               id->get_int64() == allowed_task &&
+               HasStringField(*payload, "stream", "stdout") &&
+               StringFieldOrEmpty(*payload, "text").find("shell-ok") !=
+                   std::string::npos;
+      },
+      std::chrono::seconds(5)));
 }
 
 }  // namespace
