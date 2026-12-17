@@ -1,0 +1,17 @@
+{
+  "name": "a-toy-agent-hub",
+  "version-semver": "0.1.0",
+  "description": "Cross-machine coding-agent supervision and coordination hub",
+  "builtin-baseline": "a7d69e34582b87f7ccb8d348a053af6b57cacbcc",
+  "dependencies": [
+    "boost-asio",
+    "boost-beast",
+    "boost-filesystem",
+    "boost-json",
+    "boost-process",
+    "boost-system",
+    "glog",
+    "gtest",
+    "openssl"
+  ]
+}

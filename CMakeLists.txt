@@ -1,0 +1,67 @@
+cmake_minimum_required(VERSION 3.29)
+
+project(agent_hub VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
+endif()
+
+option(AGENT_HUB_BUILD_TESTS "Build the black-box test suite" ON)
+option(AGENT_HUB_SANITIZE "Enable AddressSanitizer and UndefinedBehaviorSanitizer (GCC/Clang)" OFF)
+
+find_package(Boost CONFIG REQUIRED COMPONENTS asio beast filesystem json process system)
+find_package(OpenSSL REQUIRED)
+find_package(glog CONFIG REQUIRED)
+find_package(Threads REQUIRED)
+
+# Shared compile options. The spec mandates C++20, Google style conventions and
+# exceptions/RTTI disabled; error handling uses error codes and StatusOr-style
+# results instead.
+add_library(agent_hub_build_options INTERFACE)
+target_compile_features(agent_hub_build_options INTERFACE cxx_std_20)
+target_compile_definitions(agent_hub_build_options INTERFACE
+  $<$<PLATFORM_ID:Windows>:NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00>
+)
+if(MSVC)
+  target_compile_options(agent_hub_build_options INTERFACE /W4 /permissive- /utf-8)
+else()
+  target_compile_options(agent_hub_build_options INTERFACE
+    -Wall -Wextra -Wpedantic -fno-exceptions -fno-rtti
+  )
+endif()
+if(AGENT_HUB_SANITIZE)
+  if(MSVC)
+    message(FATAL_ERROR "AGENT_HUB_SANITIZE is only supported with GCC/Clang")
+  endif()
+  target_compile_options(agent_hub_build_options INTERFACE
+    -fsanitize=address,undefined -fno-omit-frame-pointer
+  )
+  target_link_options(agent_hub_build_options INTERFACE
+    -fsanitize=address,undefined
+  )
+endif()
+
+# Vendored SQLite amalgamation (see third_party/sqlite/README.md).
+add_library(sqlite3 STATIC third_party/sqlite/sqlite3.c)
+target_include_directories(sqlite3 PUBLIC third_party/sqlite)
+target_compile_definitions(sqlite3 PRIVATE
+  SQLITE_THREADSAFE=1
+  SQLITE_DQS=0
+  SQLITE_DEFAULT_FOREIGN_KEYS=1
+  SQLITE_ENABLE_FTS5
+  SQLITE_OMIT_LOAD_EXTENSION
+)
+
+add_subdirectory(src/common)
+add_subdirectory(src/protocol)
+add_subdirectory(src/hub)
+
+if(AGENT_HUB_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
+endif()

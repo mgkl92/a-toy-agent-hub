@@ -1,0 +1,10 @@
+/build/
+/build-*/
+/vcpkg_installed/
+/vcpkg_installed*/
+CMakeUserPresets.json
+compile_commands.json
+.cache/
+.vs/
+.idea/
+*.user
