@@ -13,213 +13,252 @@
 namespace agent_hub::protocol {
 namespace {
 
-bool SetError(std::string* error, std::string message) {
-  if (error != nullptr) {
-    *error = std::move(message);
-  }
-  return false;
-}
+using JsonResult = common::Result<boost::json::value>;
 
-bool GetStringField(const boost::json::object& object, std::string_view key,
-                    std::string* out, std::string* error) {
+common::Result<std::string> GetStringField(const boost::json::object& object,
+                                           std::string_view key) {
   const boost::json::value* value = object.if_contains(key);
   if (value == nullptr) {
-    return SetError(error, "missing string field: " + std::string(key));
+    return common::Result<std::string>::Failure("missing string field: " +
+                                                std::string(key));
   }
   if (!value->is_string()) {
-    return SetError(error, "field is not a string: " + std::string(key));
+    return common::Result<std::string>::Failure("field is not a string: " +
+                                                std::string(key));
   }
-  std::string_view text = value->as_string();
-  out->assign(text);
-  return true;
+  return common::Result<std::string>::Success(
+      std::string(value->as_string()));
 }
 
-bool GetOptionalStringField(const boost::json::object& object,
-                            std::string_view key, std::string* out,
-                            std::string* error) {
+common::Result<std::string> GetOptionalStringField(
+    const boost::json::object& object, std::string_view key) {
   if (object.if_contains(key) == nullptr) {
-    out->clear();
-    return true;
+    return common::Result<std::string>::Success({});
   }
-  return GetStringField(object, key, out, error);
+  return GetStringField(object, key);
 }
 
-bool GetInt64Field(const boost::json::object& object, std::string_view key,
-                   std::int64_t* out, std::string* error) {
+common::Result<std::int64_t> GetInt64Field(
+    const boost::json::object& object, std::string_view key) {
   const boost::json::value* value = object.if_contains(key);
   if (value == nullptr) {
-    return SetError(error, "missing integer field: " + std::string(key));
+    return common::Result<std::int64_t>::Failure("missing integer field: " +
+                                                 std::string(key));
   }
   if (value->is_int64()) {
-    *out = value->get_int64();
-    return true;
+    return common::Result<std::int64_t>::Success(value->get_int64());
   }
   if (value->is_uint64() &&
       value->get_uint64() <=
           static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-    *out = static_cast<std::int64_t>(value->get_uint64());
-    return true;
+    return common::Result<std::int64_t>::Success(
+        static_cast<std::int64_t>(value->get_uint64()));
   }
-  return SetError(error, "field is not an integer: " + std::string(key));
+  return common::Result<std::int64_t>::Failure("field is not an integer: " +
+                                               std::string(key));
 }
 
-bool GetCapabilities(const boost::json::object& object,
-                     std::vector<std::string>* out, std::string* error) {
-  out->clear();
+common::Result<std::vector<std::string>> GetCapabilities(
+    const boost::json::object& object) {
+  std::vector<std::string> capabilities;
   const boost::json::value* value = object.if_contains("capabilities");
   if (value == nullptr) {
-    return true;
+    return common::Result<std::vector<std::string>>::Success(
+        std::move(capabilities));
   }
   if (!value->is_array()) {
-    return SetError(error, "field is not an array: capabilities");
+    return common::Result<std::vector<std::string>>::Failure(
+        "field is not an array: capabilities");
   }
   for (const boost::json::value& item : value->get_array()) {
     if (!item.is_string()) {
-      return SetError(error, "capabilities entries must be strings");
+      return common::Result<std::vector<std::string>>::Failure(
+          "capabilities entries must be strings");
     }
-    std::string_view text = item.as_string();
-    out->emplace_back(text);
+    capabilities.emplace_back(item.as_string());
   }
-  return true;
+  return common::Result<std::vector<std::string>>::Success(
+      std::move(capabilities));
+}
+
+void SetCorrelationId(boost::json::object* object,
+                      std::string_view correlation_id) {
+  if (!correlation_id.empty()) {
+    (*object)[kCorrelationIdField] = correlation_id;
+  }
 }
 
 }  // namespace
 
-bool ParseJson(std::string_view text, boost::json::value* out,
-               std::string* error) {
+common::Result<boost::json::value> ParseJson(std::string_view text) {
   boost::system::error_code ec;
   boost::json::value parsed = boost::json::parse(text, ec);
   if (ec) {
-    return SetError(error, "invalid JSON: " + ec.message());
+    return JsonResult::Failure("invalid JSON: " + ec.message());
   }
-  *out = std::move(parsed);
-  return true;
+  return JsonResult::Success(std::move(parsed));
 }
 
 std::string SerializeJson(const boost::json::value& value) {
   return boost::json::serialize(value);
 }
 
-bool GetMessageType(const boost::json::value& message, std::string_view* type,
-                    std::string* error) {
+common::Result<std::string_view> GetMessageType(
+    const boost::json::value& message) {
   if (!message.is_object()) {
-    return SetError(error, "message must be a JSON object");
+    return common::Result<std::string_view>::Failure(
+        "message must be a JSON object");
   }
   const boost::json::object& object = message.get_object();
   const boost::json::value* value = object.if_contains("type");
   if (value == nullptr || !value->is_string()) {
-    return SetError(error, "message requires a string \"type\" field");
+    return common::Result<std::string_view>::Failure(
+        "message requires a string \"type\" field");
   }
   std::string_view text = value->as_string();
   if (text.empty()) {
-    return SetError(error, "message \"type\" must not be empty");
+    return common::Result<std::string_view>::Failure(
+        "message \"type\" must not be empty");
   }
-  *type = text;
-  return true;
+  return common::Result<std::string_view>::Success(text);
 }
 
-bool ParseHello(const boost::json::object& message, Hello* out,
-                std::string* error) {
+common::Result<std::string> GetCorrelationId(
+    const boost::json::object& message) {
+  return GetOptionalStringField(message, kCorrelationIdField);
+}
+
+common::Result<Hello> ParseHello(const boost::json::object& message) {
   Hello parsed;
-  std::int64_t version = 0;
-  if (!GetInt64Field(message, "protocol_version", &version, error)) {
-    return false;
+  auto version = GetInt64Field(message, "protocol_version");
+  if (!version.ok()) {
+    return common::Result<Hello>::Failure(version.error());
   }
-  if (version < 0 || version > 1000000) {
-    return SetError(error, "protocol_version out of range");
+  if (version.value() < 0 || version.value() > 1000000) {
+    return common::Result<Hello>::Failure("protocol_version out of range");
   }
-  parsed.protocol_version = static_cast<int>(version);
-  if (!GetStringField(message, "machine_id", &parsed.machine_id, error)) {
-    return false;
+  parsed.protocol_version = static_cast<int>(version.value());
+
+  auto machine_id = GetStringField(message, "machine_id");
+  if (!machine_id.ok()) {
+    return common::Result<Hello>::Failure(machine_id.error());
   }
-  if (parsed.machine_id.empty()) {
-    return SetError(error, "machine_id must not be empty");
+  if (machine_id.value().empty()) {
+    return common::Result<Hello>::Failure("machine_id must not be empty");
   }
-  if (!GetOptionalStringField(message, "hostname", &parsed.hostname, error) ||
-      !GetOptionalStringField(message, "os", &parsed.os, error) ||
-      !GetOptionalStringField(message, "arch", &parsed.arch, error) ||
-      !GetOptionalStringField(message, "worker_version", &parsed.worker_version,
-                              error) ||
-      !GetCapabilities(message, &parsed.capabilities, error)) {
-    return false;
+  parsed.machine_id = std::move(machine_id).TakeValue();
+
+  auto hostname = GetOptionalStringField(message, "hostname");
+  if (!hostname.ok()) {
+    return common::Result<Hello>::Failure(hostname.error());
   }
-  *out = std::move(parsed);
-  return true;
+  parsed.hostname = std::move(hostname).TakeValue();
+  auto os = GetOptionalStringField(message, "os");
+  if (!os.ok()) {
+    return common::Result<Hello>::Failure(os.error());
+  }
+  parsed.os = std::move(os).TakeValue();
+  auto arch = GetOptionalStringField(message, "arch");
+  if (!arch.ok()) {
+    return common::Result<Hello>::Failure(arch.error());
+  }
+  parsed.arch = std::move(arch).TakeValue();
+  auto worker_version = GetOptionalStringField(message, "worker_version");
+  if (!worker_version.ok()) {
+    return common::Result<Hello>::Failure(worker_version.error());
+  }
+  parsed.worker_version = std::move(worker_version).TakeValue();
+  auto capabilities = GetCapabilities(message);
+  if (!capabilities.ok()) {
+    return common::Result<Hello>::Failure(capabilities.error());
+  }
+  parsed.capabilities = std::move(capabilities).TakeValue();
+  return common::Result<Hello>::Success(std::move(parsed));
 }
 
-bool ParseHeartbeat(const boost::json::object& /*message*/, std::string* error) {
-  (void)error;
-  return true;
-}
-
-bool ParseEventBatch(const boost::json::object& message, EventBatch* out,
-                     std::string* error) {
+common::Result<EventBatch> ParseEventBatch(
+    const boost::json::object& message) {
   const boost::json::value* events_value = message.if_contains("events");
   if (events_value == nullptr || !events_value->is_array()) {
-    return SetError(error, "events message requires an \"events\" array");
+    return common::Result<EventBatch>::Failure(
+        "events message requires an \"events\" array");
   }
   const boost::json::array& array = events_value->get_array();
   if (array.size() > kMaxEventsPerBatch) {
-    return SetError(error, "events batch exceeds the maximum size");
+    return common::Result<EventBatch>::Failure(
+        "events batch exceeds the maximum size");
   }
   EventBatch batch;
   batch.events.reserve(array.size());
   for (const boost::json::value& item : array) {
     if (!item.is_object()) {
-      return SetError(error, "each event must be a JSON object");
+      return common::Result<EventBatch>::Failure(
+          "each event must be a JSON object");
     }
     const boost::json::object& event_object = item.get_object();
     IncomingEvent event;
-    if (!GetStringField(event_object, "session_id", &event.session_id, error)) {
-      return false;
+    auto session_id = GetStringField(event_object, "session_id");
+    if (!session_id.ok()) {
+      return common::Result<EventBatch>::Failure(session_id.error());
     }
-    if (event.session_id.empty()) {
-      return SetError(error, "session_id must not be empty");
+    if (session_id.value().empty()) {
+      return common::Result<EventBatch>::Failure("session_id must not be empty");
     }
-    if (!GetInt64Field(event_object, "seq", &event.seq, error)) {
-      return false;
+    event.session_id = std::move(session_id).TakeValue();
+    auto seq = GetInt64Field(event_object, "seq");
+    if (!seq.ok()) {
+      return common::Result<EventBatch>::Failure(seq.error());
     }
-    if (event.seq < 1) {
-      return SetError(error, "seq must be >= 1");
+    if (seq.value() < 1) {
+      return common::Result<EventBatch>::Failure("seq must be >= 1");
     }
-    if (!GetStringField(event_object, "event_type", &event.event_type, error)) {
-      return false;
+    event.seq = seq.value();
+    auto event_type = GetStringField(event_object, "event_type");
+    if (!event_type.ok()) {
+      return common::Result<EventBatch>::Failure(event_type.error());
     }
-    if (event.event_type.empty()) {
-      return SetError(error, "event_type must not be empty");
+    if (event_type.value().empty()) {
+      return common::Result<EventBatch>::Failure(
+          "event_type must not be empty");
     }
+    event.event_type = std::move(event_type).TakeValue();
     const boost::json::value* payload = event_object.if_contains("payload");
     if (payload != nullptr) {
       event.payload = *payload;
     }
     batch.events.push_back(std::move(event));
   }
-  *out = std::move(batch);
-  return true;
+  return common::Result<EventBatch>::Success(std::move(batch));
 }
 
-std::string BuildWelcome(std::string_view machine_id) {
+std::string BuildWelcome(std::string_view machine_id,
+                         std::string_view correlation_id) {
   boost::json::object object;
   object["type"] = message_type::kWelcome;
   object["protocol_version"] = kProtocolVersion;
   object["machine_id"] = machine_id;
+  SetCorrelationId(&object, correlation_id);
   return SerializeJson(object);
 }
 
 std::string BuildCursorAck(std::string_view session_id,
-                           std::int64_t acked_seq) {
+                           std::int64_t acked_seq,
+                           std::string_view correlation_id) {
   boost::json::object object;
   object["type"] = message_type::kCursorAck;
   object["session_id"] = session_id;
   object["acked_seq"] = acked_seq;
+  SetCorrelationId(&object, correlation_id);
   return SerializeJson(object);
 }
 
-std::string BuildError(std::string_view code, std::string_view message) {
+std::string BuildError(std::string_view code, std::string_view message,
+                       std::string_view correlation_id) {
   boost::json::object object;
   object["type"] = message_type::kError;
   object["code"] = code;
   object["message"] = message;
+  SetCorrelationId(&object, correlation_id);
   return SerializeJson(object);
 }
 

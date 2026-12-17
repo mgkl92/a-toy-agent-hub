@@ -9,10 +9,13 @@
 
 #include <boost/json/value.hpp>
 
+#include "common/result.h"
+
 namespace agent_hub::protocol {
 
 inline constexpr int kProtocolVersion = 1;
 inline constexpr std::size_t kMaxEventsPerBatch = 256;
+inline constexpr std::string_view kCorrelationIdField = "correlation_id";
 
 // Message type discriminators shared by hub, workers, the WebUI and tests.
 namespace message_type {
@@ -54,26 +57,32 @@ struct EventBatch {
   std::vector<IncomingEvent> events;
 };
 
-// JSON text helpers. Parsing never throws; it reports errors through `error`.
-bool ParseJson(std::string_view text, boost::json::value* out,
-               std::string* error);
+// JSON text helpers. Parsing never throws; failures are returned as values.
+common::Result<boost::json::value> ParseJson(std::string_view text);
 std::string SerializeJson(const boost::json::value& value);
 
 // Reads the required string "type" field of a JSON object message.
-bool GetMessageType(const boost::json::value& message, std::string_view* type,
-                    std::string* error);
+common::Result<std::string_view> GetMessageType(
+    const boost::json::value& message);
+
+// Reads the optional caller-chosen correlation id. Returns an empty string
+// when the field is absent.
+common::Result<std::string> GetCorrelationId(
+    const boost::json::object& message);
 
 // Parses a worker message whose type discriminator has already been checked.
-bool ParseHello(const boost::json::object& message, Hello* out,
-                std::string* error);
-bool ParseHeartbeat(const boost::json::object& message, std::string* error);
-bool ParseEventBatch(const boost::json::object& message, EventBatch* out,
-                     std::string* error);
+common::Result<Hello> ParseHello(const boost::json::object& message);
+common::Result<EventBatch> ParseEventBatch(const boost::json::object& message);
 
-// Builds serialized hub -> worker frames.
-std::string BuildWelcome(std::string_view machine_id);
-std::string BuildCursorAck(std::string_view session_id, std::int64_t acked_seq);
-std::string BuildError(std::string_view code, std::string_view message);
+// Builds serialized hub -> worker frames. Responses echo the correlation id
+// of the request they answer when one was supplied.
+std::string BuildWelcome(std::string_view machine_id,
+                         std::string_view correlation_id = {});
+std::string BuildCursorAck(std::string_view session_id,
+                           std::int64_t acked_seq,
+                           std::string_view correlation_id = {});
+std::string BuildError(std::string_view code, std::string_view message,
+                       std::string_view correlation_id = {});
 
 // Builds serialized hub -> WebUI notification frames.
 std::string BuildMachineNotification(std::string_view machine_id);

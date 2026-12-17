@@ -2,6 +2,7 @@
 #define AGENT_HUB_TESTS_SUPPORT_H_
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -42,6 +43,9 @@ class ChildProcess {
   ChildProcess& operator=(const ChildProcess&) = delete;
 
   bool Start(const std::vector<std::string>& args, const std::string& log_path);
+  // Waits for the process to exit on its own within `timeout`. Returns true
+  // and fills `exit_code` when it exited.
+  bool WaitForExit(std::chrono::milliseconds timeout, int* exit_code);
   // Stops the process. `graceful` maps to SIGTERM on POSIX; Windows uses
   // TerminateProcess. Returns the exit code when available, else -1.
   int Stop(bool graceful);
@@ -56,6 +60,8 @@ class ChildProcess {
 
 std::string ReadFileOrEmpty(const std::string& path);
 
+enum class WsRecvStatus { kFrame, kClosed, kTimeout };
+
 // Blocking WebSocket client used to play the worker and browser roles
 // through the public protocol.
 class WsClient {
@@ -66,10 +72,14 @@ class WsClient {
   WsClient(const WsClient&) = delete;
   WsClient& operator=(const WsClient&) = delete;
 
+  // `receive_buffer_bytes` > 0 shrinks the client socket receive buffer
+  // before connect so backpressure tests can stall the server quickly.
   bool Connect(std::uint16_t port, const std::string& target,
-               const std::vector<std::pair<std::string, std::string>>& headers);
+               const std::vector<std::pair<std::string, std::string>>& headers,
+               std::size_t receive_buffer_bytes = 0);
   bool Send(const std::string& text);
   bool Recv(std::string* text);
+  WsRecvStatus RecvFrame(std::string* text);
   void Close();
 
  private:

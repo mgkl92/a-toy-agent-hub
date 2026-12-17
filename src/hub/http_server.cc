@@ -20,6 +20,7 @@
 #include <boost/asio/detached.hpp>
 #include <boost/asio/error.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -31,11 +32,13 @@
 #include <boost/beast/websocket.hpp>
 #include <boost/json.hpp>
 #include <boost/system/error_code.hpp>
+#include <boost/system/errc.hpp>
 #include <glog/logging.h>
 
 #include "app_css.h"
 #include "app_js.h"
 #include "common/crypto.h"
+#include "common/result.h"
 #include "common/time.h"
 #include "common/version.h"
 #include "hub/config.h"
@@ -102,20 +105,18 @@ http::response<http::string_body> MakeAssetResponse(
 }
 
 // Parses a JSON object body. Never throws.
-bool ParseJsonObject(std::string_view text, json::object* out,
-                     std::string* error) {
-  json::value value;
-  if (!protocol::ParseJson(text, &value, error)) {
-    return false;
+common::Result<json::object> ParseJsonObject(std::string_view text) {
+  auto parsed = protocol::ParseJson(text);
+  if (!parsed.ok()) {
+    return common::Result<json::object>::Failure(parsed.error());
   }
+  json::value value = std::move(parsed).TakeValue();
   if (!value.is_object()) {
-    if (error != nullptr) {
-      *error = "body must be a JSON object";
-    }
-    return false;
+    return common::Result<json::object>::Failure(
+        "body must be a JSON object");
   }
-  *out = std::move(value.as_object());
-  return true;
+  return common::Result<json::object>::Success(
+      std::move(value.as_object()));
 }
 
 std::string ExtractCookie(const http::request<http::string_body>& request,
@@ -158,24 +159,96 @@ std::string ExtractBearerToken(
   return std::string(header.substr(kPrefix.size()));
 }
 
-int ParseEventLimit(std::string_view query) {
+int HexValue(char c) {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+  if (c >= 'a' && c <= 'f') {
+    return c - 'a' + 10;
+  }
+  if (c >= 'A' && c <= 'F') {
+    return c - 'A' + 10;
+  }
+  return -1;
+}
+
+std::string UrlDecode(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
+    if (c == '+') {
+      out.push_back(' ');
+      continue;
+    }
+    if (c == '%' && i + 2 < text.size()) {
+      const int high = HexValue(text[i + 1]);
+      const int low = HexValue(text[i + 2]);
+      if (high >= 0 && low >= 0) {
+        out.push_back(static_cast<char>((high << 4) | low));
+        i += 2;
+        continue;
+      }
+    }
+    out.push_back(c);
+  }
+  return out;
+}
+
+struct QueryParams {
   int limit = kDefaultEventLimit;
-  const std::size_t pos = query.find("limit=");
-  if (pos == std::string_view::npos) {
-    return limit;
+  std::string machine_id;
+  std::string session_id;
+  std::int64_t task_id = 0;
+  std::string q;
+};
+
+common::Result<QueryParams> ParseQueryParams(std::string_view query) {
+  QueryParams params;
+  std::size_t pos = 0;
+  while (pos < query.size()) {
+    const std::size_t amp = query.find('&', pos);
+    const std::string_view part =
+        query.substr(pos, amp == std::string_view::npos
+                              ? std::string_view::npos
+                              : amp - pos);
+    pos = amp == std::string_view::npos ? query.size() : amp + 1;
+    if (part.empty()) {
+      continue;
+    }
+    const std::size_t equals = part.find('=');
+    const std::string key = UrlDecode(part.substr(0, equals));
+    const std::string value =
+        equals == std::string_view::npos
+            ? std::string()
+            : UrlDecode(part.substr(equals + 1));
+    if (key == "limit") {
+      int parsed = 0;
+      const auto [ptr, ec] =
+          std::from_chars(value.data(), value.data() + value.size(), parsed);
+      if (ec != std::errc() || ptr != value.data() + value.size() ||
+          parsed < 1) {
+        return common::Result<QueryParams>::Failure("invalid limit");
+      }
+      params.limit = std::min(parsed, kMaxEventLimit);
+    } else if (key == "task_id") {
+      std::int64_t parsed = 0;
+      const auto [ptr, ec] =
+          std::from_chars(value.data(), value.data() + value.size(), parsed);
+      if (ec != std::errc() || ptr != value.data() + value.size() ||
+          parsed < 1) {
+        return common::Result<QueryParams>::Failure("invalid task_id");
+      }
+      params.task_id = parsed;
+    } else if (key == "machine_id") {
+      params.machine_id = value;
+    } else if (key == "session_id") {
+      params.session_id = value;
+    } else if (key == "q") {
+      params.q = value;
+    }
   }
-  std::string_view value = query.substr(pos + 6);
-  const std::size_t amp = value.find('&');
-  if (amp != std::string_view::npos) {
-    value = value.substr(0, amp);
-  }
-  int parsed = 0;
-  const auto [ptr, ec] =
-      std::from_chars(value.data(), value.data() + value.size(), parsed);
-  if (ec == std::errc() && ptr == value.data() + value.size()) {
-    limit = std::clamp(parsed, 1, kMaxEventLimit);
-  }
-  return limit;
+  return common::Result<QueryParams>::Success(std::move(params));
 }
 
 // In-memory browser sessions for the single operator identity. Restarting the
@@ -265,39 +338,16 @@ class Broadcaster {
   std::vector<std::weak_ptr<Subscriber>> subscribers_;
 };
 
-// One worker WebSocket connection. All frame queue state is touched only on
-// `executor` (the connection's strand); store completions hop back here.
-struct WorkerConnection
-    : public std::enable_shared_from_this<WorkerConnection> {
+// Shared lifecycle for worker and browser WebSocket connections: outbound
+// queue bounded by kMaxOutgoingFrames, wake timer, sender pump, receiver loop
+// and idempotent close. All state is touched only on `executor`.
+class WsConnectionBase : public std::enable_shared_from_this<WsConnectionBase> {
+ public:
   using Ws = websocket::stream<beast::tcp_stream>;
 
-  Ws ws;
-  Executor executor;
-  Store* store;
-  std::shared_ptr<Broadcaster> broadcaster;
-  std::string machine_id;
-  std::string token_hash;
-
-  bool registered = false;
-  bool closing = false;
-  std::deque<std::string> outgoing;
-  asio::steady_timer wake;
-
-  WorkerConnection(Ws ws_in, Executor ex, Store* store_in,
-                   std::shared_ptr<Broadcaster> broadcaster_in,
-                   std::string machine_id_in, std::string token_hash_in)
-      : ws(std::move(ws_in)),
-        executor(std::move(ex)),
-        store(store_in),
-        broadcaster(std::move(broadcaster_in)),
-        machine_id(std::move(machine_id_in)),
-        token_hash(std::move(token_hash_in)),
-        wake(executor) {}
-
-  void CloseSocket() {
-    ErrorCode ec;
-    ws.next_layer().socket().close(ec);
-  }
+  WsConnectionBase(Ws ws_in, Executor ex)
+      : ws(std::move(ws_in)), executor(std::move(ex)), wake(executor) {}
+  virtual ~WsConnectionBase() = default;
 
   // Must run on `executor`.
   void PushFrame(std::string frame) {
@@ -305,10 +355,7 @@ struct WorkerConnection
       return;
     }
     if (outgoing.size() >= kMaxOutgoingFrames) {
-      closing = true;
-      outgoing.clear();
-      wake.cancel();
-      CloseSocket();
+      Shutdown();
       return;
     }
     outgoing.push_back(std::move(frame));
@@ -324,11 +371,22 @@ struct WorkerConnection
     wake.cancel();
   }
 
-  void CloseFromReceiver() {
+  // Must run on `executor`. Cancels timers, drops queued frames and closes the
+  // socket immediately.
+  void Shutdown() {
     closing = true;
     outgoing.clear();
     wake.cancel();
     CloseSocket();
+  }
+
+  void CloseFromReceiver() { Shutdown(); }
+
+  // Must run on `executor`.
+  void CloseSocket() {
+    ErrorCode ec;
+    ws.next_layer().socket().shutdown(tcp::socket::shutdown_send, ec);
+    ws.next_layer().socket().close(ec);
   }
 
   asio::awaitable<void> SenderLoop() {
@@ -371,80 +429,137 @@ struct WorkerConnection
       const bool is_text = self->ws.got_text();
       std::string text = beast::buffers_to_string(buffer.data());
       buffer.consume(buffer.size());
-      if (!is_text) {
-        self->PushFrame(protocol::BuildError("binary_not_supported",
-                                             "worker frames must be text"));
-        continue;
-      }
-      self->HandleFrame(text);
+      self->HandleIncoming(text, is_text);
     }
     self->CloseFromReceiver();
   }
 
+  Ws ws;
+  Executor executor;
+  bool closing = false;
+  std::deque<std::string> outgoing;
+  asio::steady_timer wake;
+
+ protected:
+  virtual void HandleIncoming(std::string_view /*text*/, bool /*is_text*/) {}
+};
+
+// One worker WebSocket connection. Store completions hop back to `executor`.
+struct WorkerConnection : public WsConnectionBase {
+  Store* store;
+  std::shared_ptr<Broadcaster> broadcaster;
+  std::string machine_id;
+  common::Sha256Digest token_hash;
+  bool registered = false;
+
+  WorkerConnection(Ws ws_in, Executor ex, Store* store_in,
+                   std::shared_ptr<Broadcaster> broadcaster_in,
+                   std::string machine_id_in,
+                   common::Sha256Digest token_hash_in)
+      : WsConnectionBase(std::move(ws_in), std::move(ex)),
+        store(store_in),
+        broadcaster(std::move(broadcaster_in)),
+        machine_id(std::move(machine_id_in)),
+        token_hash(std::move(token_hash_in)) {}
+
+  void SendError(std::string_view code, std::string_view message,
+                 std::string_view correlation_id = {}) {
+    LOG(WARNING) << "worker protocol error: machine_id=" << machine_id
+                 << " code=" << code << " message=" << message;
+    PushFrame(protocol::BuildError(code, message, correlation_id));
+  }
+
+  void HandleIncoming(std::string_view text, bool is_text) override {
+    if (!is_text) {
+      SendError("binary_not_supported", "worker frames must be text");
+      return;
+    }
+    HandleFrame(text);
+  }
+
   void HandleFrame(std::string_view text) {
-    json::value parsed;
-    std::string error;
-    if (!protocol::ParseJson(text, &parsed, &error)) {
-      PushFrame(protocol::BuildError("bad_json", error));
+    auto parsed = protocol::ParseJson(text);
+    if (!parsed.ok()) {
+      SendError("bad_json", parsed.error());
       return;
     }
-    std::string_view type;
-    if (!protocol::GetMessageType(parsed, &type, &error)) {
-      PushFrame(protocol::BuildError("invalid_message", error));
+    json::value value = std::move(parsed).TakeValue();
+    auto type_result = protocol::GetMessageType(value);
+    if (!type_result.ok()) {
+      SendError("invalid_message", type_result.error());
       return;
     }
-    const json::object& object = parsed.as_object();
+    const json::object& object = value.as_object();
+    auto correlation_result = protocol::GetCorrelationId(object);
+    if (!correlation_result.ok()) {
+      SendError("invalid_correlation_id", correlation_result.error());
+      return;
+    }
+    const std::string_view type = type_result.value();
+    const std::string& correlation_id = correlation_result.value();
     if (type == protocol::message_type::kHello) {
-      HandleHello(object);
+      HandleHello(object, correlation_id);
     } else if (type == protocol::message_type::kHeartbeat) {
-      HandleHeartbeat(object);
+      HandleHeartbeat(object, correlation_id);
     } else if (type == protocol::message_type::kEvents) {
-      HandleEvents(object);
+      HandleEvents(object, correlation_id);
     } else {
-      PushFrame(protocol::BuildError(
-          "unknown_type", "unsupported message type: " + std::string(type)));
+      SendError("unknown_type",
+                "unsupported message type: " + std::string(type),
+                correlation_id);
     }
   }
 
-  void HandleHello(const json::object& object) {
+  void HandleHello(const json::object& object,
+                   std::string_view correlation_id) {
     if (registered) {
-      PushFrame(protocol::BuildError("unexpected_message",
-                                     "hello already received"));
+      SendError("unexpected_message", "hello already received",
+                correlation_id);
       return;
     }
-    protocol::Hello hello;
-    std::string error;
-    if (!protocol::ParseHello(object, &hello, &error)) {
-      PushFrame(protocol::BuildError("invalid_hello", error));
+    auto parsed = protocol::ParseHello(object);
+    if (!parsed.ok()) {
+      SendError("invalid_hello", parsed.error(), correlation_id);
       return;
     }
+    protocol::Hello hello = std::move(parsed).TakeValue();
     if (hello.protocol_version != protocol::kProtocolVersion) {
-      PushFrame(protocol::BuildError(
-          "unsupported_version",
-          "hub requires protocol version " +
-              std::to_string(protocol::kProtocolVersion)));
+      SendError("unsupported_version",
+                "hub requires protocol version " +
+                    std::to_string(protocol::kProtocolVersion),
+                correlation_id);
       RequestCloseAfterFlush();
       return;
     }
     if (hello.machine_id != machine_id) {
-      PushFrame(protocol::BuildError(
-          "machine_mismatch", "hello machine_id does not match the token"));
+      SendError("machine_mismatch",
+                "hello machine_id does not match the token", correlation_id);
       RequestCloseAfterFlush();
       return;
     }
     registered = true;
-    auto self = shared_from_this();
-    std::string token_hash_copy = token_hash;
+    auto self = std::static_pointer_cast<WorkerConnection>(shared_from_this());
+    std::string correlation(correlation_id);
     store->UpsertMachine(
-        hello, std::move(token_hash_copy),
-        [self, hello](ErrorCode ec) {
-          asio::post(self->executor, [self, ec, hello]() {
+        hello, token_hash,
+        [self, hello, correlation = std::move(correlation)](ErrorCode ec) {
+          asio::post(self->executor, [self, ec, hello,
+                                      correlation]() {
             if (ec) {
-              self->PushFrame(protocol::BuildError(
-                  "store_error", "failed to register machine"));
+              if (ec == boost::system::errc::make_error_code(
+                            boost::system::errc::permission_denied)) {
+                self->SendError("machine_revoked",
+                                "machine token has been revoked",
+                                correlation);
+                self->RequestCloseAfterFlush();
+              } else {
+                self->SendError("store_error", "failed to register machine",
+                                correlation);
+              }
               return;
             }
-            self->PushFrame(protocol::BuildWelcome(self->machine_id));
+            self->PushFrame(
+                protocol::BuildWelcome(self->machine_id, correlation));
             if (self->broadcaster != nullptr) {
               self->broadcaster->Broadcast(
                   protocol::BuildMachineNotification(self->machine_id));
@@ -453,164 +568,292 @@ struct WorkerConnection
         });
   }
 
-  void HandleHeartbeat(const json::object& object) {
+  void HandleHeartbeat(const json::object& /*object*/,
+                       std::string_view correlation_id) {
     if (!registered) {
-      PushFrame(protocol::BuildError("not_registered",
-                                     "hello required before heartbeat"));
+      SendError("not_registered", "hello required before heartbeat",
+                correlation_id);
       return;
     }
-    std::string error;
-    if (!protocol::ParseHeartbeat(object, &error)) {
-      PushFrame(protocol::BuildError("invalid_heartbeat", error));
-      return;
-    }
-    auto self = shared_from_this();
-    store->TouchMachine(machine_id, common::NowMillis(),
-                        [self](ErrorCode ec) {
-                          if (!ec) {
-                            return;
-                          }
-                          asio::post(self->executor, [self]() {
-                            self->PushFrame(protocol::BuildError(
-                                "store_error", "failed to record heartbeat"));
-                          });
-                        });
+    auto self = std::static_pointer_cast<WorkerConnection>(shared_from_this());
+    std::string correlation(correlation_id);
+    store->TouchMachine(
+        machine_id, common::NowMillis(),
+        [self, correlation = std::move(correlation)](ErrorCode ec) {
+          if (!ec) {
+            return;
+          }
+          asio::post(self->executor, [self, correlation]() {
+            self->SendError("store_error", "failed to record heartbeat",
+                            correlation);
+          });
+        });
   }
 
-  void HandleEvents(const json::object& object) {
+  void HandleEvents(const json::object& object,
+                    std::string_view correlation_id) {
     if (!registered) {
-      PushFrame(protocol::BuildError("not_registered",
-                                     "hello required before events"));
+      SendError("not_registered", "hello required before events",
+                correlation_id);
       return;
     }
-    protocol::EventBatch batch;
-    std::string error;
-    if (!protocol::ParseEventBatch(object, &batch, &error)) {
-      PushFrame(protocol::BuildError("invalid_events", error));
+    auto parsed = protocol::ParseEventBatch(object);
+    if (!parsed.ok()) {
+      SendError("invalid_events", parsed.error(), correlation_id);
       return;
     }
+    protocol::EventBatch batch = std::move(parsed).TakeValue();
     if (batch.events.empty()) {
       return;
     }
-    auto self = shared_from_this();
+    auto self = std::static_pointer_cast<WorkerConnection>(shared_from_this());
+    std::string correlation(correlation_id);
     store->RecordEventBatch(
         machine_id, std::move(batch.events),
-        [self](ErrorCode ec, EventBatchResult result) {
-          asio::post(self->executor,
-                     [self, ec, result = std::move(result)]() mutable {
-                       if (ec) {
-                         self->PushFrame(protocol::BuildError(
-                             "store_error", "failed to record events"));
-                         return;
-                       }
-                       for (const CursorAck& ack : result.acks) {
-                         self->PushFrame(protocol::BuildCursorAck(
-                             ack.session_id, ack.acked_seq));
-                       }
-                       if (self->broadcaster != nullptr) {
-                         for (const AcceptedEvent& accepted : result.accepted) {
-                           self->broadcaster->Broadcast(
-                               protocol::BuildEventNotification(
-                                   self->machine_id, accepted.id,
-                                   accepted.session_id, accepted.seq,
-                                   accepted.event_type, accepted.payload,
-                                   accepted.received_at_ms));
-                         }
-                       }
-                     });
+        [self, correlation = std::move(correlation)](
+            ErrorCode ec, EventBatchResult result) {
+          asio::post(
+              self->executor,
+              [self, ec, result = std::move(result),
+               correlation]() mutable {
+                if (ec) {
+                  self->SendError("store_error", "failed to record events",
+                                  correlation);
+                  return;
+                }
+                for (const CursorAck& ack : result.acks) {
+                  self->PushFrame(protocol::BuildCursorAck(
+                      ack.session_id, ack.acked_seq, correlation));
+                }
+                if (self->broadcaster != nullptr) {
+                  for (const AcceptedEvent& accepted : result.accepted) {
+                    self->broadcaster->Broadcast(
+                        protocol::BuildEventNotification(
+                            self->machine_id, accepted.id, accepted.session_id,
+                            accepted.seq, accepted.event_type,
+                            accepted.payload, accepted.received_at_ms));
+                  }
+                }
+              });
         });
   }
 };
 
-// One authenticated browser WebSocket connection. Slow consumers are
-// disconnected once their bounded queue overflows.
-struct UiConnection : public std::enable_shared_from_this<UiConnection> {
-  using Ws = websocket::stream<beast::tcp_stream>;
-
-  Ws ws;
-  Executor executor;
+// One authenticated browser WebSocket connection. Incoming browser frames are
+// consumed and ignored; outgoing frames share the bounded queue above.
+struct UiConnection : public WsConnectionBase {
   std::shared_ptr<Subscriber> subscriber;
-  bool closing = false;
-  std::deque<std::string> outgoing;
-  asio::steady_timer wake;
 
   UiConnection(Ws ws_in, Executor ex)
-      : ws(std::move(ws_in)),
-        executor(std::move(ex)),
-        wake(executor) {}
-
-  void CloseSocket() {
-    ErrorCode ec;
-    ws.next_layer().socket().close(ec);
-  }
-
-  // Must run on `executor`.
-  void PushFrameOnExecutor(std::string frame) {
-    if (closing) {
-      return;
-    }
-    if (outgoing.size() >= kMaxOutgoingFrames) {
-      closing = true;
-      outgoing.clear();
-      wake.cancel();
-      CloseSocket();
-      return;
-    }
-    outgoing.push_back(std::move(frame));
-    wake.cancel();
-  }
-
-  void CloseFromReceiver() {
-    closing = true;
-    outgoing.clear();
-    wake.cancel();
-    CloseSocket();
-  }
-
-  asio::awaitable<void> SenderLoop() {
-    auto self = shared_from_this();
-    for (;;) {
-      if (!self->outgoing.empty()) {
-        std::string frame = std::move(self->outgoing.front());
-        self->outgoing.pop_front();
-        auto [ec, bytes] = co_await self->ws.async_write(
-            asio::buffer(frame), asio::as_tuple(asio::use_awaitable));
-        (void)bytes;
-        if (ec) {
-          break;
-        }
-        continue;
-      }
-      if (self->closing) {
-        break;
-      }
-      self->wake.expires_at(std::chrono::steady_clock::time_point::max());
-      auto [ec] =
-          co_await self->wake.async_wait(asio::as_tuple(asio::use_awaitable));
-      if (ec && ec != asio::error::operation_aborted) {
-        break;
-      }
-    }
-    self->CloseFromReceiver();
-  }
-
-  asio::awaitable<void> ReceiverLoop() {
-    auto self = shared_from_this();
-    beast::flat_buffer buffer;
-    for (;;) {
-      auto [ec, bytes] = co_await self->ws.async_read(
-          buffer, asio::as_tuple(asio::use_awaitable));
-      (void)bytes;
-      if (ec) {
-        break;
-      }
-      // Browser -> hub messages are not part of the v1 protocol; consume and
-      // ignore them so ping/pong and close frames stay well-behaved.
-      buffer.consume(buffer.size());
-    }
-    self->CloseFromReceiver();
-  }
+      : WsConnectionBase(std::move(ws_in), std::move(ex)) {}
 };
+
+// Awaits a Store completion (which is posted from the io_context to the
+// connection executor) on an Asio timer without blocking the io_context.
+template <typename T>
+struct AsyncWaiter {
+  common::Result<T> result;
+  bool ready = false;
+  asio::steady_timer timer;
+
+  explicit AsyncWaiter(const Executor& executor) : timer(executor) {}
+};
+
+template <typename T, typename StartFn>
+asio::awaitable<common::Result<T>> RunAsync(const Executor& executor,
+                                            StartFn start) {
+  auto waiter = std::make_shared<AsyncWaiter<T>>(executor);
+  std::function<void(common::Result<T>)> complete =
+      [waiter, executor](common::Result<T> result) {
+        asio::post(executor,
+                   [waiter, result = std::move(result)]() mutable {
+                     waiter->result = std::move(result);
+                     waiter->ready = true;
+                     waiter->timer.cancel();
+                   });
+      };
+  start(std::move(complete));
+  waiter->timer.expires_at(std::chrono::steady_clock::time_point::max());
+  co_await waiter->timer.async_wait(asio::as_tuple(asio::use_awaitable));
+  if (!waiter->ready) {
+    co_return common::Result<T>::Failure("operation cancelled");
+  }
+  co_return std::move(waiter->result);
+}
+
+asio::awaitable<ErrorCode> AcceptWebSocket(
+    websocket::stream<beast::tcp_stream>* ws,
+    const http::request<http::string_body>& request) {
+  ws->set_option(websocket::stream_base::timeout::suggested(
+      beast::role_type::server));
+  auto [ec] =
+      co_await ws->async_accept(request, asio::as_tuple(asio::use_awaitable));
+  if (!ec) {
+    ws->text(true);
+    ws->next_layer().expires_never();
+  }
+  co_return ec;
+}
+
+bool IsAllowedBindAddress(const asio::ip::address& address) {
+  if (address.is_loopback()) {
+    return true;
+  }
+  if (address.is_v4()) {
+    // Tailscale IPv4 addresses live in 100.64.0.0/10 (CGNAT space).
+    const auto bytes = address.to_v4().to_bytes();
+    return bytes[0] == 100 && (bytes[1] & 0xC0) == 64;
+  }
+  if (address.is_v6()) {
+    // Tailscale IPv6 addresses live in fd7a:115c:a1e0::/48.
+    const auto bytes = address.to_v6().to_bytes();
+    return bytes[0] == 0xfd && bytes[1] == 0x7a && bytes[2] == 0x11 &&
+           bytes[3] == 0x5c && bytes[4] == 0xa1 && bytes[5] == 0xe0;
+  }
+  return false;
+}
+
+// Tracks live HTTP and WebSocket connections so shutdown can cancel every
+// socket and wait for connection handlers to unwind. Each registration is
+// owned by the connection handler coroutine; the registry keeps weak refs.
+struct ConnectionRegistration {
+  Executor executor;
+  std::function<void()> cancel;
+};
+
+class ConnectionRegistry {
+ public:
+  std::shared_ptr<ConnectionRegistration> Add(Executor executor,
+                                              std::function<void()> cancel) {
+    auto registration = std::make_shared<ConnectionRegistration>(
+        ConnectionRegistration{std::move(executor), std::move(cancel)});
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.push_back(registration);
+    return registration;
+  }
+
+  void ShutdownAll() {
+    std::vector<std::shared_ptr<ConnectionRegistration>> live;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = entries_.begin();
+      while (it != entries_.end()) {
+        if (auto registration = it->lock()) {
+          live.push_back(std::move(registration));
+          ++it;
+        } else {
+          it = entries_.erase(it);
+        }
+      }
+    }
+    for (const auto& registration : live) {
+      asio::post(registration->executor, [registration]() {
+        if (registration->cancel) {
+          registration->cancel();
+        }
+      });
+    }
+  }
+
+  std::size_t ActiveCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::size_t count = 0;
+    for (const auto& entry : entries_) {
+      if (!entry.expired()) {
+        ++count;
+      }
+    }
+    return count;
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::vector<std::weak_ptr<ConnectionRegistration>> entries_;
+};
+
+struct SnapshotRoute {
+  std::string_view path;
+  void (*start)(Store* store, std::int64_t now_ms, const QueryParams& params,
+                Store::SnapshotCompletion complete);
+};
+
+void StartSnapshotMachines(Store* store, std::int64_t now_ms,
+                           const QueryParams& /*params*/,
+                           Store::SnapshotCompletion complete) {
+  store->SnapshotMachinesAsync(now_ms, std::move(complete));
+}
+
+void StartSnapshotSessions(Store* store, std::int64_t /*now_ms*/,
+                           const QueryParams& /*params*/,
+                           Store::SnapshotCompletion complete) {
+  store->SnapshotSessionsAsync(std::move(complete));
+}
+
+void StartSnapshotEvents(Store* store, std::int64_t /*now_ms*/,
+                         const QueryParams& params,
+                         Store::SnapshotCompletion complete) {
+  EventQuery query;
+  query.limit = params.limit;
+  query.machine_id = params.machine_id;
+  query.session_id = params.session_id;
+  query.task_id = params.task_id;
+  query.search = params.q;
+  store->SnapshotEventsAsync(std::move(query), std::move(complete));
+}
+
+void StartSnapshotTasks(Store* store, std::int64_t /*now_ms*/,
+                        const QueryParams& /*params*/,
+                        Store::SnapshotCompletion complete) {
+  store->SnapshotTasksAsync(std::move(complete));
+}
+
+void StartSnapshotLeases(Store* store, std::int64_t /*now_ms*/,
+                         const QueryParams& /*params*/,
+                         Store::SnapshotCompletion complete) {
+  store->SnapshotLeasesAsync(std::move(complete));
+}
+
+void StartSnapshotGates(Store* store, std::int64_t /*now_ms*/,
+                        const QueryParams& /*params*/,
+                        Store::SnapshotCompletion complete) {
+  store->SnapshotGatesAsync(std::move(complete));
+}
+
+void StartSnapshotCheckpoints(Store* store, std::int64_t /*now_ms*/,
+                              const QueryParams& /*params*/,
+                              Store::SnapshotCompletion complete) {
+  store->SnapshotCheckpointsAsync(std::move(complete));
+}
+
+constexpr SnapshotRoute kSnapshotRoutes[] = {
+    {"/api/machines", &StartSnapshotMachines},
+    {"/api/sessions", &StartSnapshotSessions},
+    {"/api/events", &StartSnapshotEvents},
+    {"/api/tasks", &StartSnapshotTasks},
+    {"/api/leases", &StartSnapshotLeases},
+    {"/api/gates", &StartSnapshotGates},
+    {"/api/checkpoints", &StartSnapshotCheckpoints},
+};
+
+const SnapshotRoute* FindSnapshotRoute(std::string_view path) {
+  for (const SnapshotRoute& route : kSnapshotRoutes) {
+    if (route.path == path) {
+      return &route;
+    }
+  }
+  return nullptr;
+}
+
+asio::awaitable<common::Result<boost::json::value>> RunSnapshot(
+    const Executor& executor, Store* store, const SnapshotRoute& route,
+    std::int64_t now_ms, QueryParams params) {
+  co_return co_await RunAsync<boost::json::value>(
+      executor,
+      [store, route = &route, now_ms, params = std::move(params)](
+          Store::SnapshotCompletion complete) mutable {
+        route->start(store, now_ms, params, std::move(complete));
+      });
+}
 
 }  // namespace
 
@@ -624,38 +867,31 @@ class HttpServer::Impl {
 
   bool Start(std::string* error);
   void Stop();
+  std::size_t ActiveConnections() const { return connections_.ActiveCount(); }
 
  private:
   asio::awaitable<void> AcceptLoop(std::shared_ptr<tcp::acceptor> acceptor);
   asio::awaitable<void> HandleConnection(tcp::socket socket);
-  asio::awaitable<void> HandleUpgrade(beast::tcp_stream stream,
+  asio::awaitable<void> HandleUpgrade(std::shared_ptr<beast::tcp_stream> stream,
                                       http::request<http::string_body> request);
   asio::awaitable<void> RejectUpgrade(
-      beast::tcp_stream stream,
+      beast::tcp_stream& stream,
       const http::request<http::string_body>& request, http::status status,
       std::string_view code, std::string_view message);
 
-  http::response<http::string_body> RouteHttp(
+  asio::awaitable<http::response<http::string_body>> RouteHttp(
       const http::request<http::string_body>& request);
   http::response<http::string_body> HandleLogin(
+      const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>> HandleRevokeMachine(
+      std::string machine_id,
       const http::request<http::string_body>& request);
   bool IsOperatorAuthorized(
       const http::request<http::string_body>& request);
   bool FindWorkerCredential(std::string_view token,
                             WorkerCredential* credential);
-
-  template <typename Fn>
-  http::response<http::string_body> MakeSnapshotResponse(
-      const http::request<http::string_body>& request, Fn fn) {
-    json::value body;
-    std::string error;
-    if (!fn(&body, &error)) {
-      LOG(ERROR) << "snapshot failed: " << error;
-      return MakeErrorResponse(http::status::internal_server_error,
-                               "store_error", "snapshot failed", request);
-    }
-    return MakeJsonResponse(http::status::ok, body, request);
-  }
+  void RegisterWorker(const std::shared_ptr<WorkerConnection>& worker);
+  void DisconnectRevokedWorkers(const std::string& machine_id);
 
   asio::io_context& io_;
   HubConfig config_;
@@ -663,6 +899,9 @@ class HttpServer::Impl {
   std::shared_ptr<Broadcaster> broadcaster_;
   CookieSessions cookie_sessions_;
   std::shared_ptr<tcp::acceptor> acceptor_;
+  ConnectionRegistry connections_;
+  std::mutex workers_mutex_;
+  std::vector<std::weak_ptr<WorkerConnection>> workers_;
 };
 
 bool HttpServer::Impl::Start(std::string* error) {
@@ -672,6 +911,13 @@ bool HttpServer::Impl::Start(std::string* error) {
   if (ec) {
     if (error != nullptr) {
       *error = "invalid bind address: " + ec.message();
+    }
+    return false;
+  }
+  if (!IsAllowedBindAddress(address)) {
+    if (error != nullptr) {
+      *error = "refusing to bind to " + config_.bind_address +
+               ": only loopback and Tailscale addresses are allowed";
     }
     return false;
   }
@@ -701,11 +947,11 @@ bool HttpServer::Impl::Start(std::string* error) {
 }
 
 void HttpServer::Impl::Stop() {
-  if (acceptor_ == nullptr) {
-    return;
+  if (acceptor_ != nullptr) {
+    ErrorCode ec;
+    acceptor_->close(ec);
   }
-  ErrorCode ec;
-  acceptor_->close(ec);
+  connections_.ShutdownAll();
 }
 
 asio::awaitable<void> HttpServer::Impl::AcceptLoop(
@@ -729,29 +975,39 @@ asio::awaitable<void> HttpServer::Impl::AcceptLoop(
 }
 
 asio::awaitable<void> HttpServer::Impl::HandleConnection(tcp::socket socket) {
-  beast::tcp_stream stream(std::move(socket));
+  const Executor executor = co_await asio::this_coro::executor;
+  auto stream = std::make_shared<beast::tcp_stream>(std::move(socket));
+  auto registration = connections_.Add(
+      executor,
+      [weak = std::weak_ptr<beast::tcp_stream>(stream)]() {
+        if (auto locked = weak.lock()) {
+          ErrorCode ec;
+          locked->socket().close(ec);
+        }
+      });
+  (void)registration;
   beast::flat_buffer buffer;
   for (;;) {
     http::request_parser<http::string_body> parser;
     parser.body_limit(kMaxBodyBytes);
     parser.header_limit(kMaxHeaderBytes);
-    stream.expires_after(kHttpIdleTimeout);
+    stream->expires_after(kHttpIdleTimeout);
     auto [ec, bytes] = co_await http::async_read(
-        stream, buffer, parser, asio::as_tuple(asio::use_awaitable));
+        *stream, buffer, parser, asio::as_tuple(asio::use_awaitable));
     (void)bytes;
     if (ec) {
       co_return;
     }
     http::request<http::string_body> request = parser.release();
     if (websocket::is_upgrade(request)) {
-      co_await HandleUpgrade(std::move(stream), std::move(request));
+      co_await HandleUpgrade(stream, std::move(request));
       co_return;
     }
-    http::response<http::string_body> response = RouteHttp(request);
+    http::response<http::string_body> response = co_await RouteHttp(request);
     const bool keep_alive = response.keep_alive();
-    stream.expires_after(kHttpIdleTimeout);
+    stream->expires_after(kHttpIdleTimeout);
     auto [write_ec, written] = co_await http::async_write(
-        stream, response, asio::as_tuple(asio::use_awaitable));
+        *stream, response, asio::as_tuple(asio::use_awaitable));
     (void)written;
     if (write_ec || !keep_alive) {
       co_return;
@@ -760,7 +1016,7 @@ asio::awaitable<void> HttpServer::Impl::HandleConnection(tcp::socket socket) {
 }
 
 asio::awaitable<void> HttpServer::Impl::RejectUpgrade(
-    beast::tcp_stream stream,
+    beast::tcp_stream& stream,
     const http::request<http::string_body>& request, http::status status,
     std::string_view code, std::string_view message) {
   http::response<http::string_body> response =
@@ -773,7 +1029,8 @@ asio::awaitable<void> HttpServer::Impl::RejectUpgrade(
 }
 
 asio::awaitable<void> HttpServer::Impl::HandleUpgrade(
-    beast::tcp_stream stream, http::request<http::string_body> request) {
+    std::shared_ptr<beast::tcp_stream> stream,
+    http::request<http::string_body> request) {
   std::string_view target = request.target();
   const std::size_t query_pos = target.find('?');
   if (query_pos != std::string_view::npos) {
@@ -784,24 +1041,58 @@ asio::awaitable<void> HttpServer::Impl::HandleUpgrade(
   if (target == "/ws/worker") {
     WorkerCredential credential;
     if (!FindWorkerCredential(ExtractBearerToken(request), &credential)) {
-      co_await RejectUpgrade(std::move(stream), request,
-                             http::status::unauthorized, "unauthorized",
+      co_await RejectUpgrade(*stream, request, http::status::unauthorized,
+                             "unauthorized",
                              "valid worker bearer token required");
       co_return;
     }
-    websocket::stream<beast::tcp_stream> ws(std::move(stream));
-    ws.set_option(
-        websocket::stream_base::timeout::suggested(beast::role_type::server));
-    auto [ec] =
-        co_await ws.async_accept(request, asio::as_tuple(asio::use_awaitable));
-    if (ec) {
+    auto revoked = co_await RunAsync<bool>(
+        executor,
+        [this, machine_id = credential.machine_id,
+         token_hash = credential.token_hash](Store::BoolCompletion complete) {
+          store_->IsMachineRevokedAsync(machine_id, token_hash,
+                                        std::move(complete));
+        });
+    if (!revoked.ok()) {
+      co_await RejectUpgrade(*stream, request,
+                             http::status::internal_server_error,
+                             "store_error", "failed to check revocation");
       co_return;
     }
-    ws.text(true);
-    ws.next_layer().expires_never();
+    if (revoked.value()) {
+      co_await RejectUpgrade(*stream, request, http::status::unauthorized,
+                             "token_revoked",
+                             "worker token has been revoked");
+      co_return;
+    }
+    using Ws = websocket::stream<beast::tcp_stream>;
+    auto ws = std::make_shared<Ws>(std::move(*stream));
+    stream.reset();
+    auto upgrade_registration = connections_.Add(
+        executor, [weak = std::weak_ptr<Ws>(ws)]() {
+          if (auto locked = weak.lock()) {
+            ErrorCode ec;
+            locked->next_layer().socket().close(ec);
+          }
+        });
+    ErrorCode accept_ec = co_await AcceptWebSocket(ws.get(), request);
+    if (accept_ec) {
+      co_return;
+    }
     auto connection = std::make_shared<WorkerConnection>(
-        std::move(ws), executor, store_, broadcaster_, credential.machine_id,
-        credential.token_sha256_hex);
+        std::move(*ws), executor, store_, broadcaster_, credential.machine_id,
+        credential.token_hash);
+    auto registration = connections_.Add(
+        executor,
+        [weak = std::weak_ptr<WsConnectionBase>(connection)]() {
+          if (auto locked = weak.lock()) {
+            locked->Shutdown();
+          }
+        });
+    ws.reset();
+    upgrade_registration.reset();
+    RegisterWorker(connection);
+    (void)registration;
     LOG(INFO) << "worker connected: machine_id=" << credential.machine_id;
     asio::co_spawn(executor, connection->SenderLoop(), asio::detached);
     co_await connection->ReceiverLoop();
@@ -812,22 +1103,34 @@ asio::awaitable<void> HttpServer::Impl::HandleUpgrade(
   if (target == "/ws/ui") {
     if (!cookie_sessions_.Validate(
             ExtractCookie(request, kSessionCookieName))) {
-      co_await RejectUpgrade(std::move(stream), request,
-                             http::status::unauthorized, "unauthorized",
-                             "operator login required");
+      co_await RejectUpgrade(*stream, request, http::status::unauthorized,
+                             "unauthorized", "operator login required");
       co_return;
     }
-    websocket::stream<beast::tcp_stream> ws(std::move(stream));
-    ws.set_option(
-        websocket::stream_base::timeout::suggested(beast::role_type::server));
-    auto [ec] =
-        co_await ws.async_accept(request, asio::as_tuple(asio::use_awaitable));
-    if (ec) {
+    using Ws = websocket::stream<beast::tcp_stream>;
+    auto ws = std::make_shared<Ws>(std::move(*stream));
+    stream.reset();
+    auto upgrade_registration = connections_.Add(
+        executor, [weak = std::weak_ptr<Ws>(ws)]() {
+          if (auto locked = weak.lock()) {
+            ErrorCode ec;
+            locked->next_layer().socket().close(ec);
+          }
+        });
+    ErrorCode accept_ec = co_await AcceptWebSocket(ws.get(), request);
+    if (accept_ec) {
       co_return;
     }
-    ws.text(true);
-    ws.next_layer().expires_never();
-    auto ui = std::make_shared<UiConnection>(std::move(ws), executor);
+    auto ui = std::make_shared<UiConnection>(std::move(*ws), executor);
+    auto registration = connections_.Add(
+        executor, [weak = std::weak_ptr<WsConnectionBase>(ui)]() {
+          if (auto locked = weak.lock()) {
+            locked->Shutdown();
+          }
+        });
+    ws.reset();
+    upgrade_registration.reset();
+    (void)registration;
     ui->subscriber = std::make_shared<Subscriber>();
     std::weak_ptr<UiConnection> weak_ui = ui;
     ui->subscriber->deliver = [weak_ui](const std::string& frame) {
@@ -836,7 +1139,7 @@ asio::awaitable<void> HttpServer::Impl::HandleUpgrade(
         return;
       }
       asio::post(connection->executor, [connection, frame]() {
-        connection->PushFrameOnExecutor(frame);
+        connection->PushFrame(frame);
       });
     };
     broadcaster_->Subscribe(ui->subscriber);
@@ -845,7 +1148,7 @@ asio::awaitable<void> HttpServer::Impl::HandleUpgrade(
     co_return;
   }
 
-  co_await RejectUpgrade(std::move(stream), request, http::status::not_found,
+  co_await RejectUpgrade(*stream, request, http::status::not_found,
                          "not_found", "unknown websocket endpoint");
 }
 
@@ -860,9 +1163,9 @@ bool HttpServer::Impl::FindWorkerCredential(std::string_view token,
   if (token.empty()) {
     return false;
   }
-  const std::string hash = common::Sha256Hex(token);
+  const common::Sha256Digest digest = common::Sha256Digest::Compute(token);
   for (const WorkerCredential& candidate : config_.worker_credentials) {
-    if (common::ConstantTimeEquals(hash, candidate.token_sha256_hex)) {
+    if (digest.ConstantTimeEquals(candidate.token_hash)) {
       *credential = candidate;
       return true;
     }
@@ -872,21 +1175,20 @@ bool HttpServer::Impl::FindWorkerCredential(std::string_view token,
 
 http::response<http::string_body> HttpServer::Impl::HandleLogin(
     const http::request<http::string_body>& request) {
-  json::object object;
-  std::string error;
-  if (!ParseJsonObject(request.body(), &object, &error)) {
-    return MakeErrorResponse(http::status::bad_request, "invalid_json", error,
-                             request);
+  auto parsed = ParseJsonObject(request.body());
+  if (!parsed.ok()) {
+    return MakeErrorResponse(http::status::bad_request, "invalid_json",
+                             parsed.error(), request);
   }
+  const json::object object = std::move(parsed).TakeValue();
   const json::value* token_value = object.if_contains("token");
   if (token_value == nullptr || !token_value->is_string()) {
     return MakeErrorResponse(http::status::bad_request, "invalid_request",
                              "token is required", request);
   }
-  const std::string presented_hash =
-      common::Sha256Hex(token_value->as_string());
-  if (!common::ConstantTimeEquals(presented_hash,
-                                  config_.operator_token_sha256_hex)) {
+  const common::Sha256Digest presented_hash =
+      common::Sha256Digest::Compute(token_value->as_string());
+  if (!presented_hash.ConstantTimeEquals(config_.operator_token_hash)) {
     LOG(WARNING) << "operator login rejected";
     return MakeErrorResponse(http::status::unauthorized, "invalid_token",
                              "invalid operator token", request);
@@ -907,8 +1209,67 @@ http::response<http::string_body> HttpServer::Impl::HandleLogin(
   return response;
 }
 
-http::response<http::string_body> HttpServer::Impl::RouteHttp(
-    const http::request<http::string_body>& request) {
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleRevokeMachine(
+    std::string machine_id, const http::request<http::string_body>& request) {
+  const Executor executor = co_await asio::this_coro::executor;
+  auto result = co_await RunAsync<bool>(
+      executor, [this, machine_id](Store::BoolCompletion complete) {
+        store_->RevokeMachineAsync(machine_id, std::move(complete));
+      });
+  if (!result.ok()) {
+    LOG(ERROR) << "revoke failed: " << result.error();
+    co_return MakeErrorResponse(http::status::internal_server_error,
+                                "store_error", "revoke failed", request);
+  }
+  if (!result.value()) {
+    co_return MakeErrorResponse(http::status::not_found, "not_found",
+                                "machine not found", request);
+  }
+  LOG(INFO) << "revoked machine token: machine_id=" << machine_id;
+  DisconnectRevokedWorkers(machine_id);
+  broadcaster_->Broadcast(protocol::BuildMachineNotification(machine_id));
+  json::object body;
+  body["ok"] = true;
+  body["machine_id"] = machine_id;
+  body["revoked"] = true;
+  co_return MakeJsonResponse(http::status::ok,
+                             json::value(std::move(body)), request);
+}
+
+void HttpServer::Impl::RegisterWorker(
+    const std::shared_ptr<WorkerConnection>& worker) {
+  std::lock_guard<std::mutex> lock(workers_mutex_);
+  workers_.push_back(worker);
+}
+
+void HttpServer::Impl::DisconnectRevokedWorkers(const std::string& machine_id) {
+  std::vector<std::shared_ptr<WorkerConnection>> targets;
+  {
+    std::lock_guard<std::mutex> lock(workers_mutex_);
+    auto it = workers_.begin();
+    while (it != workers_.end()) {
+      if (auto worker = it->lock()) {
+        if (worker->machine_id == machine_id) {
+          targets.push_back(std::move(worker));
+        }
+        ++it;
+      } else {
+        it = workers_.erase(it);
+      }
+    }
+  }
+  for (const auto& worker : targets) {
+    asio::post(worker->executor, [worker]() {
+      worker->PushFrame(protocol::BuildError("machine_revoked",
+                                             "machine token has been revoked"));
+      worker->RequestCloseAfterFlush();
+    });
+  }
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
   const std::string_view target = request.target();
   std::string_view path = target;
   std::string_view query;
@@ -924,85 +1285,80 @@ http::response<http::string_body> HttpServer::Impl::RouteHttp(
     json::object body;
     body["status"] = "ok";
     body["version"] = common::kVersion;
-    return MakeJsonResponse(http::status::ok, json::value(std::move(body)),
-                            request);
+    co_return MakeJsonResponse(http::status::ok,
+                               json::value(std::move(body)), request);
   }
 
   if (path == "/" || path == "/app.js" || path == "/app.css") {
     if (!is_get) {
-      return MakeErrorResponse(http::status::method_not_allowed,
-                               "method_not_allowed", "GET required", request);
+      co_return MakeErrorResponse(http::status::method_not_allowed,
+                                  "method_not_allowed", "GET required",
+                                  request);
     }
     if (path == "/") {
-      return MakeAssetResponse(kIndexHtml, "text/html; charset=utf-8",
-                               request);
+      co_return MakeAssetResponse(kIndexHtml, "text/html; charset=utf-8",
+                                  request);
     }
     if (path == "/app.js") {
-      return MakeAssetResponse(kAppJs, "text/javascript; charset=utf-8",
-                               request);
+      co_return MakeAssetResponse(kAppJs, "text/javascript; charset=utf-8",
+                                  request);
     }
-    return MakeAssetResponse(kAppCss, "text/css; charset=utf-8", request);
+    co_return MakeAssetResponse(kAppCss, "text/css; charset=utf-8", request);
   }
 
   if (is_post && path == "/api/login") {
-    return HandleLogin(request);
+    co_return HandleLogin(request);
   }
 
   if (path.starts_with("/api/")) {
     if (!IsOperatorAuthorized(request)) {
-      return MakeErrorResponse(http::status::unauthorized, "unauthorized",
-                               "operator login required", request);
+      co_return MakeErrorResponse(http::status::unauthorized, "unauthorized",
+                                  "operator login required", request);
     }
-    if (is_get && path == "/api/machines") {
-      const std::int64_t now_ms = common::NowMillis();
-      return MakeSnapshotResponse(request, [this, now_ms](json::value* out,
-                                                          std::string* err) {
-        return store_->SnapshotMachines(now_ms, out, err);
-      });
+    if (is_post && path.starts_with("/api/machines/") &&
+        path.ends_with("/revoke")) {
+      constexpr std::string_view kPrefix = "/api/machines/";
+      constexpr std::string_view kSuffix = "/revoke";
+      if (path.size() > kPrefix.size() + kSuffix.size()) {
+        const std::string_view machine_id = path.substr(
+            kPrefix.size(), path.size() - kPrefix.size() - kSuffix.size());
+        if (!machine_id.empty() &&
+            machine_id.find('/') == std::string_view::npos) {
+          co_return co_await HandleRevokeMachine(std::string(machine_id),
+                                                 request);
+        }
+      }
+      co_return MakeErrorResponse(http::status::not_found, "not_found",
+                                  "machine not found", request);
     }
-    if (is_get && path == "/api/sessions") {
-      return MakeSnapshotResponse(request, [this](json::value* out,
-                                                  std::string* err) {
-        return store_->SnapshotSessions(out, err);
-      });
+    if (is_get) {
+      const SnapshotRoute* route = FindSnapshotRoute(path);
+      if (route != nullptr) {
+        auto params = ParseQueryParams(query);
+        if (!params.ok()) {
+          co_return MakeErrorResponse(http::status::bad_request,
+                                      "invalid_query", params.error(),
+                                      request);
+        }
+        const Executor executor = co_await asio::this_coro::executor;
+        auto result =
+            co_await RunSnapshot(executor, store_, *route, common::NowMillis(),
+                                 params.value());
+        if (!result.ok()) {
+          LOG(ERROR) << "snapshot failed: " << result.error();
+          co_return MakeErrorResponse(http::status::internal_server_error,
+                                      "store_error", "snapshot failed",
+                                      request);
+        }
+        co_return MakeJsonResponse(http::status::ok, result.value(), request);
+      }
     }
-    if (is_get && path == "/api/events") {
-      const int limit = ParseEventLimit(query);
-      return MakeSnapshotResponse(request, [this, limit](json::value* out,
-                                                         std::string* err) {
-        return store_->SnapshotEvents(limit, out, err);
-      });
-    }
-    if (is_get && path == "/api/tasks") {
-      return MakeSnapshotResponse(request, [this](json::value* out,
-                                                  std::string* err) {
-        return store_->SnapshotTasks(out, err);
-      });
-    }
-    if (is_get && path == "/api/leases") {
-      return MakeSnapshotResponse(request, [this](json::value* out,
-                                                  std::string* err) {
-        return store_->SnapshotLeases(out, err);
-      });
-    }
-    if (is_get && path == "/api/gates") {
-      return MakeSnapshotResponse(request, [this](json::value* out,
-                                                  std::string* err) {
-        return store_->SnapshotGates(out, err);
-      });
-    }
-    if (is_get && path == "/api/checkpoints") {
-      return MakeSnapshotResponse(request, [this](json::value* out,
-                                                  std::string* err) {
-        return store_->SnapshotCheckpoints(out, err);
-      });
-    }
-    return MakeErrorResponse(http::status::not_found, "not_found",
-                             "unknown API route", request);
+    co_return MakeErrorResponse(http::status::not_found, "not_found",
+                                "unknown API route", request);
   }
 
-  return MakeErrorResponse(http::status::not_found, "not_found",
-                           "not found", request);
+  co_return MakeErrorResponse(http::status::not_found, "not_found",
+                              "not found", request);
 }
 
 HttpServer::HttpServer(asio::io_context& io, HubConfig config, Store* store)
@@ -1013,5 +1369,9 @@ HttpServer::~HttpServer() = default;
 bool HttpServer::Start(std::string* error) { return impl_->Start(error); }
 
 void HttpServer::Stop() { impl_->Stop(); }
+
+std::size_t HttpServer::ActiveConnections() const {
+  return impl_->ActiveConnections();
+}
 
 }  // namespace agent_hub::hub

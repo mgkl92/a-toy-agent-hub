@@ -16,6 +16,8 @@
 #include <boost/json/value.hpp>
 #include <boost/system/error_code.hpp>
 
+#include "common/crypto.h"
+#include "common/result.h"
 #include "hub/sqlite.h"
 #include "protocol/messages.h"
 
@@ -40,14 +42,23 @@ struct EventBatchResult {
   std::vector<AcceptedEvent> accepted;
 };
 
-// Owns the SQLite ledger. All writes are serialized on one writer thread
-// behind a bounded queue; reads use a dedicated read-only connection guarded
-// by a mutex. Completion callbacks are posted to the io_context, never run on
-// the writer thread.
+// Filters for the read-only event mirror snapshot.
+struct EventQuery {
+  int limit = 200;
+  std::string machine_id;
+  std::string session_id;
+  std::int64_t task_id = 0;
+  std::string search;
+};
+
+// Owns the SQLite ledger. All database work is serialized on one worker
+// thread behind a bounded queue; writes use the read-write connection and
+// queries use the read-only connection guarded by a mutex. Completion
+// callbacks are posted to the io_context, never run on the worker thread.
 class Store {
  public:
   static constexpr std::int64_t kOnlineThresholdMs = 15000;
-  static constexpr std::size_t kMaxPendingWrites = 1024;
+  static constexpr std::size_t kMaxPendingDbOps = 1024;
 
   Store(boost::asio::io_context* io, std::string db_path);
   ~Store();
@@ -55,17 +66,20 @@ class Store {
   Store(const Store&) = delete;
   Store& operator=(const Store&) = delete;
 
-  // Opens the database, applies migrations and starts the writer thread.
+  // Opens the database, applies migrations and starts the worker thread.
   // Must be called once before any other method.
   bool Open(std::string* error);
 
-  // Drains already queued writes and stops the writer thread.
+  // Drains already queued database work and stops the worker thread.
   void Close();
 
   using Completion = std::function<void(boost::system::error_code)>;
+  using SnapshotCompletion =
+      std::function<void(common::Result<boost::json::value>)>;
+  using BoolCompletion = std::function<void(common::Result<bool>)>;
 
-  void UpsertMachine(const protocol::Hello& hello, std::string token_hash,
-                     Completion complete);
+  void UpsertMachine(const protocol::Hello& hello,
+                     common::Sha256Digest token_hash, Completion complete);
   void TouchMachine(std::string machine_id, std::int64_t seen_ms,
                     Completion complete);
   void RecordEventBatch(
@@ -73,25 +87,45 @@ class Store {
       std::function<void(boost::system::error_code, EventBatchResult)>
           complete);
 
-  bool SnapshotMachines(std::int64_t now_ms, boost::json::value* out,
-                        std::string* error);
-  bool SnapshotSessions(boost::json::value* out, std::string* error);
-  bool SnapshotEvents(int limit, boost::json::value* out, std::string* error);
-  bool SnapshotTasks(boost::json::value* out, std::string* error);
-  bool SnapshotLeases(boost::json::value* out, std::string* error);
-  bool SnapshotGates(boost::json::value* out, std::string* error);
-  bool SnapshotCheckpoints(boost::json::value* out, std::string* error);
+  // Asynchronous read-only snapshots. Queries run on the database worker
+  // thread and complete on the io_context.
+  void SnapshotMachinesAsync(std::int64_t now_ms,
+                             SnapshotCompletion complete);
+  void SnapshotSessionsAsync(SnapshotCompletion complete);
+  void SnapshotEventsAsync(EventQuery query, SnapshotCompletion complete);
+  void SnapshotTasksAsync(SnapshotCompletion complete);
+  void SnapshotLeasesAsync(SnapshotCompletion complete);
+  void SnapshotGatesAsync(SnapshotCompletion complete);
+  void SnapshotCheckpointsAsync(SnapshotCompletion complete);
+
+  // Returns whether the machine's configured token is revoked in the
+  // ledger. A different token hash for the same machine is treated as a
+  // rotated credential and is not revoked. Unknown machines are reported as
+  // not revoked.
+  void IsMachineRevokedAsync(std::string machine_id,
+                             common::Sha256Digest token_hash,
+                             BoolCompletion complete);
+  // Marks a machine revoked. The value is true when a machine row existed.
+  void RevokeMachineAsync(std::string machine_id, BoolCompletion complete);
 
  private:
-  struct WriteOp {
+  struct DbOp {
     std::function<boost::system::error_code(sqlite3*)> run;
     std::function<void(boost::system::error_code)> complete;
   };
 
-  // Queues a write; reports backpressure through the completion callback when
-  // the bounded queue is full or the store is shutting down.
-  void Enqueue(WriteOp op);
-  void WriterLoop();
+  template <typename T>
+  void SubmitDb(std::function<common::Result<T>(sqlite3*)> work,
+                std::function<void(common::Result<T>)> complete);
+  void SubmitSnapshot(
+      std::function<common::Result<boost::json::value>(SqliteConnection*)>
+          query,
+      SnapshotCompletion complete);
+
+  // Queues database work; reports backpressure through the completion
+  // callback when the bounded queue is full or the store is shutting down.
+  void Enqueue(DbOp op);
+  void DbWorkerLoop();
   bool Migrate(std::string* error);
 
   boost::asio::io_context* io_;
@@ -102,10 +136,10 @@ class Store {
 
   std::mutex queue_mutex_;
   std::condition_variable queue_cv_;
-  std::deque<WriteOp> queue_;
+  std::deque<DbOp> queue_;
   bool stop_requested_ = false;
   bool opened_ = false;
-  std::thread writer_thread_;
+  std::thread db_thread_;
 };
 
 }  // namespace agent_hub::hub

@@ -4,6 +4,8 @@ const state = {
   socket: null,
   reconnectDelayMs: 1000,
   maxActivityItems: 200,
+  filters: { q: "", machine_id: "", session_id: "", task_id: "" },
+  activityRefreshScheduled: false,
 };
 
 function el(id) {
@@ -62,7 +64,7 @@ function renderMachines(machines) {
   if (!machines.length) {
     const row = document.createElement("tr");
     const cell = textCell("No machines connected yet.");
-    cell.colSpan = 5;
+    cell.colSpan = 6;
     cell.className = "placeholder";
     row.append(cell);
     body.append(row);
@@ -70,14 +72,48 @@ function renderMachines(machines) {
   }
   for (const machine of machines) {
     const row = document.createElement("tr");
+    const stateText = machine.revoked
+      ? "revoked"
+      : machine.online
+        ? "online"
+        : "offline";
+    const actionCell = document.createElement("td");
+    if (machine.revoked) {
+      actionCell.textContent = "token revoked";
+    } else {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = "Revoke";
+      button.addEventListener("click", () => {
+        revokeMachine(machine.machine_id);
+      });
+      actionCell.append(button);
+    }
     row.append(
       textCell(machine.machine_id),
       textCell([machine.os, machine.arch].filter(Boolean).join(" / ")),
       textCell((machine.capabilities || []).join(", ")),
       textCell(formatTime(machine.last_seen_ms)),
-      textCell(machine.online ? "online" : "offline")
+      textCell(stateText),
+      actionCell
     );
     body.append(row);
+  }
+}
+
+async function revokeMachine(machineId) {
+  try {
+    const response = await api(
+      "/api/machines/" + encodeURIComponent(machineId) + "/revoke",
+      { method: "POST" }
+    );
+    if (!response.ok) {
+      console.error("revoke failed: " + response.status);
+      return;
+    }
+    await refreshMachines();
+  } catch (error) {
+    console.error(error);
   }
 }
 
@@ -142,6 +178,32 @@ function renderSimplePanel(panelId, items, describe, emptyText) {
   panel.append(list);
 }
 
+function hasActiveFilters() {
+  const filters = state.filters;
+  return Boolean(
+    filters.q || filters.machine_id || filters.session_id || filters.task_id
+  );
+}
+
+function activityUrl() {
+  const params = new URLSearchParams();
+  params.set("limit", String(state.maxActivityItems));
+  for (const key of ["q", "machine_id", "session_id", "task_id"]) {
+    if (state.filters[key]) {
+      params.set(key, state.filters[key]);
+    }
+  }
+  return "/api/events?" + params.toString();
+}
+
+async function refreshActivity() {
+  const events = await fetchJson(activityUrl());
+  if (events) {
+    renderActivity(events);
+  }
+  return events;
+}
+
 async function refreshMachines() {
   const machines = await fetchJson("/api/machines");
   if (machines) {
@@ -152,7 +214,7 @@ async function refreshMachines() {
 async function refreshAll() {
   const [machines, events, tasks, leases, gates] = await Promise.all([
     fetchJson("/api/machines"),
-    fetchJson("/api/events?limit=200"),
+    fetchJson(activityUrl()),
     fetchJson("/api/tasks"),
     fetchJson("/api/leases"),
     fetchJson("/api/gates"),
@@ -186,6 +248,17 @@ async function refreshAll() {
   );
 }
 
+function scheduleActivityRefresh() {
+  if (state.activityRefreshScheduled) {
+    return;
+  }
+  state.activityRefreshScheduled = true;
+  window.setTimeout(() => {
+    state.activityRefreshScheduled = false;
+    refreshActivity().catch((error) => console.error(error));
+  }, 100);
+}
+
 function handleNotification(message) {
   if (!message || typeof message !== "object") {
     return;
@@ -193,7 +266,11 @@ function handleNotification(message) {
   if (message.type === "machine") {
     refreshMachines();
   } else if (message.type === "event") {
-    prependActivityEvent(message);
+    if (hasActiveFilters()) {
+      scheduleActivityRefresh();
+    } else {
+      prependActivityEvent(message);
+    }
   }
 }
 
@@ -257,8 +334,23 @@ async function handleSubmitLogin(event) {
   connectWebSocket();
 }
 
+function handleActivityFilterSubmit(event) {
+  event.preventDefault();
+  state.filters = {
+    q: el("filter-q").value.trim(),
+    machine_id: el("filter-machine").value.trim(),
+    session_id: el("filter-session").value.trim(),
+    task_id: el("filter-task").value.trim(),
+  };
+  refreshActivity().catch((error) => console.error(error));
+}
+
 async function boot() {
   el("login-form").addEventListener("submit", handleSubmitLogin);
+  el("activity-filter-form").addEventListener(
+    "submit",
+    handleActivityFilterSubmit
+  );
   try {
     const machines = await fetchJson("/api/machines");
     if (!machines) {

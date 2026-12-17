@@ -41,8 +41,9 @@ do not report work as complete without a passing run.
 - Repository text is LF (`.gitattributes`); keep it that way on Windows.
   Do not rely on tracked symlinks or executable bits.
 - The single `io_context` owns all network work: one strand per connection,
-  bounded per-client send queues, and all SQLite writes go through
-  `Store`'s single writer thread (handlers never touch SQLite directly).
+  bounded per-client send queues, and all SQLite access goes through
+  `Store`'s single database worker thread behind a bounded queue. HTTP/WS
+  handlers never touch SQLite directly and await snapshots asynchronously.
 - UI assets live in `src/hub/web/` and are embedded at build time by
   `cmake/embed_asset.cmake`; never serve files from disk by request path.
 

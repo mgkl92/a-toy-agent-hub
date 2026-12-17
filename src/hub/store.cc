@@ -3,7 +3,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
-#include <chrono>
+#include <cctype>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -18,12 +18,16 @@
 #include <boost/system/error_code.hpp>
 #include <glog/logging.h>
 
+#include "common/result.h"
 #include "common/time.h"
 
 namespace agent_hub::hub {
 namespace {
 
-constexpr int kSchemaVersion = 1;
+using ErrorCode = boost::system::error_code;
+
+constexpr int kSchemaVersion = 2;
+constexpr int kMaxEventSnapshotLimit = 500;
 
 constexpr char kSchemaSql[] = R"SQL(
 BEGIN IMMEDIATE;
@@ -64,6 +68,30 @@ CREATE TABLE IF NOT EXISTS events (
     REFERENCES sessions(machine_id, session_id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS events_received_idx ON events(received_at_ms);
+CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
+  event_type,
+  payload_json,
+  content='events',
+  content_rowid='id',
+  tokenize='unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS events_fts_after_insert AFTER INSERT ON events
+BEGIN
+  INSERT INTO events_fts(rowid, event_type, payload_json)
+  VALUES (new.id, new.event_type, new.payload_json);
+END;
+CREATE TRIGGER IF NOT EXISTS events_fts_after_delete AFTER DELETE ON events
+BEGIN
+  INSERT INTO events_fts(events_fts, rowid, event_type, payload_json)
+  VALUES ('delete', old.id, old.event_type, old.payload_json);
+END;
+CREATE TRIGGER IF NOT EXISTS events_fts_after_update AFTER UPDATE ON events
+BEGIN
+  INSERT INTO events_fts(events_fts, rowid, event_type, payload_json)
+  VALUES ('delete', old.id, old.event_type, old.payload_json);
+  INSERT INTO events_fts(rowid, event_type, payload_json)
+  VALUES (new.id, new.event_type, new.payload_json);
+END;
 CREATE TABLE IF NOT EXISTS tasks (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   title TEXT NOT NULL DEFAULT '',
@@ -110,15 +138,47 @@ CREATE TABLE IF NOT EXISTS checkpoints (
   dropped_fields_note TEXT NOT NULL DEFAULT '',
   created_at_ms INTEGER NOT NULL
 );
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 COMMIT;
 )SQL";
 
-boost::system::error_code SqlError(int rc) {
+constexpr char kMigrationV1ToV2Sql[] = R"SQL(
+BEGIN IMMEDIATE;
+CREATE VIRTUAL TABLE events_fts USING fts5(
+  event_type,
+  payload_json,
+  content='events',
+  content_rowid='id',
+  tokenize='unicode61'
+);
+CREATE TRIGGER events_fts_after_insert AFTER INSERT ON events
+BEGIN
+  INSERT INTO events_fts(rowid, event_type, payload_json)
+  VALUES (new.id, new.event_type, new.payload_json);
+END;
+CREATE TRIGGER events_fts_after_delete AFTER DELETE ON events
+BEGIN
+  INSERT INTO events_fts(events_fts, rowid, event_type, payload_json)
+  VALUES ('delete', old.id, old.event_type, old.payload_json);
+END;
+CREATE TRIGGER events_fts_after_update AFTER UPDATE ON events
+BEGIN
+  INSERT INTO events_fts(events_fts, rowid, event_type, payload_json)
+  VALUES ('delete', old.id, old.event_type, old.payload_json);
+  INSERT INTO events_fts(rowid, event_type, payload_json)
+  VALUES (new.id, new.event_type, new.payload_json);
+END;
+INSERT INTO events_fts(rowid, event_type, payload_json)
+  SELECT id, event_type, payload_json FROM events;
+PRAGMA user_version = 2;
+COMMIT;
+)SQL";
+
+ErrorCode SqlError(int rc) {
   return boost::system::error_code(rc, boost::system::generic_category());
 }
 
-boost::system::error_code ExecOn(sqlite3* db, const char* sql) {
+ErrorCode ExecOn(sqlite3* db, const char* sql) {
   char* message = nullptr;
   const int rc = sqlite3_exec(db, sql, nullptr, nullptr, &message);
   if (message != nullptr) {
@@ -130,8 +190,7 @@ boost::system::error_code ExecOn(sqlite3* db, const char* sql) {
   return {};
 }
 
-SqliteStatement PrepareOn(sqlite3* db, const char* sql,
-                          boost::system::error_code* ec) {
+SqliteStatement PrepareOn(sqlite3* db, const char* sql, ErrorCode* ec) {
   sqlite3_stmt* stmt = nullptr;
   const int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr);
   if (rc != SQLITE_OK) {
@@ -144,14 +203,14 @@ SqliteStatement PrepareOn(sqlite3* db, const char* sql,
 }
 
 boost::json::value ParseStoredJson(const std::string& text) {
-  boost::json::value value;
-  if (!protocol::ParseJson(text, &value, nullptr)) {
+  auto parsed = protocol::ParseJson(text);
+  if (!parsed.ok()) {
     return boost::json::value();
   }
-  return value;
+  return std::move(parsed).TakeValue();
 }
 
-bool CheckStep(int rc, int expected, boost::system::error_code* ec) {
+bool CheckStep(int rc, int expected, ErrorCode* ec) {
   if (rc == expected) {
     return true;
   }
@@ -159,6 +218,63 @@ bool CheckStep(int rc, int expected, boost::system::error_code* ec) {
     *ec = SqlError(rc);
   }
   return false;
+}
+
+template <typename BindFn, typename RowFn>
+common::Result<boost::json::value> QueryRows(SqliteConnection* db,
+                                             std::string_view sql,
+                                             BindFn bind, RowFn map_row) {
+  SqliteStatement stmt = db->Prepare(sql);
+  if (!stmt) {
+    return common::Result<boost::json::value>::Failure(db->last_error());
+  }
+  bind(stmt);
+  boost::json::array rows;
+  int rc = SQLITE_OK;
+  while ((rc = stmt.Step()) == SQLITE_ROW) {
+    rows.push_back(map_row(stmt));
+  }
+  if (rc != SQLITE_DONE) {
+    return common::Result<boost::json::value>::Failure(
+        std::string("sqlite query failed: ") + sqlite3_errmsg(db->get()));
+  }
+  boost::json::value body;
+  body = std::move(rows);
+  return common::Result<boost::json::value>::Success(std::move(body));
+}
+
+// Converts user search text into a safe FTS5 MATCH expression: every
+// whitespace-delimited term is quoted, so punctuation cannot inject FTS syntax
+// and multiple terms are combined with implicit AND.
+std::string BuildFtsQuery(std::string_view text) {
+  std::string query;
+  std::size_t i = 0;
+  while (i < text.size()) {
+    while (i < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[i])) != 0) {
+      ++i;
+    }
+    const std::size_t start = i;
+    while (i < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[i])) == 0) {
+      ++i;
+    }
+    if (i == start) {
+      continue;
+    }
+    if (!query.empty()) {
+      query.push_back(' ');
+    }
+    query.push_back('"');
+    for (std::size_t j = start; j < i; ++j) {
+      if (text[j] == '"') {
+        query.push_back('"');
+      }
+      query.push_back(text[j]);
+    }
+    query.push_back('"');
+  }
+  return query;
 }
 
 }  // namespace
@@ -207,7 +323,7 @@ bool Store::Open(std::string* error) {
     stop_requested_ = false;
   }
   opened_ = true;
-  writer_thread_ = std::thread(&Store::WriterLoop, this);
+  db_thread_ = std::thread(&Store::DbWorkerLoop, this);
   return true;
 }
 
@@ -221,8 +337,8 @@ void Store::Close() {
     stop_requested_ = true;
   }
   queue_cv_.notify_all();
-  if (writer_thread_.joinable()) {
-    writer_thread_.join();
+  if (db_thread_.joinable()) {
+    db_thread_.join();
   }
   {
     std::lock_guard<std::mutex> lock(read_mutex_);
@@ -263,27 +379,71 @@ bool Store::Migrate(std::string* error) {
     }
     return false;
   }
+  const char* script = nullptr;
   if (version == 0) {
-    std::string exec_error;
-    if (!writer_db_.Exec(kSchemaSql, &exec_error)) {
-      if (error != nullptr) {
-        *error = "migration failed: " + exec_error;
-      }
-      return false;
+    script = kSchemaSql;
+  } else if (version == 1) {
+    script = kMigrationV1ToV2Sql;
+  } else {
+    if (error != nullptr) {
+      *error = "no migration path from schema version " +
+               std::to_string(version);
     }
-    return true;
+    return false;
   }
-  if (error != nullptr) {
-    *error = "no migration path from schema version " + std::to_string(version);
+  std::string exec_error;
+  if (!writer_db_.Exec(script, &exec_error)) {
+    if (error != nullptr) {
+      *error = "migration failed: " + exec_error;
+    }
+    return false;
   }
-  return false;
+  return true;
 }
 
-void Store::Enqueue(WriteOp op) {
+template <typename T>
+void Store::SubmitDb(std::function<common::Result<T>(sqlite3*)> work,
+                     std::function<void(common::Result<T>)> complete) {
+  auto result = std::make_shared<common::Result<T>>();
+  DbOp op;
+  op.run = [work = std::move(work), result](sqlite3* db) mutable {
+    *result = work(db);
+    return ErrorCode();
+  };
+  op.complete = [result, complete = std::move(complete)](
+                    ErrorCode ec) mutable {
+    if (complete == nullptr) {
+      return;
+    }
+    if (ec) {
+      complete(common::Result<T>::Failure(ec.message()));
+      return;
+    }
+    complete(std::move(*result));
+  };
+  Enqueue(std::move(op));
+}
+
+void Store::SubmitSnapshot(
+    std::function<common::Result<boost::json::value>(SqliteConnection*)> query,
+    SnapshotCompletion complete) {
+  SubmitDb<boost::json::value>(
+      [this, query = std::move(query)](sqlite3*) mutable {
+        std::lock_guard<std::mutex> lock(read_mutex_);
+        if (read_db_ == nullptr) {
+          return common::Result<boost::json::value>::Failure(
+              "store is not open");
+        }
+        return query(read_db_.get());
+      },
+      std::move(complete));
+}
+
+void Store::Enqueue(DbOp op) {
   bool queued = false;
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
-    if (!stop_requested_ && queue_.size() < kMaxPendingWrites) {
+    if (!stop_requested_ && queue_.size() < kMaxPendingDbOps) {
       queue_.push_back(std::move(op));
       queued = true;
     }
@@ -301,9 +461,9 @@ void Store::Enqueue(WriteOp op) {
   }
 }
 
-void Store::WriterLoop() {
+void Store::DbWorkerLoop() {
   for (;;) {
-    WriteOp op;
+    DbOp op;
     {
       std::unique_lock<std::mutex> lock(queue_mutex_);
       queue_cv_.wait(lock,
@@ -314,18 +474,18 @@ void Store::WriterLoop() {
       op = std::move(queue_.front());
       queue_.pop_front();
     }
-    boost::system::error_code ec =
-        op.run ? op.run(writer_db_.get()) : boost::system::error_code();
+    ErrorCode ec = op.run ? op.run(writer_db_.get()) : ErrorCode();
     if (op.complete) {
-      boost::asio::post(
-          *io_, [complete = std::move(op.complete), ec]() mutable {
-            complete(ec);
-          });
+      boost::asio::post(*io_,
+                        [complete = std::move(op.complete), ec]() mutable {
+                          complete(ec);
+                        });
     }
   }
 }
 
-void Store::UpsertMachine(const protocol::Hello& hello, std::string token_hash,
+void Store::UpsertMachine(const protocol::Hello& hello,
+                          common::Sha256Digest token_hash,
                           Completion complete) {
   const std::int64_t now_ms = common::NowMillis();
   boost::json::array capabilities;
@@ -333,19 +493,45 @@ void Store::UpsertMachine(const protocol::Hello& hello, std::string token_hash,
     capabilities.push_back(boost::json::value(std::string_view(capability)));
   }
   std::string capabilities_json = protocol::SerializeJson(capabilities);
+  std::string token_hash_hex = token_hash.ToHex();
 
-  WriteOp op;
-  op.run = [hello, token_hash = std::move(token_hash), capabilities_json =
-                                                     std::move(capabilities_json),
-            now_ms](sqlite3* db) mutable -> boost::system::error_code {
-    boost::system::error_code ec;
+  DbOp op;
+  op.run = [hello, token_hash_hex = std::move(token_hash_hex),
+            capabilities_json = std::move(capabilities_json),
+            now_ms](sqlite3* db) mutable -> ErrorCode {
+    ErrorCode ec;
+    {
+      SqliteStatement select_stmt = PrepareOn(
+          db, "SELECT revoked, token_hash FROM machines WHERE machine_id = ?;",
+          &ec);
+      if (!select_stmt) {
+        return ec;
+      }
+      select_stmt.BindText(1, hello.machine_id);
+      const int rc = select_stmt.Step();
+      if (rc == SQLITE_ROW) {
+        const bool revoked = select_stmt.ColumnInt64(0) != 0;
+        const std::string existing_token_hash = select_stmt.ColumnText(1);
+        // A revoked token stays rejected; rotating the configured token
+        // (a different hash) re-enables the machine and clears revocation.
+        if (revoked && existing_token_hash == token_hash_hex) {
+          return boost::system::errc::make_error_code(
+              boost::system::errc::permission_denied);
+        }
+      } else if (rc != SQLITE_DONE) {
+        return SqlError(rc);
+      }
+    }
+    // The preselection above rejects a revoked machine presenting the same
+    // token hash. Reaching this upsert means the machine is new, not revoked,
+    // or re-provisioned with a rotated token, so revocation is cleared.
     SqliteStatement stmt = PrepareOn(
         db,
         "INSERT INTO machines (machine_id, display_name, os, arch, "
         "worker_version, capabilities_json, token_hash, revoked, first_seen_ms, "
         "last_seen_ms) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?) "
-        "ON CONFLICT(machine_id) DO UPDATE SET display_name = excluded.display_name, "
-        "os = excluded.os, arch = excluded.arch, "
+        "ON CONFLICT(machine_id) DO UPDATE SET display_name = "
+        "excluded.display_name, os = excluded.os, arch = excluded.arch, "
         "worker_version = excluded.worker_version, "
         "capabilities_json = excluded.capabilities_json, "
         "token_hash = excluded.token_hash, revoked = 0, "
@@ -360,7 +546,7 @@ void Store::UpsertMachine(const protocol::Hello& hello, std::string token_hash,
     stmt.BindText(4, hello.arch);
     stmt.BindText(5, hello.worker_version);
     stmt.BindText(6, capabilities_json);
-    stmt.BindText(7, token_hash);
+    stmt.BindText(7, token_hash_hex);
     stmt.BindInt64(8, now_ms);
     stmt.BindInt64(9, now_ms);
     if (!CheckStep(stmt.Step(), SQLITE_DONE, &ec)) {
@@ -374,10 +560,10 @@ void Store::UpsertMachine(const protocol::Hello& hello, std::string token_hash,
 
 void Store::TouchMachine(std::string machine_id, std::int64_t seen_ms,
                          Completion complete) {
-  WriteOp op;
+  DbOp op;
   op.run = [machine_id = std::move(machine_id),
-            seen_ms](sqlite3* db) -> boost::system::error_code {
-    boost::system::error_code ec;
+            seen_ms](sqlite3* db) -> ErrorCode {
+    ErrorCode ec;
     SqliteStatement stmt = PrepareOn(
         db, "UPDATE machines SET last_seen_ms = ? WHERE machine_id = ?;", &ec);
     if (!stmt) {
@@ -401,18 +587,18 @@ void Store::RecordEventBatch(
   const std::int64_t received_at_ms = common::NowMillis();
   auto result = std::make_shared<EventBatchResult>();
 
-  WriteOp op;
+  DbOp op;
   op.run = [machine_id, events = std::move(events), received_at_ms,
-            result](sqlite3* db) mutable -> boost::system::error_code {
+            result](sqlite3* db) mutable -> ErrorCode {
     if (events.empty()) {
       return {};
     }
-    boost::system::error_code ec = ExecOn(db, "BEGIN IMMEDIATE;");
+    ErrorCode ec = ExecOn(db, "BEGIN IMMEDIATE;");
     if (ec) {
       return ec;
     }
     std::vector<std::string> touched_sessions;
-    auto fail = [&](boost::system::error_code error) {
+    auto fail = [&](ErrorCode error) {
       ExecOn(db, "ROLLBACK;");
       result->acks.clear();
       result->accepted.clear();
@@ -529,7 +715,7 @@ void Store::RecordEventBatch(
     return {};
   };
   op.complete = [complete = std::move(complete), result](
-                    boost::system::error_code ec) {
+                    ErrorCode ec) {
     if (complete) {
       if (ec) {
         complete(ec, EventBatchResult{});
@@ -541,302 +727,267 @@ void Store::RecordEventBatch(
   Enqueue(std::move(op));
 }
 
-bool Store::SnapshotMachines(std::int64_t now_ms, boost::json::value* out,
-                             std::string* error) {
-  std::lock_guard<std::mutex> lock(read_mutex_);
-  if (read_db_ == nullptr) {
-    if (error != nullptr) {
-      *error = "store is not open";
-    }
-    return false;
-  }
-  SqliteStatement stmt = read_db_->Prepare(
-      "SELECT machine_id, display_name, os, arch, worker_version, "
-      "capabilities_json, revoked, first_seen_ms, last_seen_ms "
-      "FROM machines ORDER BY machine_id;",
-      error);
-  if (!stmt) {
-    return false;
-  }
-  boost::json::array array;
-  int rc = SQLITE_OK;
-  while ((rc = stmt.Step()) == SQLITE_ROW) {
-    boost::json::object object;
-    const std::int64_t last_seen_ms = stmt.ColumnInt64(8);
-    object["machine_id"] = stmt.ColumnText(0);
-    object["display_name"] = stmt.ColumnText(1);
-    object["os"] = stmt.ColumnText(2);
-    object["arch"] = stmt.ColumnText(3);
-    object["worker_version"] = stmt.ColumnText(4);
-    object["capabilities"] = ParseStoredJson(stmt.ColumnText(5));
-    object["revoked"] = stmt.ColumnInt64(6) != 0;
-    object["first_seen_ms"] = stmt.ColumnInt64(7);
-    object["last_seen_ms"] = last_seen_ms;
-    object["online"] = (now_ms - last_seen_ms) <= kOnlineThresholdMs;
-    array.push_back(std::move(object));
-  }
-  if (rc != SQLITE_DONE) {
-    if (error != nullptr) {
-      *error = read_db_->last_error();
-    }
-    return false;
-  }
-  *out = std::move(array);
-  return true;
+void Store::SnapshotMachinesAsync(std::int64_t now_ms,
+                                  SnapshotCompletion complete) {
+  SubmitSnapshot(
+      [now_ms](SqliteConnection* db) {
+        return QueryRows(
+            db,
+            "SELECT machine_id, display_name, os, arch, worker_version, "
+            "capabilities_json, revoked, first_seen_ms, last_seen_ms "
+            "FROM machines ORDER BY machine_id;",
+            [](SqliteStatement&) {},
+            [now_ms](SqliteStatement& stmt) -> boost::json::value {
+              boost::json::object object;
+              const std::int64_t last_seen_ms = stmt.ColumnInt64(8);
+              object["machine_id"] = stmt.ColumnText(0);
+              object["display_name"] = stmt.ColumnText(1);
+              object["os"] = stmt.ColumnText(2);
+              object["arch"] = stmt.ColumnText(3);
+              object["worker_version"] = stmt.ColumnText(4);
+              object["capabilities"] = ParseStoredJson(stmt.ColumnText(5));
+              object["revoked"] = stmt.ColumnInt64(6) != 0;
+              object["first_seen_ms"] = stmt.ColumnInt64(7);
+              object["last_seen_ms"] = last_seen_ms;
+              object["online"] = (now_ms - last_seen_ms) <= kOnlineThresholdMs;
+              return boost::json::value(std::move(object));
+            });
+      },
+      std::move(complete));
 }
 
-bool Store::SnapshotSessions(boost::json::value* out, std::string* error) {
-  std::lock_guard<std::mutex> lock(read_mutex_);
-  if (read_db_ == nullptr) {
-    if (error != nullptr) {
-      *error = "store is not open";
-    }
-    return false;
-  }
-  SqliteStatement stmt = read_db_->Prepare(
-      "SELECT machine_id, session_id, runtime, label, working_dir, state, "
-      "last_event_ms, acked_seq FROM sessions "
-      "ORDER BY machine_id, session_id;",
-      error);
-  if (!stmt) {
-    return false;
-  }
-  boost::json::array array;
-  int rc = SQLITE_OK;
-  while ((rc = stmt.Step()) == SQLITE_ROW) {
-    boost::json::object object;
-    object["machine_id"] = stmt.ColumnText(0);
-    object["session_id"] = stmt.ColumnText(1);
-    object["runtime"] = stmt.ColumnText(2);
-    object["label"] = stmt.ColumnText(3);
-    object["working_dir"] = stmt.ColumnText(4);
-    object["state"] = stmt.ColumnText(5);
-    if (stmt.IsNull(6)) {
-      object["last_event_ms"] = nullptr;
-    } else {
-      object["last_event_ms"] = stmt.ColumnInt64(6);
-    }
-    object["acked_seq"] = stmt.ColumnInt64(7);
-    array.push_back(std::move(object));
-  }
-  if (rc != SQLITE_DONE) {
-    if (error != nullptr) {
-      *error = read_db_->last_error();
-    }
-    return false;
-  }
-  *out = std::move(array);
-  return true;
+void Store::SnapshotSessionsAsync(SnapshotCompletion complete) {
+  SubmitSnapshot(
+      [](SqliteConnection* db) {
+        return QueryRows(
+            db,
+            "SELECT machine_id, session_id, runtime, label, working_dir, "
+            "state, last_event_ms, acked_seq FROM sessions "
+            "ORDER BY machine_id, session_id;",
+            [](SqliteStatement&) {},
+            [](SqliteStatement& stmt) -> boost::json::value {
+              boost::json::object object;
+              object["machine_id"] = stmt.ColumnText(0);
+              object["session_id"] = stmt.ColumnText(1);
+              object["runtime"] = stmt.ColumnText(2);
+              object["label"] = stmt.ColumnText(3);
+              object["working_dir"] = stmt.ColumnText(4);
+              object["state"] = stmt.ColumnText(5);
+              if (stmt.IsNull(6)) {
+                object["last_event_ms"] = nullptr;
+              } else {
+                object["last_event_ms"] = stmt.ColumnInt64(6);
+              }
+              object["acked_seq"] = stmt.ColumnInt64(7);
+              return boost::json::value(std::move(object));
+            });
+      },
+      std::move(complete));
 }
 
-bool Store::SnapshotEvents(int limit, boost::json::value* out,
-                           std::string* error) {
-  std::lock_guard<std::mutex> lock(read_mutex_);
-  if (read_db_ == nullptr) {
-    if (error != nullptr) {
-      *error = "store is not open";
-    }
-    return false;
-  }
-  SqliteStatement stmt = read_db_->Prepare(
-      "SELECT id, machine_id, session_id, seq, event_type, payload_json, "
-      "received_at_ms FROM events ORDER BY received_at_ms DESC, id DESC "
-      "LIMIT ?;",
-      error);
-  if (!stmt) {
-    return false;
-  }
-  stmt.BindInt64(1, limit);
-  boost::json::array array;
-  int rc = SQLITE_OK;
-  while ((rc = stmt.Step()) == SQLITE_ROW) {
-    boost::json::object object;
-    object["id"] = stmt.ColumnInt64(0);
-    object["machine_id"] = stmt.ColumnText(1);
-    object["session_id"] = stmt.ColumnText(2);
-    object["seq"] = stmt.ColumnInt64(3);
-    object["event_type"] = stmt.ColumnText(4);
-    object["payload"] = ParseStoredJson(stmt.ColumnText(5));
-    object["received_at_ms"] = stmt.ColumnInt64(6);
-    array.push_back(std::move(object));
-  }
-  if (rc != SQLITE_DONE) {
-    if (error != nullptr) {
-      *error = read_db_->last_error();
-    }
-    return false;
-  }
-  *out = std::move(array);
-  return true;
+void Store::SnapshotEventsAsync(EventQuery query,
+                                SnapshotCompletion complete) {
+  SubmitSnapshot(
+      [query = std::move(query)](SqliteConnection* db) mutable {
+        const int limit =
+            std::clamp(query.limit, 1, kMaxEventSnapshotLimit);
+        const std::string fts_query = BuildFtsQuery(query.search);
+        return QueryRows(
+            db,
+            "SELECT e.id, e.machine_id, e.session_id, e.seq, e.event_type, "
+            "e.payload_json, e.received_at_ms FROM events e "
+            "WHERE (?1 = '' OR e.machine_id = ?1) "
+            "AND (?2 = '' OR e.session_id = ?2) "
+            "AND (?3 = 0 OR EXISTS ("
+            "SELECT 1 FROM tasks t WHERE t.id = ?3 "
+            "AND t.owner_machine = e.machine_id "
+            "AND t.owner_session = e.session_id)) "
+            "AND (?4 = '' OR e.id IN ("
+            "SELECT rowid FROM events_fts WHERE events_fts MATCH ?4)) "
+            "ORDER BY e.received_at_ms DESC, e.id DESC LIMIT ?5;",
+            [&query, &fts_query, limit](SqliteStatement& stmt) {
+              stmt.BindText(1, query.machine_id);
+              stmt.BindText(2, query.session_id);
+              stmt.BindInt64(3, query.task_id);
+              stmt.BindText(4, fts_query);
+              stmt.BindInt64(5, limit);
+            },
+            [](SqliteStatement& stmt) -> boost::json::value {
+              boost::json::object object;
+              object["id"] = stmt.ColumnInt64(0);
+              object["machine_id"] = stmt.ColumnText(1);
+              object["session_id"] = stmt.ColumnText(2);
+              object["seq"] = stmt.ColumnInt64(3);
+              object["event_type"] = stmt.ColumnText(4);
+              object["payload"] = ParseStoredJson(stmt.ColumnText(5));
+              object["received_at_ms"] = stmt.ColumnInt64(6);
+              return boost::json::value(std::move(object));
+            });
+      },
+      std::move(complete));
 }
 
-bool Store::SnapshotTasks(boost::json::value* out, std::string* error) {
-  std::lock_guard<std::mutex> lock(read_mutex_);
-  if (read_db_ == nullptr) {
-    if (error != nullptr) {
-      *error = "store is not open";
-    }
-    return false;
-  }
-  SqliteStatement stmt = read_db_->Prepare(
-      "SELECT id, title, goal, repo, base_ref, branch, "
-      "required_capabilities_json, path_scope_json, state, owner_machine, "
-      "owner_session, created_at_ms, updated_at_ms FROM tasks "
-      "ORDER BY id DESC;",
-      error);
-  if (!stmt) {
-    return false;
-  }
-  boost::json::array array;
-  int rc = SQLITE_OK;
-  while ((rc = stmt.Step()) == SQLITE_ROW) {
-    boost::json::object object;
-    object["id"] = stmt.ColumnInt64(0);
-    object["title"] = stmt.ColumnText(1);
-    object["goal"] = stmt.ColumnText(2);
-    object["repo"] = stmt.ColumnText(3);
-    object["base_ref"] = stmt.ColumnText(4);
-    object["branch"] = stmt.ColumnText(5);
-    object["required_capabilities"] = ParseStoredJson(stmt.ColumnText(6));
-    object["path_scope"] = ParseStoredJson(stmt.ColumnText(7));
-    object["state"] = stmt.ColumnText(8);
-    object["owner_machine"] = stmt.ColumnText(9);
-    object["owner_session"] = stmt.ColumnText(10);
-    object["created_at_ms"] = stmt.ColumnInt64(11);
-    object["updated_at_ms"] = stmt.ColumnInt64(12);
-    array.push_back(std::move(object));
-  }
-  if (rc != SQLITE_DONE) {
-    if (error != nullptr) {
-      *error = read_db_->last_error();
-    }
-    return false;
-  }
-  *out = std::move(array);
-  return true;
+void Store::SnapshotTasksAsync(SnapshotCompletion complete) {
+  SubmitSnapshot(
+      [](SqliteConnection* db) {
+        return QueryRows(
+            db,
+            "SELECT id, title, goal, repo, base_ref, branch, "
+            "required_capabilities_json, path_scope_json, state, owner_machine, "
+            "owner_session, created_at_ms, updated_at_ms FROM tasks "
+            "ORDER BY id DESC;",
+            [](SqliteStatement&) {},
+            [](SqliteStatement& stmt) -> boost::json::value {
+              boost::json::object object;
+              object["id"] = stmt.ColumnInt64(0);
+              object["title"] = stmt.ColumnText(1);
+              object["goal"] = stmt.ColumnText(2);
+              object["repo"] = stmt.ColumnText(3);
+              object["base_ref"] = stmt.ColumnText(4);
+              object["branch"] = stmt.ColumnText(5);
+              object["required_capabilities"] =
+                  ParseStoredJson(stmt.ColumnText(6));
+              object["path_scope"] = ParseStoredJson(stmt.ColumnText(7));
+              object["state"] = stmt.ColumnText(8);
+              object["owner_machine"] = stmt.ColumnText(9);
+              object["owner_session"] = stmt.ColumnText(10);
+              object["created_at_ms"] = stmt.ColumnInt64(11);
+              object["updated_at_ms"] = stmt.ColumnInt64(12);
+              return boost::json::value(std::move(object));
+            });
+      },
+      std::move(complete));
 }
 
-bool Store::SnapshotLeases(boost::json::value* out, std::string* error) {
-  std::lock_guard<std::mutex> lock(read_mutex_);
-  if (read_db_ == nullptr) {
-    if (error != nullptr) {
-      *error = "store is not open";
-    }
-    return false;
-  }
-  SqliteStatement stmt = read_db_->Prepare(
-      "SELECT id, repo, path_glob, holder_machine, holder_session, task_id, "
-      "granted_at_ms, expires_at_ms, state FROM leases ORDER BY id DESC;",
-      error);
-  if (!stmt) {
-    return false;
-  }
-  boost::json::array array;
-  int rc = SQLITE_OK;
-  while ((rc = stmt.Step()) == SQLITE_ROW) {
-    boost::json::object object;
-    object["id"] = stmt.ColumnInt64(0);
-    object["repo"] = stmt.ColumnText(1);
-    object["path_glob"] = stmt.ColumnText(2);
-    object["holder_machine"] = stmt.ColumnText(3);
-    object["holder_session"] = stmt.ColumnText(4);
-    object["task_id"] = stmt.ColumnInt64(5);
-    object["granted_at_ms"] = stmt.ColumnInt64(6);
-    object["expires_at_ms"] = stmt.ColumnInt64(7);
-    object["state"] = stmt.ColumnText(8);
-    array.push_back(std::move(object));
-  }
-  if (rc != SQLITE_DONE) {
-    if (error != nullptr) {
-      *error = read_db_->last_error();
-    }
-    return false;
-  }
-  *out = std::move(array);
-  return true;
+void Store::SnapshotLeasesAsync(SnapshotCompletion complete) {
+  SubmitSnapshot(
+      [](SqliteConnection* db) {
+        return QueryRows(
+            db,
+            "SELECT id, repo, path_glob, holder_machine, holder_session, "
+            "task_id, granted_at_ms, expires_at_ms, state FROM leases "
+            "ORDER BY id DESC;",
+            [](SqliteStatement&) {},
+            [](SqliteStatement& stmt) -> boost::json::value {
+              boost::json::object object;
+              object["id"] = stmt.ColumnInt64(0);
+              object["repo"] = stmt.ColumnText(1);
+              object["path_glob"] = stmt.ColumnText(2);
+              object["holder_machine"] = stmt.ColumnText(3);
+              object["holder_session"] = stmt.ColumnText(4);
+              object["task_id"] = stmt.ColumnInt64(5);
+              object["granted_at_ms"] = stmt.ColumnInt64(6);
+              object["expires_at_ms"] = stmt.ColumnInt64(7);
+              object["state"] = stmt.ColumnText(8);
+              return boost::json::value(std::move(object));
+            });
+      },
+      std::move(complete));
 }
 
-bool Store::SnapshotGates(boost::json::value* out, std::string* error) {
-  std::lock_guard<std::mutex> lock(read_mutex_);
-  if (read_db_ == nullptr) {
-    if (error != nullptr) {
-      *error = "store is not open";
-    }
-    return false;
-  }
-  SqliteStatement stmt = read_db_->Prepare(
-      "SELECT id, task_id, machine_id, session_id, operation_json, "
-      "risk_reason, state, decided_by, decided_at_ms, created_at_ms FROM gates "
-      "ORDER BY id DESC;",
-      error);
-  if (!stmt) {
-    return false;
-  }
-  boost::json::array array;
-  int rc = SQLITE_OK;
-  while ((rc = stmt.Step()) == SQLITE_ROW) {
-    boost::json::object object;
-    object["id"] = stmt.ColumnInt64(0);
-    object["task_id"] = stmt.ColumnInt64(1);
-    object["machine_id"] = stmt.ColumnText(2);
-    object["session_id"] = stmt.ColumnText(3);
-    object["operation"] = ParseStoredJson(stmt.ColumnText(4));
-    object["risk_reason"] = stmt.ColumnText(5);
-    object["state"] = stmt.ColumnText(6);
-    object["decided_by"] = stmt.ColumnText(7);
-    if (stmt.IsNull(8)) {
-      object["decided_at_ms"] = nullptr;
-    } else {
-      object["decided_at_ms"] = stmt.ColumnInt64(8);
-    }
-    object["created_at_ms"] = stmt.ColumnInt64(9);
-    array.push_back(std::move(object));
-  }
-  if (rc != SQLITE_DONE) {
-    if (error != nullptr) {
-      *error = read_db_->last_error();
-    }
-    return false;
-  }
-  *out = std::move(array);
-  return true;
+void Store::SnapshotGatesAsync(SnapshotCompletion complete) {
+  SubmitSnapshot(
+      [](SqliteConnection* db) {
+        return QueryRows(
+            db,
+            "SELECT id, task_id, machine_id, session_id, operation_json, "
+            "risk_reason, state, decided_by, decided_at_ms, created_at_ms "
+            "FROM gates ORDER BY id DESC;",
+            [](SqliteStatement&) {},
+            [](SqliteStatement& stmt) -> boost::json::value {
+              boost::json::object object;
+              object["id"] = stmt.ColumnInt64(0);
+              object["task_id"] = stmt.ColumnInt64(1);
+              object["machine_id"] = stmt.ColumnText(2);
+              object["session_id"] = stmt.ColumnText(3);
+              object["operation"] = ParseStoredJson(stmt.ColumnText(4));
+              object["risk_reason"] = stmt.ColumnText(5);
+              object["state"] = stmt.ColumnText(6);
+              object["decided_by"] = stmt.ColumnText(7);
+              if (stmt.IsNull(8)) {
+                object["decided_at_ms"] = nullptr;
+              } else {
+                object["decided_at_ms"] = stmt.ColumnInt64(8);
+              }
+              object["created_at_ms"] = stmt.ColumnInt64(9);
+              return boost::json::value(std::move(object));
+            });
+      },
+      std::move(complete));
 }
 
-bool Store::SnapshotCheckpoints(boost::json::value* out, std::string* error) {
-  std::lock_guard<std::mutex> lock(read_mutex_);
-  if (read_db_ == nullptr) {
-    if (error != nullptr) {
-      *error = "store is not open";
-    }
-    return false;
-  }
-  SqliteStatement stmt = read_db_->Prepare(
-      "SELECT id, task_id, source_machine, payload_json, dropped_fields_note, "
-      "created_at_ms FROM checkpoints ORDER BY id DESC;",
-      error);
-  if (!stmt) {
-    return false;
-  }
-  boost::json::array array;
-  int rc = SQLITE_OK;
-  while ((rc = stmt.Step()) == SQLITE_ROW) {
-    boost::json::object object;
-    object["id"] = stmt.ColumnInt64(0);
-    object["task_id"] = stmt.ColumnInt64(1);
-    object["source_machine"] = stmt.ColumnText(2);
-    object["payload"] = ParseStoredJson(stmt.ColumnText(3));
-    object["dropped_fields_note"] = stmt.ColumnText(4);
-    object["created_at_ms"] = stmt.ColumnInt64(5);
-    array.push_back(std::move(object));
-  }
-  if (rc != SQLITE_DONE) {
-    if (error != nullptr) {
-      *error = read_db_->last_error();
-    }
-    return false;
-  }
-  *out = std::move(array);
-  return true;
+void Store::SnapshotCheckpointsAsync(SnapshotCompletion complete) {
+  SubmitSnapshot(
+      [](SqliteConnection* db) {
+        return QueryRows(
+            db,
+            "SELECT id, task_id, source_machine, payload_json, "
+            "dropped_fields_note, created_at_ms FROM checkpoints "
+            "ORDER BY id DESC;",
+            [](SqliteStatement&) {},
+            [](SqliteStatement& stmt) -> boost::json::value {
+              boost::json::object object;
+              object["id"] = stmt.ColumnInt64(0);
+              object["task_id"] = stmt.ColumnInt64(1);
+              object["source_machine"] = stmt.ColumnText(2);
+              object["payload"] = ParseStoredJson(stmt.ColumnText(3));
+              object["dropped_fields_note"] = stmt.ColumnText(4);
+              object["created_at_ms"] = stmt.ColumnInt64(5);
+              return boost::json::value(std::move(object));
+            });
+      },
+      std::move(complete));
+}
+
+void Store::IsMachineRevokedAsync(std::string machine_id,
+                                  common::Sha256Digest token_hash,
+                                  BoolCompletion complete) {
+  SubmitDb<bool>(
+      [this, machine_id = std::move(machine_id),
+       token_hash_hex = token_hash.ToHex()](sqlite3*) mutable {
+        std::lock_guard<std::mutex> lock(read_mutex_);
+        if (read_db_ == nullptr) {
+          return common::Result<bool>::Failure("store is not open");
+        }
+        SqliteStatement stmt = read_db_->Prepare(
+            "SELECT revoked, token_hash FROM machines WHERE machine_id = ?;");
+        if (!stmt) {
+          return common::Result<bool>::Failure(read_db_->last_error());
+        }
+        stmt.BindText(1, machine_id);
+        const int rc = stmt.Step();
+        if (rc == SQLITE_ROW) {
+          const bool revoked = stmt.ColumnInt64(0) != 0;
+          const bool same_token = stmt.ColumnText(1) == token_hash_hex;
+          return common::Result<bool>::Success(revoked && same_token);
+        }
+        if (rc == SQLITE_DONE) {
+          return common::Result<bool>::Success(false);
+        }
+        return common::Result<bool>::Failure(
+            std::string("sqlite query failed: ") +
+            sqlite3_errmsg(read_db_->get()));
+      },
+      std::move(complete));
+}
+
+void Store::RevokeMachineAsync(std::string machine_id,
+                               BoolCompletion complete) {
+  SubmitDb<bool>(
+      [machine_id = std::move(machine_id)](sqlite3* db) mutable {
+        ErrorCode ec;
+        SqliteStatement stmt = PrepareOn(
+            db, "UPDATE machines SET revoked = 1 WHERE machine_id = ?;", &ec);
+        if (!stmt) {
+          return common::Result<bool>::Failure(ec.message());
+        }
+        stmt.BindText(1, machine_id);
+        if (!CheckStep(stmt.Step(), SQLITE_DONE, &ec)) {
+          return common::Result<bool>::Failure(ec.message());
+        }
+        return common::Result<bool>::Success(sqlite3_changes(db) > 0);
+      },
+      std::move(complete));
 }
 
 }  // namespace agent_hub::hub

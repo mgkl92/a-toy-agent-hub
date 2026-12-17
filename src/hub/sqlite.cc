@@ -32,7 +32,8 @@ SqliteStatement& SqliteStatement::operator=(SqliteStatement&& other) noexcept {
 }
 
 void SqliteStatement::BindText(int index, std::string_view value) {
-  sqlite3_bind_text(stmt_, index, value.data(), static_cast<int>(value.size()),
+  const char* data = value.empty() ? "" : value.data();
+  sqlite3_bind_text(stmt_, index, data, static_cast<int>(value.size()),
                     SQLITE_TRANSIENT);
 }
 

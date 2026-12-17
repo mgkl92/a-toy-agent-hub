@@ -29,7 +29,7 @@
         <table>
           <thead>
             <tr><th>Machine</th><th>OS / arch</th><th>Capabilities</th>
-                <th>Last heartbeat</th><th>State</th></tr>
+                <th>Last heartbeat</th><th>State</th><th>Action</th></tr>
           </thead>
           <tbody id="machines-body"></tbody>
         </table>
@@ -37,6 +37,13 @@
 
       <section class="panel">
         <h2>Activity</h2>
+        <form id="activity-filter-form" class="filters">
+          <input id="filter-q" type="search" placeholder="Search text">
+          <input id="filter-machine" type="text" placeholder="Machine id">
+          <input id="filter-session" type="text" placeholder="Session id">
+          <input id="filter-task" type="number" min="1" placeholder="Task id">
+          <button type="submit">Filter</button>
+        </form>
         <ul id="activity-list" class="feed"></ul>
       </section>
 

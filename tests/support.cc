@@ -10,10 +10,12 @@
 #include <utility>
 #include <vector>
 
+#include <boost/asio/error.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/address.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/beast/core.hpp>
+#include <boost/beast/core/error.hpp>
 #include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
 #include <boost/system/error_code.hpp>
@@ -282,6 +284,55 @@ bool ChildProcess::Start(const std::vector<std::string>& args,
 #endif
 }
 
+bool ChildProcess::WaitForExit(std::chrono::milliseconds timeout,
+                               int* exit_code) {
+#ifdef _WIN32
+  if (process_ == nullptr) {
+    return false;
+  }
+  HANDLE process = static_cast<HANDLE>(process_);
+  DWORD wait_ms = 0;
+  if (timeout.count() > 0) {
+    wait_ms = static_cast<DWORD>(timeout.count());
+  }
+  if (WaitForSingleObject(process, wait_ms) != WAIT_OBJECT_0) {
+    return false;
+  }
+  DWORD code = 0;
+  GetExitCodeProcess(process, &code);
+  CloseHandle(process);
+  process_ = nullptr;
+  if (exit_code != nullptr) {
+    *exit_code = static_cast<int>(code);
+  }
+  return true;
+#else
+  if (pid_ <= 0) {
+    return false;
+  }
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  int status = 0;
+  for (;;) {
+    const pid_t result = waitpid(pid_, &status, WNOHANG);
+    if (result == pid_) {
+      pid_ = -1;
+      if (exit_code != nullptr) {
+        *exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+      }
+      return true;
+    }
+    if (result < 0) {
+      pid_ = -1;
+      return false;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+#endif
+}
+
 int ChildProcess::Stop(bool graceful) {
 #ifdef _WIN32
   (void)graceful;
@@ -356,7 +407,8 @@ WsClient::~WsClient() { Close(); }
 
 bool WsClient::Connect(
     std::uint16_t port, const std::string& target,
-    const std::vector<std::pair<std::string, std::string>>& headers) {
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    std::size_t receive_buffer_bytes) {
   Close();
   impl_->io.restart();
   ErrorCode ec;
@@ -366,6 +418,21 @@ bool WsClient::Connect(
     return false;
   }
   tcp::socket socket(impl_->io);
+  if (receive_buffer_bytes > 0) {
+    if (!socket.is_open()) {
+      socket.open(tcp::v4(), ec);
+      if (ec) {
+        return false;
+      }
+    }
+    socket.set_option(
+        asio::socket_base::receive_buffer_size(
+            static_cast<int>(receive_buffer_bytes)),
+        ec);
+    if (ec) {
+      return false;
+    }
+  }
   socket.connect(tcp::endpoint(address, port), ec);
   if (ec) {
     return false;
@@ -399,18 +466,25 @@ bool WsClient::Send(const std::string& text) {
 }
 
 bool WsClient::Recv(std::string* text) {
+  return RecvFrame(text) == WsRecvStatus::kFrame;
+}
+
+WsRecvStatus WsClient::RecvFrame(std::string* text) {
   if (impl_->ws == nullptr) {
-    return false;
+    return WsRecvStatus::kClosed;
   }
   impl_->buffer.consume(impl_->buffer.size());
   ErrorCode ec;
   impl_->ws->next_layer().expires_after(kIoTimeout);
   impl_->ws->read(impl_->buffer, ec);
   if (ec) {
-    return false;
+    if (ec == beast::error::timeout || ec == asio::error::timed_out) {
+      return WsRecvStatus::kTimeout;
+    }
+    return WsRecvStatus::kClosed;
   }
   *text = beast::buffers_to_string(impl_->buffer.data());
-  return true;
+  return WsRecvStatus::kFrame;
 }
 
 void WsClient::Close() {

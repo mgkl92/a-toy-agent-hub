@@ -8,9 +8,15 @@
 #include <string_view>
 #include <utility>
 
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/awaitable.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/signal_set.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <boost/system/error_code.hpp>
 #include <glog/logging.h>
 
 #include "common/crypto.h"
@@ -20,6 +26,8 @@
 #include "hub/http_server.h"
 #include "hub/store.h"
 
+namespace asio = boost::asio;
+
 namespace agent_hub::hub {
 namespace {
 
@@ -27,14 +35,15 @@ constexpr char kUsage[] =
     "Usage: agent_hubd [options]\n"
     "\n"
     "Options:\n"
-    "  --bind ADDRESS           Address to listen on (default: 127.0.0.1)\n"
+    "  --bind ADDRESS           Loopback or Tailscale address to listen on "
+    "(default: 127.0.0.1)\n"
     "  --port PORT              TCP port to listen on (default: 8787)\n"
     "  --db PATH                SQLite database path (default: "
     "agent_hub.sqlite3)\n"
     "  --operator-token TOKEN   Token for operator WebUI login (required)\n"
     "  --worker-token ID=TOKEN  Register a worker credential; repeatable "
     "(at least one required)\n"
-    "  --help                   Show this help\n";
+    "  -h, --help               Show this help\n";
 
 bool ParseArgs(int argc, char** argv, HubConfig* config, bool* help,
                std::string* error) {
@@ -75,8 +84,8 @@ bool ParseArgs(int argc, char** argv, HubConfig* config, bool* help,
       }
       WorkerCredential credential;
       credential.machine_id = std::string(value.substr(0, equals));
-      credential.token_sha256_hex =
-          common::Sha256Hex(value.substr(equals + 1));
+      credential.token_hash =
+          common::Sha256Digest::Compute(value.substr(equals + 1));
       config->worker_credentials.push_back(std::move(credential));
     } else {
       *error = "unknown option: " + std::string(argument);
@@ -91,8 +100,50 @@ bool ParseArgs(int argc, char** argv, HubConfig* config, bool* help,
     *error = "at least one --worker-token is required";
     return false;
   }
-  config->operator_token_sha256_hex = common::Sha256Hex(operator_token);
+  config->operator_token_hash = common::Sha256Digest::Compute(operator_token);
   return true;
+}
+
+// Graceful shutdown: stop accepting, close every active socket and cancel
+// timers, wait for connection handlers to unwind (bounded by a short grace
+// period), then stop the io_context. A second signal forces io_context stop
+// immediately.
+asio::awaitable<void> ShutdownOnSignal(asio::io_context* io,
+                                       asio::signal_set* signals,
+                                       HttpServer* server) {
+  auto [ec, signal_number] =
+      co_await signals->async_wait(asio::as_tuple(asio::use_awaitable));
+  if (ec) {
+    co_return;
+  }
+  LOG(INFO) << "received signal " << signal_number << ", shutting down";
+  server->Stop();
+  signals->async_wait([io](const boost::system::error_code& wait_ec,
+                           int second_signal) {
+    if (wait_ec) {
+      return;
+    }
+    LOG(WARNING) << "received second signal " << second_signal
+                 << ", forcing shutdown";
+    io->stop();
+  });
+  asio::steady_timer timer(co_await asio::this_coro::executor,
+                           std::chrono::milliseconds(10));
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (server->ActiveConnections() > 0) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      LOG(WARNING) << "shutdown grace period expired";
+      break;
+    }
+    timer.expires_after(std::chrono::milliseconds(10));
+    auto [wait_ec] =
+        co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
+    if (wait_ec) {
+      co_return;
+    }
+  }
+  io->stop();
 }
 
 }  // namespace
@@ -114,7 +165,7 @@ int main(int argc, char** argv) {
     return 0;
   }
 
-  boost::asio::io_context io;
+  asio::io_context io;
   agent_hub::hub::Store store(&io, config.db_path);
   if (!store.Open(&error)) {
     LOG(ERROR) << "failed to open store: " << error;
@@ -131,22 +182,13 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  boost::asio::signal_set signals(io, SIGINT);
+  asio::signal_set signals(io, SIGINT);
 #ifndef _WIN32
   signals.add(SIGTERM);
 #endif
-  signals.async_wait([&server, &io](const boost::system::error_code& ec,
-                                    int signal_number) {
-    if (ec) {
-      return;
-    }
-    LOG(INFO) << "received signal " << signal_number << ", shutting down";
-    server.Stop();
-    auto timer = std::make_shared<boost::asio::steady_timer>(
-        io, std::chrono::milliseconds(100));
-    timer->async_wait(
-        [&io](const boost::system::error_code&) { io.stop(); });
-  });
+  asio::co_spawn(io,
+                 agent_hub::hub::ShutdownOnSignal(&io, &signals, &server),
+                 asio::detached);
 
   io.run();
   store.Close();

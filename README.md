@@ -13,16 +13,24 @@ Implemented and exercised by the black-box test suite:
 - Hub HTTP API on Boost.Asio/Beast: `GET /healthz`, embedded WebUI
   (`/`, `/app.js`, `/app.css`), cookie login `POST /api/login`, and JSON
   snapshots for machines, sessions, events, tasks, leases, gates and
-  checkpoints.
-- Worker WebSocket `/ws/worker`: bearer-token auth, `hello` → `welcome`,
-  heartbeat, sequenced `events` batches with idempotent dedupe on
-  `(machine_id, session_id, seq)` and `cursor_ack` replies.
+  checkpoints. Event snapshots support `limit`, `machine_id`, `session_id`,
+  `task_id` and FTS5 full-text `q` filters; `POST
+  /api/machines/{machine_id}/revoke` revokes a worker token.
+- Worker WebSocket `/ws/worker`: bearer-token auth (with persisted revocation),
+  `hello` → `welcome`, heartbeat, sequenced `events` batches with idempotent
+  dedupe on `(machine_id, session_id, seq)`, `cursor_ack` replies and echoed
+  `correlation_id` values.
 - WebUI WebSocket `/ws/ui`: HttpOnly-cookie auth, live `machine` and `event`
   notifications, bounded per-client queue that disconnects slow consumers.
 - SQLite (vendored 3.55.0 amalgamation) in WAL mode with the full v1 schema,
-  one writer thread behind a bounded queue, read-only snapshot connections and
-  startup migrations.
-- Signal-driven shutdown (`SIGINT`, plus `SIGTERM` on POSIX).
+  an FTS5 event index, one database worker thread behind a bounded queue,
+  read-only snapshot connections and transactional startup migrations.
+  Snapshot queries run on the database worker thread, never on the
+  io_context, and all database handlers complete asynchronously.
+- The hub refuses to bind anywhere except loopback or Tailscale addresses,
+  and handles termination signals by cancelling timers/sockets, closing live
+  connections, draining queued database work and exiting cleanly; a second
+  signal forces shutdown immediately.
 
 Next slices (tracked in the spec): worker executable, direct TLS/WSS listener,
 task/lease/gate APIs and scheduler, git worktrees and hooks, checkpoint
@@ -68,9 +76,17 @@ vcpkg manifest (`vcpkg.json`); SQLite is vendored under `third_party/sqlite`.
   --worker-token machine-b=worker-secret-b
 ```
 
-Options: `--bind`, `--port`, `--db`, `--operator-token` (required),
-`--worker-token MACHINE_ID=TOKEN` (repeatable, at least one required),
-`--help`.
+Options: `--bind` (loopback or Tailscale address only; other addresses are
+refused), `--port`, `--db`, `--operator-token` (required), `--worker-token
+MACHINE_ID=TOKEN` (repeatable, at least one required), `-h` / `--help`.
+
+The WebUI Activity panel accepts free-text search and machine/session/task
+filters backed by the hub's FTS index, and the Machines panel can revoke a
+worker token. `GET /api/events` accepts `limit`, `machine_id`, `session_id`,
+`task_id` and `q`; `POST /api/machines/{machine_id}/revoke` requires the
+operator session cookie. Revocation persists across restarts and blocks
+reconnection with the same token; re-provisioning the machine with a
+different `--worker-token` clears the revoked flag.
 
 Open `http://127.0.0.1:8787/`, sign in with the operator token, and watch
 connected machines and live events arrive.

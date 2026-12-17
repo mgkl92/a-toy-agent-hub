@@ -149,13 +149,30 @@ form {
   align-items: center;
 }
 
-input[type="password"] {
+input[type="password"],
+input[type="text"],
+input[type="search"],
+input[type="number"] {
   background: var(--bg);
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 8px 10px;
   min-width: 260px;
+}
+
+.filters {
+  margin-bottom: 10px;
+}
+
+.filters input {
+  min-width: 0;
+  flex: 1 1 140px;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 button {

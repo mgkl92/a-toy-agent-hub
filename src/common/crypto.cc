@@ -13,22 +13,26 @@ namespace {
 
 constexpr char kHexDigits[] = "0123456789abcdef";
 
-std::string ToHex(const unsigned char* bytes, std::size_t size) {
-  std::string out(size * 2, '\0');
-  for (std::size_t i = 0; i < size; ++i) {
-    out[i * 2] = kHexDigits[bytes[i] >> 4];
-    out[i * 2 + 1] = kHexDigits[bytes[i] & 0x0f];
+}  // namespace
+
+Sha256Digest Sha256Digest::Compute(std::string_view data) {
+  Sha256Digest digest;
+  SHA256(reinterpret_cast<const unsigned char*>(data.data()), data.size(),
+         digest.bytes_.data());
+  return digest;
+}
+
+std::string Sha256Digest::ToHex() const {
+  std::string out(bytes_.size() * 2, '\0');
+  for (std::size_t i = 0; i < bytes_.size(); ++i) {
+    out[i * 2] = kHexDigits[bytes_[i] >> 4];
+    out[i * 2 + 1] = kHexDigits[bytes_[i] & 0x0f];
   }
   return out;
 }
 
-}  // namespace
-
-std::string Sha256Hex(std::string_view data) {
-  unsigned char digest[SHA256_DIGEST_LENGTH];
-  SHA256(reinterpret_cast<const unsigned char*>(data.data()), data.size(),
-         digest);
-  return ToHex(digest, SHA256_DIGEST_LENGTH);
+bool Sha256Digest::ConstantTimeEquals(const Sha256Digest& other) const {
+  return CRYPTO_memcmp(bytes_.data(), other.bytes_.data(), bytes_.size()) == 0;
 }
 
 std::string RandomHex(std::size_t byte_count) {
@@ -37,17 +41,12 @@ std::string RandomHex(std::size_t byte_count) {
       RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1) {
     return {};
   }
-  return ToHex(bytes.data(), bytes.size());
-}
-
-bool ConstantTimeEquals(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) {
-    return false;
+  std::string out(bytes.size() * 2, '\0');
+  for (std::size_t i = 0; i < bytes.size(); ++i) {
+    out[i * 2] = kHexDigits[bytes[i] >> 4];
+    out[i * 2 + 1] = kHexDigits[bytes[i] & 0x0f];
   }
-  if (a.empty()) {
-    return true;
-  }
-  return CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
+  return out;
 }
 
 }  // namespace agent_hub::common
