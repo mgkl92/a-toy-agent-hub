@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <string>
 #include <string_view>
@@ -34,6 +36,7 @@ namespace protocol = agent_hub::protocol;
 constexpr char kOperatorToken[] = "test-operator-token";
 constexpr char kWorkerTokenA[] = "worker-token-a";
 constexpr char kWorkerTokenB[] = "worker-token-b";
+constexpr char kIngestToken[] = "test-ingest-token";
 
 std::string ExtractCookieValue(const std::string& set_cookie) {
   constexpr std::string_view kPrefix = "agent_hub_session=";
@@ -210,10 +213,14 @@ class HubBlackBoxTest : public ::testing::Test {
   void SetUp() override {
     ASSERT_FALSE(agent_hub::tests::g_hub_bin.empty())
         << "pass --hub-bin=PATH (done by CTest)";
+    ASSERT_FALSE(agent_hub::tests::g_worker_bin.empty())
+        << "pass --worker-bin=PATH (done by CTest)";
     temp_dir_ = CreateTempDir();
     ASSERT_FALSE(temp_dir_.empty());
     db_path_ = temp_dir_ + "/hub.sqlite3";
     log_path_ = temp_dir_ + "/hub.log";
+    spool_path_ = temp_dir_ + "/worker.spool";
+    worker_log_path_ = temp_dir_ + "/worker.log";
     port_ = PickFreePort();
     ASSERT_NE(port_, 0);
     std::string error;
@@ -221,6 +228,7 @@ class HubBlackBoxTest : public ::testing::Test {
   }
 
   void TearDown() override {
+    worker_process_.Stop(false);
     process_.Stop(false);
     std::error_code ec;
     std::filesystem::remove_all(temp_dir_, ec);
@@ -286,11 +294,165 @@ class HubBlackBoxTest : public ::testing::Test {
         {{"Cookie", "agent_hub_session=" + cookie}});
   }
 
+  bool StartWorker(const std::string& subcommand,
+                   const std::vector<std::string>& extra_args = {},
+                   std::string_view token = kWorkerTokenA,
+                   std::string_view machine_id = "machine-a") {
+    std::vector<std::string> args = {
+        agent_hub::tests::g_worker_bin,
+        subcommand,
+        "--hub-url",
+        "ws://127.0.0.1:" + std::to_string(port_) + "/ws/worker",
+        "--machine-id",
+        std::string(machine_id),
+        "--token",
+        std::string(token),
+        "--spool",
+        spool_path_,
+        "--heartbeat-interval-ms",
+        "200",
+        "--reconnect-min-ms",
+        "50",
+        "--reconnect-max-ms",
+        "200",
+        "--capability",
+        "os:test",
+        "--capability",
+        "shell:bash",
+    };
+    if (subcommand == "run") {
+      worker_ingest_port_ = PickFreePort();
+      if (worker_ingest_port_ == 0) {
+        return false;
+      }
+      const std::vector<std::string> ingest_args = {
+          "--ingest-bind", "127.0.0.1", "--ingest-port",
+          std::to_string(worker_ingest_port_), "--ingest-token",
+          kIngestToken,
+      };
+      args.insert(args.end(), ingest_args.begin(), ingest_args.end());
+    }
+    args.insert(args.end(), extra_args.begin(), extra_args.end());
+    return worker_process_.Start(args, worker_log_path_);
+  }
+
+  bool WaitForWorkerIngestReady(std::uint16_t port,
+                                std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      HttpResponse response;
+      if (HttpRequest(port, "GET", "/healthz", "",
+                      {{"Authorization",
+                        std::string("Bearer ") + kIngestToken}},
+                      &response) &&
+          response.status == 200) {
+        return true;
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+
+  bool PostWorkerEvent(const std::string& session_id,
+                       const std::string& event_type,
+                       const boost::json::value& payload,
+                       HttpResponse* response) {
+    boost::json::object body;
+    body["session_id"] = session_id;
+    body["event_type"] = event_type;
+    body["payload"] = payload;
+    return HttpRequest(
+        worker_ingest_port_, "POST", "/events",
+        protocol::SerializeJson(body),
+        {{"Authorization", std::string("Bearer ") + kIngestToken},
+         {"Content-Type", "application/json"}},
+        response);
+  }
+
+  bool GetApiJson(const std::string& cookie, const std::string& target,
+                  boost::json::value* out) {
+    HttpResponse response;
+    if (!GetApi(cookie, target, &response) || response.status != 200) {
+      return false;
+    }
+    auto parsed = protocol::ParseJson(response.body);
+    if (!parsed.ok()) {
+      return false;
+    }
+    *out = std::move(parsed).TakeValue();
+    return true;
+  }
+
+  bool WaitForOnlineMachine(const std::string& cookie,
+                            const std::string& machine_id,
+                            std::chrono::milliseconds timeout,
+                            boost::json::object* out) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      boost::json::value value;
+      if (GetApiJson(cookie, "/api/machines", &value) && value.is_array()) {
+        for (const boost::json::value& item : value.get_array()) {
+          if (!item.is_object()) {
+            continue;
+          }
+          const boost::json::object& object = item.as_object();
+          const boost::json::value* id = object.if_contains("machine_id");
+          const boost::json::value* online = object.if_contains("online");
+          if (id != nullptr && id->is_string() &&
+              id->as_string() == machine_id && online != nullptr &&
+              online->is_bool() && online->get_bool()) {
+            *out = object;
+            return true;
+          }
+        }
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+  }
+
+  bool WaitForEvents(const std::string& cookie,
+                     const std::string& machine_id,
+                     const std::string& session_id, std::size_t count,
+                     std::chrono::milliseconds timeout,
+                     boost::json::array* out) {
+    const std::string target = "/api/events?limit=500&machine_id=" +
+                               machine_id + "&session_id=" + session_id;
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      boost::json::value value;
+      if (GetApiJson(cookie, target, &value) && value.is_array() &&
+          value.get_array().size() >= count) {
+        *out = std::move(value.as_array());
+        return true;
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+  }
+
+  void ResetHubStorage() {
+    std::error_code ec;
+    std::filesystem::remove(db_path_, ec);
+    std::filesystem::remove(db_path_ + "-wal", ec);
+    std::filesystem::remove(db_path_ + "-shm", ec);
+  }
+
   ChildProcess process_;
+  ChildProcess worker_process_;
   std::string temp_dir_;
   std::string db_path_;
   std::string log_path_;
+  std::string spool_path_;
+  std::string worker_log_path_;
   std::uint16_t port_ = 0;
+  std::uint16_t worker_ingest_port_ = 0;
 };
 
 TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
@@ -875,6 +1037,417 @@ TEST_F(HubBlackBoxTest, SlowConsumerDisconnected) {
   EXPECT_EQ(status, agent_hub::tests::WsRecvStatus::kClosed);
 }
 
+TEST_F(HubBlackBoxTest, WorkerOnceRegistersAndAuthenticates) {
+  ASSERT_TRUE(StartWorker("once"));
+  int exit_code = -1;
+  ASSERT_TRUE(worker_process_.WaitForExit(std::chrono::seconds(10), &exit_code))
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_EQ(exit_code, 0);
+
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  boost::json::object machine;
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(5), &machine));
+  EXPECT_EQ(StringField(machine, "machine_id"), "machine-a");
+  EXPECT_FALSE(StringField(machine, "display_name").empty());
+  EXPECT_FALSE(StringField(machine, "os").empty());
+  EXPECT_FALSE(StringField(machine, "arch").empty());
+  EXPECT_EQ(StringField(machine, "worker_version"),
+            agent_hub::common::kVersion);
+  const boost::json::value* capabilities = machine.if_contains("capabilities");
+  ASSERT_NE(capabilities, nullptr);
+  ASSERT_TRUE(capabilities->is_array());
+  ASSERT_EQ(capabilities->get_array().size(), 2u);
+  EXPECT_EQ(std::string(capabilities->get_array()[0].as_string()), "os:test");
+  EXPECT_EQ(std::string(capabilities->get_array()[1].as_string()),
+            "shell:bash");
+
+  // A wrong bearer token fails the one-shot registration.
+  ASSERT_TRUE(StartWorker("once", {}, "wrong-worker-token"));
+  exit_code = -1;
+  ASSERT_TRUE(worker_process_.WaitForExit(std::chrono::seconds(10), &exit_code))
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_EQ(exit_code, 1);
+}
+
+TEST_F(HubBlackBoxTest, WorkerStopsGracefullyOnSignal) {
+#ifdef _WIN32
+  GTEST_SKIP() << "POSIX signal shutdown is covered on Linux/macOS";
+#else
+  ASSERT_TRUE(StartWorker("run"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_EQ(worker_process_.Stop(true), 0);
+#endif
+}
+
+TEST_F(HubBlackBoxTest, WorkerRunSendsHeartbeatsAndEvents) {
+  ASSERT_TRUE(StartWorker("run"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  boost::json::object machine;
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), &machine))
+      << ReadFileOrEmpty(worker_log_path_);
+  const std::int64_t first_seen = IntField(machine, "last_seen_ms");
+  ASSERT_GT(first_seen, 0);
+  const auto heartbeat_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  std::int64_t second_seen = first_seen;
+  while (second_seen <= first_seen &&
+         std::chrono::steady_clock::now() < heartbeat_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    boost::json::value machines_value;
+    if (!GetApiJson(cookie, "/api/machines", &machines_value) ||
+        !machines_value.is_array()) {
+      continue;
+    }
+    for (const boost::json::value& item : machines_value.get_array()) {
+      if (!item.is_object()) {
+        continue;
+      }
+      const boost::json::object& object = item.as_object();
+      if (StringField(object, "machine_id") == "machine-a") {
+        second_seen = IntField(object, "last_seen_ms");
+        break;
+      }
+    }
+  }
+  EXPECT_GT(second_seen, first_seen);
+
+  // The ingestion endpoint requires its bearer token for health and events.
+  HttpResponse response;
+  ASSERT_TRUE(HttpRequest(worker_ingest_port_, "GET", "/healthz", "", {},
+                          &response));
+  EXPECT_EQ(response.status, 401u);
+  boost::json::object event_body;
+  event_body["session_id"] = "session-1";
+  event_body["event_type"] = "tool_call";
+  ASSERT_TRUE(HttpRequest(worker_ingest_port_, "POST", "/events",
+                          protocol::SerializeJson(event_body),
+                          {{"Content-Type", "application/json"}},
+                          &response));
+  EXPECT_EQ(response.status, 401u);
+  ASSERT_TRUE(HttpRequest(
+      worker_ingest_port_, "POST", "/events", "not json",
+      {{"Authorization", std::string("Bearer ") + kIngestToken},
+       {"Content-Type", "application/json"}},
+      &response));
+  EXPECT_EQ(response.status, 400u);
+
+  boost::json::object first_payload;
+  first_payload["note"] = "alpha";
+  ASSERT_TRUE(PostWorkerEvent("session-1", "tool_call",
+                              boost::json::value(first_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+  const boost::json::object first_ingest = ParseObject(response.body);
+  EXPECT_TRUE(BoolField(first_ingest, "ok"));
+  EXPECT_EQ(StringField(first_ingest, "session_id"), "session-1");
+  EXPECT_EQ(IntField(first_ingest, "seq"), 1);
+
+  boost::json::object second_payload;
+  second_payload["note"] = "beta";
+  ASSERT_TRUE(PostWorkerEvent("session-1", "tool_result",
+                              boost::json::value(second_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+  EXPECT_EQ(IntField(ParseObject(response.body), "seq"), 2);
+
+  boost::json::array events;
+  ASSERT_TRUE(WaitForEvents(cookie, "machine-a", "session-1", 2,
+                            std::chrono::seconds(10), &events))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_EQ(events.size(), 2u);
+  for (const boost::json::value& item : events) {
+    ASSERT_TRUE(item.is_object());
+    const boost::json::object& object = item.as_object();
+    const std::int64_t seq = IntField(object, "seq");
+    EXPECT_GT(IntField(object, "received_at_ms"), 0);
+    const boost::json::value* payload = object.if_contains("payload");
+    ASSERT_NE(payload, nullptr);
+    ASSERT_TRUE(payload->is_object());
+    if (seq == 1) {
+      EXPECT_EQ(StringField(object, "event_type"), "tool_call");
+      EXPECT_EQ(StringField(payload->as_object(), "note"), "alpha");
+    } else if (seq == 2) {
+      EXPECT_EQ(StringField(object, "event_type"), "tool_result");
+      EXPECT_EQ(StringField(payload->as_object(), "note"), "beta");
+    } else {
+      ADD_FAILURE() << "unexpected seq: " << seq;
+    }
+  }
+}
+
+TEST_F(HubBlackBoxTest, WorkerSpoolsOfflineReplaysAndPersistsAcrossRestart) {
+  // Stop the fixture hub so the worker starts against an unreachable hub.
+  process_.Stop(false);
+  ResetHubStorage();
+  port_ = PickFreePort();
+  ASSERT_NE(port_, 0);
+
+  ASSERT_TRUE(StartWorker("run"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+  HttpResponse response;
+  boost::json::object first_payload;
+  first_payload["note"] = "one";
+  ASSERT_TRUE(PostWorkerEvent("session-offline", "tool_call",
+                              boost::json::value(first_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+  EXPECT_EQ(IntField(ParseObject(response.body), "seq"), 1);
+  boost::json::object second_payload;
+  second_payload["note"] = "two";
+  ASSERT_TRUE(PostWorkerEvent("session-offline", "tool_result",
+                              boost::json::value(second_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+  EXPECT_EQ(IntField(ParseObject(response.body), "seq"), 2);
+
+  // Hard-stop the worker while both events are still spooled, then restart it.
+  worker_process_.Stop(false);
+  ASSERT_TRUE(StartWorker("run"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+  boost::json::object third_payload;
+  third_payload["note"] = "three";
+  ASSERT_TRUE(PostWorkerEvent("session-offline", "tool_call",
+                              boost::json::value(third_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+  EXPECT_EQ(IntField(ParseObject(response.body), "seq"), 3);
+
+  // Starting the hub lets the worker replay all queued events without loss.
+  std::string error_text;
+  ASSERT_TRUE(StartHub(port_, &error_text)) << error_text;
+  std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  boost::json::array events;
+  ASSERT_TRUE(WaitForEvents(cookie, "machine-a", "session-offline", 3,
+                            std::chrono::seconds(10), &events))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_EQ(events.size(), 3u);
+  std::vector<std::int64_t> seqs;
+  for (const boost::json::value& item : events) {
+    ASSERT_TRUE(item.is_object());
+    const boost::json::object& object = item.as_object();
+    seqs.push_back(IntField(object, "seq"));
+    const boost::json::value* payload = object.if_contains("payload");
+    ASSERT_NE(payload, nullptr);
+    ASSERT_TRUE(payload->is_object());
+    if (IntField(object, "seq") == 1) {
+      EXPECT_EQ(StringField(payload->as_object(), "note"), "one");
+    } else if (IntField(object, "seq") == 2) {
+      EXPECT_EQ(StringField(payload->as_object(), "note"), "two");
+    } else if (IntField(object, "seq") == 3) {
+      EXPECT_EQ(StringField(payload->as_object(), "note"), "three");
+    }
+  }
+  std::sort(seqs.begin(), seqs.end());
+  EXPECT_EQ(seqs, (std::vector<std::int64_t>{1, 2, 3}));
+
+  // A hub outage after acked events spools new events and replays them.
+#ifndef _WIN32
+  EXPECT_EQ(process_.Stop(true), 0);
+#else
+  process_.Stop(false);
+#endif
+  std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  boost::json::object fourth_payload;
+  fourth_payload["note"] = "four";
+  ASSERT_TRUE(PostWorkerEvent("session-offline", "tool_result",
+                              boost::json::value(fourth_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+  EXPECT_EQ(IntField(ParseObject(response.body), "seq"), 4);
+  ASSERT_TRUE(StartHub(port_, &error_text)) << error_text;
+  cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(WaitForEvents(cookie, "machine-a", "session-offline", 4,
+                            std::chrono::seconds(10), &events))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_EQ(events.size(), 4u);
+  seqs.clear();
+  for (const boost::json::value& item : events) {
+    const boost::json::object& object = item.as_object();
+    const std::int64_t seq = IntField(object, "seq");
+    seqs.push_back(seq);
+    if (seq == 4) {
+      const boost::json::value* payload = object.if_contains("payload");
+      ASSERT_NE(payload, nullptr);
+      ASSERT_TRUE(payload->is_object());
+      EXPECT_EQ(StringField(payload->as_object(), "note"), "four");
+    }
+  }
+  std::sort(seqs.begin(), seqs.end());
+  EXPECT_EQ(seqs, (std::vector<std::int64_t>{1, 2, 3, 4}));
+
+  // Even after the spool drains, sequence numbers survive a worker restart.
+  worker_process_.Stop(false);
+  ASSERT_TRUE(StartWorker("run"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+  boost::json::object fifth_payload;
+  fifth_payload["note"] = "five";
+  ASSERT_TRUE(PostWorkerEvent("session-offline", "tool_call",
+                              boost::json::value(fifth_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+  EXPECT_EQ(IntField(ParseObject(response.body), "seq"), 5);
+  ASSERT_TRUE(WaitForEvents(cookie, "machine-a", "session-offline", 5,
+                            std::chrono::seconds(10), &events))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_EQ(events.size(), 5u);
+}
+
+TEST_F(HubBlackBoxTest, WorkerReplaysDuplicateEventsIdempotently) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  WsClient seed_worker;
+  ASSERT_TRUE(ConnectWorker(&seed_worker, kWorkerTokenA));
+  ASSERT_TRUE(seed_worker.Send(MakeHello("machine-a")));
+  std::string frame;
+  ASSERT_TRUE(seed_worker.Recv(&frame));
+  EXPECT_EQ(StringField(ParseObject(frame), "type"), "welcome");
+  ASSERT_TRUE(seed_worker.Send(
+      MakeEvents("session-replay", {{1, "seed_event"}})));
+  ASSERT_TRUE(seed_worker.Recv(&frame));
+  EXPECT_EQ(StringField(ParseObject(frame), "type"), "cursor_ack");
+  boost::json::array seed_events;
+  ASSERT_TRUE(WaitForEvents(cookie, "machine-a", "session-replay", 1,
+                            std::chrono::seconds(5), &seed_events));
+  seed_worker.Close();
+
+  // Stop the hub, spool the same (session, seq=1) plus seq=2 offline, then
+  // restart the hub so the worker replays a duplicate that must be deduped.
+#ifndef _WIN32
+  EXPECT_EQ(process_.Stop(true), 0);
+#else
+  process_.Stop(false);
+#endif
+  ASSERT_TRUE(StartWorker("run"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+  HttpResponse response;
+  boost::json::object first_payload;
+  first_payload["note"] = "one";
+  ASSERT_TRUE(PostWorkerEvent("session-replay", "worker_event_one",
+                              boost::json::value(first_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+  EXPECT_EQ(IntField(ParseObject(response.body), "seq"), 1);
+  boost::json::object second_payload;
+  second_payload["note"] = "two";
+  ASSERT_TRUE(PostWorkerEvent("session-replay", "worker_event_two",
+                              boost::json::value(second_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+  EXPECT_EQ(IntField(ParseObject(response.body), "seq"), 2);
+
+  std::string error_text;
+  ASSERT_TRUE(StartHub(port_, &error_text)) << error_text;
+  const std::string restarted_cookie = LoginCookie();
+  ASSERT_FALSE(restarted_cookie.empty());
+  boost::json::array events;
+  ASSERT_TRUE(WaitForEvents(restarted_cookie, "machine-a", "session-replay",
+                            2, std::chrono::seconds(10), &events))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_EQ(events.size(), 2u);
+  std::vector<std::int64_t> seqs;
+  for (const boost::json::value& item : events) {
+    ASSERT_TRUE(item.is_object());
+    const boost::json::object& object = item.as_object();
+    const std::int64_t seq = IntField(object, "seq");
+    seqs.push_back(seq);
+    const boost::json::value* payload = object.if_contains("payload");
+    ASSERT_NE(payload, nullptr);
+    ASSERT_TRUE(payload->is_object());
+    if (seq == 1) {
+      EXPECT_EQ(StringField(object, "event_type"), "seed_event");
+      EXPECT_EQ(StringField(payload->as_object(), "note"), "test");
+    } else if (seq == 2) {
+      EXPECT_EQ(StringField(object, "event_type"), "worker_event_two");
+      EXPECT_EQ(StringField(payload->as_object(), "note"), "two");
+    }
+  }
+  std::sort(seqs.begin(), seqs.end());
+  EXPECT_EQ(seqs, (std::vector<std::int64_t>{1, 2}));
+}
+
+TEST_F(HubBlackBoxTest, WorkerTrimsPartialSpoolTail) {
+  ASSERT_TRUE(StartWorker("run"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  boost::json::object first_payload;
+  first_payload["note"] = "before-tail";
+  HttpResponse response;
+  ASSERT_TRUE(PostWorkerEvent("session-tail", "tool_call",
+                              boost::json::value(first_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+  EXPECT_EQ(IntField(ParseObject(response.body), "seq"), 1);
+  boost::json::array events;
+  ASSERT_TRUE(WaitForEvents(cookie, "machine-a", "session-tail", 1,
+                            std::chrono::seconds(10), &events))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  // Simulate a crash mid-append by adding a partial record to the spool.
+  worker_process_.Stop(false);
+  {
+    std::ofstream tail(spool_path_, std::ios::binary | std::ios::app);
+    ASSERT_TRUE(static_cast<bool>(tail));
+    tail.write("bad", 3);
+    tail.flush();
+    ASSERT_TRUE(static_cast<bool>(tail));
+  }
+  ASSERT_TRUE(StartWorker("run"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+  boost::json::object second_payload;
+  second_payload["note"] = "after-tail";
+  ASSERT_TRUE(PostWorkerEvent("session-tail", "tool_result",
+                              boost::json::value(second_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+  EXPECT_EQ(IntField(ParseObject(response.body), "seq"), 2);
+  ASSERT_TRUE(WaitForEvents(cookie, "machine-a", "session-tail", 2,
+                            std::chrono::seconds(10), &events))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_EQ(events.size(), 2u);
+  std::vector<std::int64_t> seqs;
+  for (const boost::json::value& item : events) {
+    ASSERT_TRUE(item.is_object());
+    seqs.push_back(IntField(item.as_object(), "seq"));
+  }
+  std::sort(seqs.begin(), seqs.end());
+  EXPECT_EQ(seqs, (std::vector<std::int64_t>{1, 2}));
+}
+
+TEST_F(HubBlackBoxTest, WorkerRejectsNonLoopbackIngestBind) {
+  ASSERT_TRUE(StartWorker("run", {"--ingest-bind", "0.0.0.0"}));
+  int exit_code = -1;
+  ASSERT_TRUE(worker_process_.WaitForExit(std::chrono::seconds(5), &exit_code))
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_EQ(exit_code, 2);
+}
+
+TEST_F(HubBlackBoxTest, WorkerRejectsEventsBeyondSpoolCap) {
+  ASSERT_TRUE(StartWorker("run", {"--spool-max-bytes", "512"}));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+  boost::json::object payload;
+  payload["note"] = std::string(1000, 'x');
+  HttpResponse response;
+  ASSERT_TRUE(PostWorkerEvent("session-cap", "tool_call",
+                              boost::json::value(payload), &response));
+  EXPECT_EQ(response.status, 507u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"), "spool_full");
+}
+
 TEST(HubProcessTest, RejectsUnsafeBindAddress) {
   ASSERT_FALSE(agent_hub::tests::g_hub_bin.empty())
       << "pass --hub-bin=PATH (done by CTest)";
@@ -911,11 +1484,15 @@ int main(int argc, char** argv) {
   gtest_argv.push_back(argc > 0 ? argv[0]
                                 : const_cast<char*>("agent_hub_blackbox_test"));
   constexpr std::string_view kHubBinPrefix = "--hub-bin=";
+  constexpr std::string_view kWorkerBinPrefix = "--worker-bin=";
   for (int i = 1; i < argc; ++i) {
     const std::string_view argument = argv[i];
     if (argument.starts_with(kHubBinPrefix)) {
       agent_hub::tests::g_hub_bin =
           std::string(argument.substr(kHubBinPrefix.size()));
+    } else if (argument.starts_with(kWorkerBinPrefix)) {
+      agent_hub::tests::g_worker_bin =
+          std::string(argument.substr(kWorkerBinPrefix.size()));
     } else {
       gtest_argv.push_back(argv[i]);
     }

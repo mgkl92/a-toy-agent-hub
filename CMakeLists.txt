@@ -60,6 +60,7 @@ target_compile_definitions(sqlite3 PRIVATE
 add_subdirectory(src/common)
 add_subdirectory(src/protocol)
 add_subdirectory(src/hub)
+add_subdirectory(src/worker)
 
 if(AGENT_HUB_BUILD_TESTS)
   enable_testing()

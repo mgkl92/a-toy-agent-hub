@@ -1,0 +1,23 @@
+add_executable(agent_hub_worker
+  config.cc
+  ingest_server.cc
+  main.cc
+  spool.cc
+  worker.cc
+)
+set_target_properties(agent_hub_worker PROPERTIES OUTPUT_NAME agent_worker)
+
+target_link_libraries(agent_hub_worker
+  PRIVATE
+    agent_hub_common
+    agent_hub_protocol
+    Boost::asio
+    Boost::beast
+    Boost::json
+    glog::glog
+    Threads::Threads
+)
+
+if(WIN32)
+  target_link_libraries(agent_hub_worker PRIVATE ws2_32 mswsock crypt32 bcrypt)
+endif()

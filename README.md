@@ -6,7 +6,7 @@ Cross-machine supervision and coordination for local coding agents. A central
 to the hub over WebSocket. The design is recorded in
 [`.scratch/agent-hub/spec.md`](.scratch/agent-hub/spec.md).
 
-## Current status (first slice)
+## Current status
 
 Implemented and exercised by the black-box test suite:
 
@@ -31,10 +31,25 @@ Implemented and exercised by the black-box test suite:
   and handles termination signals by cancelling timers/sockets, closing live
   connections, draining queued database work and exiting cleanly; a second
   signal forces shutdown immediately.
+- Worker executable (`agent_worker`) with `run` and `once` subcommands:
+  outbound WebSocket connection to the hub, bearer auth, hello with declared
+  capabilities and resume cursors, periodic heartbeat, reconnect with
+  exponential backoff and jitter, and graceful stop on signals.
+- Worker local event spool: length-prefixed JSON journal with a size cap,
+  monotonic per-session sequence numbers, crash-tail truncation, cursor-ack
+  compaction and replay after reconnect or worker restart. Events submitted
+  while the hub is unreachable are delivered after reconnect without
+  duplicates.
+- Worker loopback ingestion endpoint for local runtime hooks: authenticated
+  `POST /events` (`Authorization: Bearer <ingest token>`) accepts
+  `{session_id, event_type, payload}`, assigns the next sequence number,
+  spools the event and returns `{ok, session_id, seq}`; authenticated
+  `GET /healthz` reports local readiness. Non-loopback ingest bind addresses
+  are rejected.
 
-Next slices (tracked in the spec): worker executable, direct TLS/WSS listener,
-task/lease/gate APIs and scheduler, git worktrees and hooks, checkpoint
-handoff, pi hook, alerts, sanitizer/CI matrix.
+Next slices (tracked in the spec): direct TLS/WSS listener and worker CA
+verification, task/lease/gate APIs and scheduler, git worktrees and hooks,
+checkpoint handoff, pi hook, alerts, service packaging and CI matrix.
 
 ## Build and test
 
@@ -91,6 +106,33 @@ different `--worker-token` clears the revoked flag.
 Open `http://127.0.0.1:8787/`, sign in with the operator token, and watch
 connected machines and live events arrive.
 
+## Running the worker
+
+```bash
+./build/mingw-debug/src/worker/agent_worker.exe run \
+  --hub-url ws://127.0.0.1:8787/ws/worker \
+  --machine-id machine-a --token worker-secret-a \
+  --spool agent_worker.spool \
+  --ingest-bind 127.0.0.1 --ingest-port 8788 \
+  --ingest-token local-hook-secret \
+  --capability os:windows --capability shell:pwsh
+```
+
+`run` starts the loopback ingestion endpoint and reconnects to the hub with
+exponential backoff until interrupted. `once` performs a single registration,
+drains pending spooled events and exits. Use `agent_worker --help` for all
+options including heartbeat and reconnect intervals and the spool size cap.
+`--hub-url` currently requires plain `ws://`; direct TLS/WSS is a later slice.
+
+Local hooks submit events to the loopback endpoint:
+
+```bash
+curl -X POST http://127.0.0.1:8788/events \
+  -H "Authorization: Bearer local-hook-secret" \
+  -H "Content-Type: application/json" \
+  -d '{"session_id":"session-1","event_type":"tool_call","payload":{"tool":"read"}}'
+```
+
 ## Repository layout
 
 - `src/common/` – logging, crypto helpers (SHA-256, RNG, constant-time
@@ -99,9 +141,11 @@ connected machines and live events arrive.
   frame builders.
 - `src/hub/` – hub executable, HTTP/WebSocket server, SQLite wrapper, ledger
   store and the embedded WebUI assets (`src/hub/web/`).
+- `src/worker/` – worker executable, outbound WebSocket client, heartbeat and
+  reconnect manager, loopback ingestion endpoint and durable event spool.
 - `third_party/sqlite/` – vendored SQLite amalgamation (3.55.0).
-- `tests/` – process-level black-box suite: spawns the real hub binary and
-  drives it through the public HTTP/WS protocol.
+- `tests/` – process-level black-box suite: spawns the real hub and worker
+  binaries and drives them through the public HTTP/WS protocol.
 - `cmake/embed_asset.cmake` – build-time generator that embeds WebUI assets.
 - `.scratch/agent-hub/spec.md` – product spec for the project.
 

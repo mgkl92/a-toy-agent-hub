@@ -1,0 +1,61 @@
+#ifndef AGENT_HUB_SRC_WORKER_INGEST_SERVER_H_
+#define AGENT_HUB_SRC_WORKER_INGEST_SERVER_H_
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+
+#include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/awaitable.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/beast/http.hpp>
+#include <boost/json/value.hpp>
+
+#include "common/crypto.h"
+#include "common/result.h"
+#include "worker/spool.h"
+
+namespace agent_hub::worker {
+
+// Loopback-only HTTP endpoint for local runtime hooks. Each accepted event is
+// spooled with a worker-assigned monotonic per-session sequence number.
+class IngestServer {
+ public:
+  using Executor = boost::asio::any_io_executor;
+  using AppendCallback = std::function<common::Result<SpoolEvent>(
+      std::string, std::string, boost::json::value)>;
+
+  IngestServer(Executor executor, std::string bind_address, std::uint16_t port,
+               common::Sha256Digest token_hash, AppendCallback append);
+  ~IngestServer();
+
+  IngestServer(const IngestServer&) = delete;
+  IngestServer& operator=(const IngestServer&) = delete;
+
+  bool Start(std::string* error);
+  void Stop();
+
+ private:
+  boost::asio::awaitable<void> AcceptLoop();
+  boost::asio::awaitable<void> HandleConnection(
+      boost::asio::ip::tcp::socket socket);
+  boost::beast::http::response<boost::beast::http::string_body> HandleRequest(
+      const boost::beast::http::request<boost::beast::http::string_body>&
+          request);
+  bool IsAuthorized(
+      const boost::beast::http::request<boost::beast::http::string_body>&
+          request) const;
+
+  Executor executor_;
+  std::string bind_address_;
+  std::uint16_t port_ = 0;
+  common::Sha256Digest token_hash_;
+  AppendCallback append_;
+  boost::asio::ip::tcp::acceptor acceptor_;
+  bool started_ = false;
+};
+
+}  // namespace agent_hub::worker
+
+#endif  // AGENT_HUB_SRC_WORKER_INGEST_SERVER_H_

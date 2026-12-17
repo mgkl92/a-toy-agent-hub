@@ -12,8 +12,10 @@
 
 namespace agent_hub::tests {
 
-// Path to the hub executable, provided as --hub-bin=PATH by CTest.
+// Paths to the executables, provided as --hub-bin=PATH and
+// --worker-bin=PATH by CTest.
 extern std::string g_hub_bin;
+extern std::string g_worker_bin;
 
 struct HttpResponse {
   unsigned status = 0;

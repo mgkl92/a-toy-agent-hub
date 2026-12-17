@@ -38,6 +38,7 @@
 #include "app_css.h"
 #include "app_js.h"
 #include "common/crypto.h"
+#include "common/http.h"
 #include "common/result.h"
 #include "common/time.h"
 #include "common/version.h"
@@ -72,22 +73,15 @@ constexpr char kSessionCookieName[] = "agent_hub_session";
 http::response<http::string_body> MakeJsonResponse(
     http::status status, const json::value& body,
     const http::request<http::string_body>& request) {
-  http::response<http::string_body> response{status, request.version()};
-  response.set(http::field::server, kServerName);
-  response.set(http::field::content_type, "application/json; charset=utf-8");
-  response.body() = protocol::SerializeJson(body);
-  response.keep_alive(request.keep_alive());
-  response.prepare_payload();
-  return response;
+  return common::MakeJsonResponse(status, body, request, kServerName,
+                                  request.keep_alive());
 }
 
 http::response<http::string_body> MakeErrorResponse(
     http::status status, std::string_view code, std::string_view message,
     const http::request<http::string_body>& request) {
-  json::object body;
-  body["error"] = code;
-  body["message"] = message;
-  return MakeJsonResponse(status, json::value(std::move(body)), request);
+  return common::MakeErrorResponse(status, code, message, request, kServerName,
+                                   request.keep_alive());
 }
 
 http::response<http::string_body> MakeAssetResponse(
@@ -142,21 +136,6 @@ std::string ExtractCookie(const http::request<http::string_body>& request,
     header.remove_prefix(semicolon + 1);
   }
   return {};
-}
-
-std::string ExtractBearerToken(
-    const http::request<http::string_body>& request) {
-  const auto it = request.find(http::field::authorization);
-  if (it == request.end()) {
-    return {};
-  }
-  const std::string_view header = it->value();
-  constexpr std::string_view kPrefix = "Bearer ";
-  if (header.size() <= kPrefix.size() ||
-      header.substr(0, kPrefix.size()) != kPrefix) {
-    return {};
-  }
-  return std::string(header.substr(kPrefix.size()));
 }
 
 int HexValue(char c) {
@@ -503,6 +482,8 @@ struct WorkerConnection : public WsConnectionBase {
       HandleHeartbeat(object, correlation_id);
     } else if (type == protocol::message_type::kEvents) {
       HandleEvents(object, correlation_id);
+    } else if (type == protocol::message_type::kError) {
+      HandleWorkerError(object, correlation_id);
     } else {
       SendError("unknown_type",
                 "unsupported message type: " + std::string(type),
@@ -566,6 +547,21 @@ struct WorkerConnection : public WsConnectionBase {
             }
           });
         });
+  }
+
+  void HandleWorkerError(const json::object& object,
+                         std::string_view correlation_id) {
+    auto error = protocol::ParseError(object);
+    if (!error.ok()) {
+      SendError("invalid_message", error.error(), correlation_id);
+      return;
+    }
+    LOG(WARNING) << "worker reported error: machine_id=" << machine_id
+                 << " code=" << error.value().code
+                 << " message=" << error.value().message;
+    if (!registered) {
+      RequestCloseAfterFlush();
+    }
   }
 
   void HandleHeartbeat(const json::object& /*object*/,
@@ -1040,7 +1036,8 @@ asio::awaitable<void> HttpServer::Impl::HandleUpgrade(
 
   if (target == "/ws/worker") {
     WorkerCredential credential;
-    if (!FindWorkerCredential(ExtractBearerToken(request), &credential)) {
+    if (!FindWorkerCredential(common::ExtractBearerToken(request),
+                              &credential)) {
       co_await RejectUpgrade(*stream, request, http::status::unauthorized,
                              "unauthorized",
                              "valid worker bearer token required");

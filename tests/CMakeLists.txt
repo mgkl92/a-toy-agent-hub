@@ -27,10 +27,12 @@ if(WIN32)
     PRIVATE ws2_32 mswsock crypt32 bcrypt)
 endif()
 
-add_dependencies(agent_hub_blackbox_test agent_hub_hub)
+add_dependencies(agent_hub_blackbox_test agent_hub_hub agent_hub_worker)
 
 add_test(
   NAME hub_blackbox
-  COMMAND agent_hub_blackbox_test "--hub-bin=$<TARGET_FILE:agent_hub_hub>"
+  COMMAND agent_hub_blackbox_test
+    "--hub-bin=$<TARGET_FILE:agent_hub_hub>"
+    "--worker-bin=$<TARGET_FILE:agent_hub_worker>"
 )
 set_tests_properties(hub_blackbox PROPERTIES TIMEOUT 180)

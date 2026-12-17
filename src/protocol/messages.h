@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -44,6 +45,7 @@ struct Hello {
   std::string arch;
   std::string worker_version;
   std::vector<std::string> capabilities;
+  std::map<std::string, std::int64_t> resume_cursors;
 };
 
 struct IncomingEvent {
@@ -57,9 +59,30 @@ struct EventBatch {
   std::vector<IncomingEvent> events;
 };
 
+struct Welcome {
+  int protocol_version = 0;
+  std::string machine_id;
+};
+
+struct CursorAck {
+  std::string session_id;
+  std::int64_t acked_seq = 0;
+};
+
+struct ErrorFrame {
+  std::string code;
+  std::string message;
+};
+
 // JSON text helpers. Parsing never throws; failures are returned as values.
 common::Result<boost::json::value> ParseJson(std::string_view text);
 std::string SerializeJson(const boost::json::value& value);
+
+// Reads required typed fields from a JSON object; failures return a Result.
+common::Result<std::string> GetStringField(const boost::json::object& object,
+                                           std::string_view key);
+common::Result<std::int64_t> GetInt64Field(
+    const boost::json::object& object, std::string_view key);
 
 // Reads the required string "type" field of a JSON object message.
 common::Result<std::string_view> GetMessageType(
@@ -73,6 +96,18 @@ common::Result<std::string> GetCorrelationId(
 // Parses a worker message whose type discriminator has already been checked.
 common::Result<Hello> ParseHello(const boost::json::object& message);
 common::Result<EventBatch> ParseEventBatch(const boost::json::object& message);
+
+// Parses hub -> worker frames whose type discriminator has already been
+// checked.
+common::Result<Welcome> ParseWelcome(const boost::json::object& message);
+common::Result<CursorAck> ParseCursorAck(const boost::json::object& message);
+common::Result<ErrorFrame> ParseError(const boost::json::object& message);
+
+// Builds serialized worker -> hub frames.
+std::string BuildHello(const Hello& hello);
+std::string BuildHeartbeat();
+std::string BuildEvents(const std::vector<IncomingEvent>& events,
+                        std::string_view correlation_id = {});
 
 // Builds serialized hub -> worker frames. Responses echo the correlation id
 // of the request they answer when one was supplied.

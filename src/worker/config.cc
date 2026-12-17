@@ -1,0 +1,333 @@
+#include "worker/config.h"
+
+#include <charconv>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <string_view>
+
+#include <boost/asio/ip/address.hpp>
+#include <boost/system/error_code.hpp>
+
+#include "common/version.h"
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace agent_hub::worker {
+namespace {
+
+constexpr std::size_t kMinSpoolBytes = 256;
+constexpr std::size_t kMaxSpoolBytes = 1024ULL * 1024ULL * 1024ULL;
+constexpr int kMinIntervalMs = 10;
+constexpr int kMaxIntervalMs = 24 * 60 * 60 * 1000;
+
+std::string DetectHostname() {
+#ifdef _WIN32
+  char buffer[MAX_COMPUTERNAME_LENGTH + 1] = {};
+  DWORD size = static_cast<DWORD>(sizeof(buffer));
+  if (GetComputerNameA(buffer, &size) == 0 || size == 0) {
+    return "unknown";
+  }
+  return std::string(buffer, size);
+#else
+  char buffer[256] = {};
+  if (gethostname(buffer, sizeof(buffer) - 1) != 0) {
+    return "unknown";
+  }
+  return std::string(buffer);
+#endif
+}
+
+std::string DetectOs() {
+#if defined(_WIN32)
+  return "windows";
+#elif defined(__APPLE__)
+  return "macos";
+#elif defined(__linux__)
+  return "linux";
+#else
+  return "unknown";
+#endif
+}
+
+std::string DetectArch() {
+#if defined(__x86_64__) || defined(_M_X64)
+  return "x64";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  return "arm64";
+#elif defined(__i386__) || defined(_M_IX86)
+  return "x86";
+#else
+  return "unknown";
+#endif
+}
+
+bool ParseIntOption(std::string_view text, int min_value, int max_value,
+                    int* out) {
+  int value = 0;
+  const auto [ptr, ec] =
+      std::from_chars(text.data(), text.data() + text.size(), value);
+  if (ec != std::errc() || ptr != text.data() + text.size() ||
+      value < min_value || value > max_value) {
+    return false;
+  }
+  *out = value;
+  return true;
+}
+
+bool ParseSizeOption(std::string_view text, std::size_t* out) {
+  std::uint64_t value = 0;
+  const auto [ptr, ec] =
+      std::from_chars(text.data(), text.data() + text.size(), value);
+  if (ec != std::errc() || ptr != text.data() + text.size()) {
+    return false;
+  }
+  if (value < kMinSpoolBytes ||
+      value > static_cast<std::uint64_t>(kMaxSpoolBytes) ||
+      value > static_cast<std::uint64_t>(
+                  std::numeric_limits<std::size_t>::max())) {
+    return false;
+  }
+  *out = static_cast<std::size_t>(value);
+  return true;
+}
+
+bool ParseLoopbackAddress(std::string_view text, std::string* error) {
+  boost::system::error_code ec;
+  const boost::asio::ip::address address =
+      boost::asio::ip::make_address(std::string(text), ec);
+  if (ec || !address.is_loopback()) {
+    *error = "--ingest-bind must be a loopback address";
+    return false;
+  }
+  return true;
+}
+
+bool ParseHubUrl(std::string_view url, HubUrl* out, std::string* error) {
+  constexpr std::string_view kScheme = "ws://";
+  if (url.substr(0, kScheme.size()) != kScheme) {
+    *error = "hub URL must use ws:// (direct TLS support is not yet built)";
+    return false;
+  }
+  const std::string_view rest = url.substr(kScheme.size());
+  if (rest.empty()) {
+    *error = "hub URL host is missing";
+    return false;
+  }
+  const std::size_t slash = rest.find('/');
+  const std::string_view authority =
+      slash == std::string_view::npos ? rest : rest.substr(0, slash);
+  std::string target =
+      slash == std::string_view::npos
+          ? "/ws/worker"
+          : std::string(rest.substr(slash));
+  if (authority.empty() || authority.find('@') != std::string_view::npos) {
+    *error = "invalid hub URL authority";
+    return false;
+  }
+  if (target.empty() || target.front() != '/') {
+    *error = "invalid hub URL path";
+    return false;
+  }
+  HubUrl parsed;
+  std::string_view port_text;
+  if (authority.front() == '[') {
+    const std::size_t close = authority.find(']');
+    if (close == std::string_view::npos || close == 1) {
+      *error = "invalid bracketed IPv6 hub host";
+      return false;
+    }
+    parsed.host = std::string(authority.substr(1, close - 1));
+    const std::string_view remainder = authority.substr(close + 1);
+    if (!remainder.empty()) {
+      if (remainder.front() != ':' || remainder.size() == 1) {
+        *error = "invalid port after IPv6 hub host";
+        return false;
+      }
+      port_text = remainder.substr(1);
+    }
+  } else {
+    const std::size_t colon = authority.rfind(':');
+    if (colon != std::string_view::npos) {
+      if (authority.find(':') != colon) {
+        *error = "IPv6 hub literals must be bracketed";
+        return false;
+      }
+      parsed.host = std::string(authority.substr(0, colon));
+      port_text = authority.substr(colon + 1);
+    } else {
+      parsed.host = std::string(authority);
+    }
+  }
+  if (parsed.host.empty()) {
+    *error = "hub URL host is missing";
+    return false;
+  }
+  if (port_text.empty()) {
+    parsed.port = "80";
+  } else {
+    int port = 0;
+    if (!ParseIntOption(port_text, 1, 65535, &port)) {
+      *error = "invalid hub URL port";
+      return false;
+    }
+    parsed.port = std::to_string(port);
+  }
+  const bool bracket_host = parsed.host.find(':') != std::string::npos;
+  parsed.host_header = bracket_host ? "[" + parsed.host + "]" : parsed.host;
+  parsed.host_header += ":" + parsed.port;
+  parsed.target = std::move(target);
+  *out = std::move(parsed);
+  return true;
+}
+
+}  // namespace
+
+bool ParseWorkerArgs(int argc, char** argv, WorkerConfig* config, bool* help,
+                     std::string* error) {
+  if (argc < 2) {
+    *error = "missing subcommand (run or once)";
+    return false;
+  }
+  const std::string_view subcommand = argv[1];
+  if (subcommand == "-h" || subcommand == "--help") {
+    *help = true;
+    return true;
+  }
+  if (subcommand != "run" && subcommand != "once") {
+    *error = "unknown subcommand: " + std::string(subcommand);
+    return false;
+  }
+  config->command = std::string(subcommand);
+
+  bool has_hub_url = false;
+  bool has_machine_id = false;
+  bool has_token = false;
+  std::string ingest_token;
+  for (int i = 2; i < argc; ++i) {
+    const std::string_view argument = argv[i];
+    if (argument == "--help" || argument == "-h") {
+      *help = true;
+      return true;
+    }
+    if (i + 1 >= argc) {
+      *error = "missing value for option: " + std::string(argument);
+      return false;
+    }
+    const std::string_view value = argv[++i];
+    if (argument == "--hub-url") {
+      if (!ParseHubUrl(value, &config->hub_url, error)) {
+        return false;
+      }
+      has_hub_url = true;
+    } else if (argument == "--machine-id") {
+      if (value.empty()) {
+        *error = "--machine-id must not be empty";
+        return false;
+      }
+      config->machine_id = std::string(value);
+      has_machine_id = true;
+    } else if (argument == "--token") {
+      if (value.empty()) {
+        *error = "--token must not be empty";
+        return false;
+      }
+      config->token = std::string(value);
+      has_token = true;
+    } else if (argument == "--spool") {
+      if (value.empty()) {
+        *error = "--spool must not be empty";
+        return false;
+      }
+      config->spool_path = std::string(value);
+    } else if (argument == "--spool-max-bytes") {
+      if (!ParseSizeOption(value, &config->max_spool_bytes)) {
+        *error = "invalid --spool-max-bytes: " + std::string(value);
+        return false;
+      }
+    } else if (argument == "--capability") {
+      if (value.empty()) {
+        *error = "--capability must not be empty";
+        return false;
+      }
+      config->capabilities.emplace_back(value);
+    } else if (argument == "--heartbeat-interval-ms") {
+      if (!ParseIntOption(value, kMinIntervalMs, kMaxIntervalMs,
+                          &config->heartbeat_interval_ms)) {
+        *error = "invalid --heartbeat-interval-ms: " + std::string(value);
+        return false;
+      }
+    } else if (argument == "--reconnect-min-ms") {
+      if (!ParseIntOption(value, kMinIntervalMs, kMaxIntervalMs,
+                          &config->reconnect_min_ms)) {
+        *error = "invalid --reconnect-min-ms: " + std::string(value);
+        return false;
+      }
+    } else if (argument == "--reconnect-max-ms") {
+      if (!ParseIntOption(value, kMinIntervalMs, kMaxIntervalMs,
+                          &config->reconnect_max_ms)) {
+        *error = "invalid --reconnect-max-ms: " + std::string(value);
+        return false;
+      }
+    } else if (argument == "--ingest-bind") {
+      if (!ParseLoopbackAddress(value, error)) {
+        return false;
+      }
+      config->ingest_bind = std::string(value);
+    } else if (argument == "--ingest-port") {
+      int port = 0;
+      if (!ParseIntOption(value, 1, 65535, &port)) {
+        *error = "invalid --ingest-port: " + std::string(value);
+        return false;
+      }
+      config->ingest_port = static_cast<std::uint16_t>(port);
+    } else if (argument == "--ingest-token") {
+      if (value.empty()) {
+        *error = "--ingest-token must not be empty";
+        return false;
+      }
+      ingest_token = std::string(value);
+    } else {
+      *error = "unknown option: " + std::string(argument);
+      return false;
+    }
+  }
+
+  if (!has_hub_url) {
+    *error = "--hub-url is required";
+    return false;
+  }
+  if (!has_machine_id) {
+    *error = "--machine-id is required";
+    return false;
+  }
+  if (!has_token) {
+    *error = "--token is required";
+    return false;
+  }
+  if (config->reconnect_min_ms > config->reconnect_max_ms) {
+    *error = "--reconnect-min-ms must not exceed --reconnect-max-ms";
+    return false;
+  }
+  if (config->command == "run" && ingest_token.empty()) {
+    *error = "--ingest-token is required for run";
+    return false;
+  }
+  if (!ingest_token.empty()) {
+    config->ingest_token_hash = common::Sha256Digest::Compute(ingest_token);
+  }
+  config->hostname = DetectHostname();
+  config->os = DetectOs();
+  config->arch = DetectArch();
+  config->worker_version = common::kVersion;
+  return true;
+}
+
+}  // namespace agent_hub::worker
