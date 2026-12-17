@@ -1,0 +1,425 @@
+#include "support.h"
+
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
+#include <boost/beast/websocket.hpp>
+#include <boost/system/error_code.hpp>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace agent_hub::tests {
+
+std::string g_hub_bin;
+
+namespace {
+
+namespace asio = boost::asio;
+namespace beast = boost::beast;
+namespace http = beast::http;
+namespace websocket = beast::websocket;
+using tcp = asio::ip::tcp;
+using ErrorCode = boost::system::error_code;
+
+constexpr auto kIoTimeout = std::chrono::seconds(5);
+
+http::verb ParseMethod(std::string_view method) {
+  if (method == "POST") {
+    return http::verb::post;
+  }
+  if (method == "PUT") {
+    return http::verb::put;
+  }
+  if (method == "DELETE") {
+    return http::verb::delete_;
+  }
+  return http::verb::get;
+}
+
+#ifdef _WIN32
+std::wstring Utf8ToWide(std::string_view text) {
+  if (text.empty()) {
+    return {};
+  }
+  const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(),
+                                       static_cast<int>(text.size()), nullptr,
+                                       0);
+  if (size <= 0) {
+    return {};
+  }
+  std::wstring wide(static_cast<std::size_t>(size), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                      wide.data(), size);
+  return wide;
+}
+
+std::wstring QuoteArgument(const std::wstring& argument) {
+  if (argument.find_first_of(L" \t\n\v\"") == std::wstring::npos) {
+    return argument;
+  }
+  std::wstring quoted = L"\"";
+  for (auto it = argument.begin();; ++it) {
+    std::size_t backslashes = 0;
+    while (it != argument.end() && *it == L'\\') {
+      ++it;
+      ++backslashes;
+    }
+    if (it == argument.end()) {
+      quoted.append(backslashes * 2, L'\\');
+      break;
+    }
+    if (*it == L'"') {
+      quoted.append(backslashes * 2 + 1, L'\\');
+      quoted.push_back(L'"');
+    } else {
+      quoted.append(backslashes, L'\\');
+      quoted.push_back(*it);
+    }
+  }
+  quoted.push_back(L'"');
+  return quoted;
+}
+#endif
+
+}  // namespace
+
+bool HttpRequest(
+    std::uint16_t port, std::string_view method, const std::string& target,
+    const std::string& body,
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    HttpResponse* out) {
+  asio::io_context io;
+  ErrorCode ec;
+  const asio::ip::address address =
+      asio::ip::make_address("127.0.0.1", ec);
+  if (ec) {
+    return false;
+  }
+  tcp::socket socket(io);
+  socket.connect(tcp::endpoint(address, port), ec);
+  if (ec) {
+    return false;
+  }
+  beast::tcp_stream stream(std::move(socket));
+  stream.expires_after(kIoTimeout);
+
+  http::request<http::string_body> request{ParseMethod(method), target, 11};
+  request.set(http::field::host, "127.0.0.1");
+  request.set(http::field::user_agent, "agent-hub-test");
+  for (const auto& header : headers) {
+    request.set(header.first, header.second);
+  }
+  if (!body.empty()) {
+    request.body() = body;
+  }
+  request.prepare_payload();
+  request.keep_alive(false);
+
+  http::write(stream, request, ec);
+  if (ec) {
+    return false;
+  }
+  beast::flat_buffer buffer;
+  http::response<http::string_body> response;
+  http::read(stream, buffer, response, ec);
+  if (ec) {
+    return false;
+  }
+  out->status = response.result_int();
+  out->body = response.body();
+  out->set_cookie.clear();
+  const auto cookie_it = response.find(http::field::set_cookie);
+  if (cookie_it != response.end()) {
+    out->set_cookie = std::string(cookie_it->value());
+  }
+  return true;
+}
+
+bool WaitForHealth(std::uint16_t port, std::chrono::milliseconds timeout) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  for (;;) {
+    HttpResponse response;
+    if (HttpRequest(port, "GET", "/healthz", "", {}, &response) &&
+        response.status == 200) {
+      return true;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+}
+
+std::uint16_t PickFreePort() {
+  asio::io_context io;
+  ErrorCode ec;
+  const asio::ip::address address =
+      asio::ip::make_address("127.0.0.1", ec);
+  tcp::acceptor acceptor(io);
+  acceptor.open(tcp::v4(), ec);
+  if (ec) {
+    return 0;
+  }
+  acceptor.set_option(asio::socket_base::reuse_address(true), ec);
+  acceptor.bind(tcp::endpoint(address, 0), ec);
+  if (ec) {
+    return 0;
+  }
+  acceptor.listen(asio::socket_base::max_listen_connections, ec);
+  if (ec) {
+    return 0;
+  }
+  return acceptor.local_endpoint(ec).port();
+}
+
+ChildProcess::~ChildProcess() { Stop(false); }
+
+bool ChildProcess::Start(const std::vector<std::string>& args,
+                         const std::string& log_path) {
+  if (args.empty()) {
+    return false;
+  }
+#ifdef _WIN32
+  std::wstring command_line;
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    if (i > 0) {
+      command_line.push_back(L' ');
+    }
+    command_line += QuoteArgument(Utf8ToWide(args[i]));
+  }
+  SECURITY_ATTRIBUTES attributes{};
+  attributes.nLength = sizeof(attributes);
+  attributes.bInheritHandle = TRUE;
+  const std::wstring wide_log_path = Utf8ToWide(log_path);
+  HANDLE log_file = CreateFileW(
+      wide_log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      &attributes, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (log_file == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  HANDLE nul_file = CreateFileW(L"NUL", GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                &attributes, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+  STARTUPINFOW startup{};
+  startup.cb = sizeof(startup);
+  startup.dwFlags = STARTF_USESTDHANDLES;
+  startup.hStdInput = nul_file;
+  startup.hStdOutput = log_file;
+  startup.hStdError = log_file;
+  PROCESS_INFORMATION info{};
+  std::vector<wchar_t> mutable_command(command_line.begin(),
+                                       command_line.end());
+  mutable_command.push_back(L'\0');
+  const BOOL ok = CreateProcessW(nullptr, mutable_command.data(), nullptr,
+                                 nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                                 nullptr, &startup, &info);
+  CloseHandle(log_file);
+  if (nul_file != INVALID_HANDLE_VALUE) {
+    CloseHandle(nul_file);
+  }
+  if (!ok) {
+    return false;
+  }
+  CloseHandle(info.hThread);
+  process_ = info.hProcess;
+  return true;
+#else
+  const pid_t pid = fork();
+  if (pid < 0) {
+    return false;
+  }
+  if (pid == 0) {
+    const int log_fd =
+        open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (log_fd >= 0) {
+      dup2(log_fd, STDOUT_FILENO);
+      dup2(log_fd, STDERR_FILENO);
+      if (log_fd > STDERR_FILENO) {
+        close(log_fd);
+      }
+    }
+    const int null_fd = open("/dev/null", O_RDONLY);
+    if (null_fd >= 0) {
+      dup2(null_fd, STDIN_FILENO);
+      if (null_fd > STDERR_FILENO) {
+        close(null_fd);
+      }
+    }
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const std::string& arg : args) {
+      argv.push_back(const_cast<char*>(arg.c_str()));
+    }
+    argv.push_back(nullptr);
+    execv(args[0].c_str(), argv.data());
+    _exit(127);
+  }
+  pid_ = pid;
+  return true;
+#endif
+}
+
+int ChildProcess::Stop(bool graceful) {
+#ifdef _WIN32
+  (void)graceful;
+  if (process_ == nullptr) {
+    return -1;
+  }
+  HANDLE process = static_cast<HANDLE>(process_);
+  TerminateProcess(process, 0);
+  WaitForSingleObject(process, 5000);
+  DWORD exit_code = 0;
+  GetExitCodeProcess(process, &exit_code);
+  CloseHandle(process);
+  process_ = nullptr;
+  return static_cast<int>(exit_code);
+#else
+  if (pid_ <= 0) {
+    return -1;
+  }
+  const int signal_number = graceful ? SIGTERM : SIGKILL;
+  kill(pid_, signal_number);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  int status = 0;
+  for (;;) {
+    const pid_t result = waitpid(pid_, &status, WNOHANG);
+    if (result == pid_) {
+      break;
+    }
+    if (result < 0) {
+      pid_ = -1;
+      return -1;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      kill(pid_, SIGKILL);
+      waitpid(pid_, &status, 0);
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  pid_ = -1;
+  if (WIFEXITED(status)) {
+    return WEXITSTATUS(status);
+  }
+  return -1;
+#endif
+}
+
+std::string ReadFileOrEmpty(const std::string& path) {
+  std::FILE* file = std::fopen(path.c_str(), "rb");
+  if (file == nullptr) {
+    return {};
+  }
+  std::string content;
+  char buffer[4096];
+  std::size_t bytes = 0;
+  while ((bytes = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+    content.append(buffer, bytes);
+  }
+  std::fclose(file);
+  return content;
+}
+
+struct WsClient::Impl {
+  asio::io_context io;
+  std::unique_ptr<websocket::stream<beast::tcp_stream>> ws;
+  beast::flat_buffer buffer;
+};
+
+WsClient::WsClient() : impl_(std::make_unique<Impl>()) {}
+
+WsClient::~WsClient() { Close(); }
+
+bool WsClient::Connect(
+    std::uint16_t port, const std::string& target,
+    const std::vector<std::pair<std::string, std::string>>& headers) {
+  Close();
+  impl_->io.restart();
+  ErrorCode ec;
+  const asio::ip::address address =
+      asio::ip::make_address("127.0.0.1", ec);
+  if (ec) {
+    return false;
+  }
+  tcp::socket socket(impl_->io);
+  socket.connect(tcp::endpoint(address, port), ec);
+  if (ec) {
+    return false;
+  }
+  beast::tcp_stream stream(std::move(socket));
+  stream.expires_after(kIoTimeout);
+  auto ws =
+      std::make_unique<websocket::stream<beast::tcp_stream>>(std::move(stream));
+  ws->set_option(websocket::stream_base::decorator(
+      [headers](websocket::request_type& request) {
+        for (const auto& header : headers) {
+          request.set(header.first, header.second);
+        }
+      }));
+  ws->handshake("127.0.0.1:" + std::to_string(port), target, ec);
+  if (ec) {
+    return false;
+  }
+  impl_->ws = std::move(ws);
+  return true;
+}
+
+bool WsClient::Send(const std::string& text) {
+  if (impl_->ws == nullptr) {
+    return false;
+  }
+  ErrorCode ec;
+  impl_->ws->next_layer().expires_after(kIoTimeout);
+  impl_->ws->write(asio::buffer(text), ec);
+  return !ec;
+}
+
+bool WsClient::Recv(std::string* text) {
+  if (impl_->ws == nullptr) {
+    return false;
+  }
+  impl_->buffer.consume(impl_->buffer.size());
+  ErrorCode ec;
+  impl_->ws->next_layer().expires_after(kIoTimeout);
+  impl_->ws->read(impl_->buffer, ec);
+  if (ec) {
+    return false;
+  }
+  *text = beast::buffers_to_string(impl_->buffer.data());
+  return true;
+}
+
+void WsClient::Close() {
+  if (impl_->ws != nullptr) {
+    ErrorCode ec;
+    impl_->ws->next_layer().expires_after(std::chrono::milliseconds(500));
+    impl_->ws->close(websocket::close_code::normal, ec);
+    impl_->ws.reset();
+  }
+}
+
+}  // namespace agent_hub::tests

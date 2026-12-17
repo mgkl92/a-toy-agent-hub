@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Hub</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header>
+    <h1>Agent Hub</h1>
+    <span id="connection" class="pill">offline</span>
+  </header>
+
+  <main>
+    <section id="login-panel" class="panel">
+      <h2>Operator login</h2>
+      <form id="login-form">
+        <input id="token-input" type="password" placeholder="Operator token"
+               autocomplete="current-password" required>
+        <button type="submit">Sign in</button>
+        <span id="login-error" class="error" role="alert"></span>
+      </form>
+    </section>
+
+    <div id="dashboard" hidden>
+      <section class="panel">
+        <h2>Machines</h2>
+        <table>
+          <thead>
+            <tr><th>Machine</th><th>OS / arch</th><th>Capabilities</th>
+                <th>Last heartbeat</th><th>State</th></tr>
+          </thead>
+          <tbody id="machines-body"></tbody>
+        </table>
+      </section>
+
+      <section class="panel">
+        <h2>Activity</h2>
+        <ul id="activity-list" class="feed"></ul>
+      </section>
+
+      <div class="grid">
+        <section class="panel">
+          <h2>Tasks</h2>
+          <div id="tasks-panel" class="placeholder">No tasks yet.</div>
+        </section>
+        <section class="panel">
+          <h2>Leases</h2>
+          <div id="leases-panel" class="placeholder">No leases yet.</div>
+        </section>
+        <section class="panel">
+          <h2>Gates</h2>
+          <div id="gates-panel" class="placeholder">No gates yet.</div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
