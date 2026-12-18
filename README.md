@@ -38,9 +38,11 @@ Implemented and exercised by the black-box test suite:
   which workers advertise automatically for each configured `--repo
   NAME=PATH`.
 - Worker WebSocket `/ws/worker`: bearer-token auth (with persisted revocation),
-  `hello` → `welcome`, heartbeat, sequenced `events` batches with idempotent
-  dedupe on `(machine_id, session_id, seq)`, `cursor_ack` replies and echoed
-  `correlation_id` values.
+  `hello` → `welcome`, heartbeat, sequenced `events` batches deduped by the
+  per-session `acked_seq` high-water cursor (retries/replays at or below it
+  are acknowledged and ignored, including after retention pruning) and the
+  `(machine_id, session_id, seq)` constraint, `cursor_ack` replies and
+  echoed `correlation_id` values.
 - WebUI WebSocket `/ws/ui`: HttpOnly-cookie auth, live `machine`, `event`,
   `task`, `lease` and `gate` notifications, bounded per-client queue that
   disconnects slow consumers.
@@ -55,7 +57,11 @@ Implemented and exercised by the black-box test suite:
   read-only snapshot connections and transactional startup migrations.
   Snapshot queries run on the database worker thread, never on the
   io_context, and all database handlers complete asynchronously. A steady
-  timer runs the lease/gate expiry sweep asynchronously.
+  timer runs the lease/gate expiry sweep and prunes events older than
+  `--event-retention-ms` asynchronously; pruning removes full-text index
+  entries while preserving session cursor/state/usage, alerts, tasks and
+  checkpoints, and replayed events at or below the preserved session cursor
+  stay acknowledged and ignored.
 - The hub refuses to bind anywhere except loopback or Tailscale addresses,
   and handles termination signals by cancelling timers/sockets, closing live
   connections, draining queued database work and exiting cleanly; a second
@@ -148,7 +154,8 @@ Implemented and exercised by the black-box test suite:
   attach tasks and explicit `task_claim` rejects them with `invalid_state`.
 - Handoff checkpoints: `POST /api/tasks/{task_id}/checkpoint` (optional JSON
   `{"system_prompt": "..."}`) asks the task's owning worker to build a
-  neutral checkpoint from the task session's ledger events, and `POST
+  neutral checkpoint from the task session's retained ledger events (events
+  already past `--event-retention-ms` are not exported), and `POST
   /api/checkpoints/{checkpoint_id}/import` with `{"machine_id": "..."}`
   sends the stored checkpoint to an online destination worker, which spools a
   `session_imported` event under a new `handoff-<machine>-<checkpoint>-<random>`
@@ -343,7 +350,9 @@ maximum 24 hours), `--session-stuck-ms N` (stuck-session alert threshold,
 default 300000, range 1..86400000), `--heartbeat-lost-ms N` (heartbeat-lost
 alert and offline threshold, default 15000, range 1..86400000),
 `--token-budget-tokens N` (reported per-session token budget alert threshold,
-default 1000000, range 1..1000000000000), `--git-repo NAME=PATH` (bare
+default 1000000, range 1..1000000000000), `--event-retention-ms N` (delete
+ledger events older than N milliseconds, default 604800000 (7 days), range
+0..31536000000, 0 disables), `--git-repo NAME=PATH` (bare
 repository whose managed `pre-receive` hook enforces push policy; repeatable),
 `--protected-branch NAME` (repeatable, defaults to `main` and `master`),
 `-h` / `--help`. With both TLS options the same listener serves HTTPS and

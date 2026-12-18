@@ -2165,6 +2165,23 @@ asio::awaitable<void> HttpServer::Impl::MaintenanceLoop() {
       continue;
     }
     HandleExpirations(result.value());
+    const std::int64_t retention_ms = config_.event_retention_ms;
+    auto pruned = co_await RunAsync<int>(
+        executor,
+        [this, retention_ms](Store::ResultCompletion<int> complete) {
+          store_->PruneEventsAsync(common::NowMillis(), retention_ms,
+                                   std::move(complete));
+        });
+    if (stopping_.load()) {
+      co_return;
+    }
+    if (!pruned.ok()) {
+      if (pruned.error_code().empty()) {
+        LOG(WARNING) << "event retention sweep failed: " << pruned.error();
+      }
+    } else if (pruned.value() > 0) {
+      LOG(INFO) << "pruned expired events: count=" << pruned.value();
+    }
     auto alerts = co_await RunAsync<std::vector<AlertRecord>>(
         executor,
         [this](Store::ResultCompletion<std::vector<AlertRecord>> complete) {

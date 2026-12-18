@@ -58,6 +58,8 @@ constexpr char kUsage[] =
     "milliseconds (default: 15000, max: 86400000)\n"
     "  --token-budget-tokens N  Reported per-session token budget alert "
     "threshold (default: 1000000, max: 1000000000000)\n"
+    "  --event-retention-ms N   Delete ledger events older than N ms "
+    "(default: 604800000, 0 disables, max: 31536000000)\n"
     "  --git-repo NAME=PATH     Bare git repository hosted by the hub; "
     "repeatable\n"
     "  --protected-branch NAME  Branch protected from pushes; repeatable "
@@ -201,6 +203,14 @@ bool ParseArgs(int argc, char** argv, HubConfig* config, bool* help,
         return false;
       }
       config->token_budget_tokens = budget;
+    } else if (argument == "--event-retention-ms") {
+      std::int64_t retention_ms = 0;
+      if (!ParseInt64InRange(value, 0, kMaxEventRetentionMs,
+                             &retention_ms)) {
+        *error = "invalid event-retention-ms: " + std::string(value);
+        return false;
+      }
+      config->event_retention_ms = retention_ms;
     } else if (argument == "--git-repo") {
       const std::size_t equals = value.find('=');
       if (equals == std::string_view::npos || equals == 0 ||

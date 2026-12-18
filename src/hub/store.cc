@@ -1459,6 +1459,35 @@ void Store::RecordEventBatch(
         }
       }
 
+      // The session cursor is a high-water mark: retries and replays at or
+      // below it stay acknowledged and deduped even after retention prunes
+      // the stored event rows.
+      std::int64_t session_acked_seq = 0;
+      {
+        SqliteStatement ack_stmt = PrepareOn(
+            db,
+            "SELECT acked_seq FROM sessions WHERE machine_id = ? AND "
+            "session_id = ?;",
+            &ec);
+        if (!ack_stmt) {
+          return fail(ec);
+        }
+        ack_stmt.BindText(1, machine_id);
+        ack_stmt.BindText(2, event.session_id);
+        const int rc = ack_stmt.Step();
+        if (rc != SQLITE_ROW) {
+          return fail(SqlError(rc));
+        }
+        session_acked_seq = ack_stmt.ColumnInt64(0);
+      }
+      if (std::find(touched_sessions.begin(), touched_sessions.end(),
+                    event.session_id) == touched_sessions.end()) {
+        touched_sessions.push_back(event.session_id);
+      }
+      if (event.seq <= session_acked_seq) {
+        continue;
+      }
+
       const std::string payload_json = protocol::SerializeJson(event.payload);
       int insert_rc = SQLITE_OK;
       {
@@ -1629,8 +1658,8 @@ void Store::RecordEventBatch(
         result->accepted.push_back(std::move(accepted));
       }
 
-      // Advance the session cursor and last event time even for out-of-order
-      // sequence numbers; duplicates keep the previous maximum.
+      // Accepted events advance the session cursor and last event time.
+      // Replays at or below the previous cursor were skipped above.
       {
         SqliteStatement update_stmt = PrepareOn(
             db,
@@ -1656,11 +1685,6 @@ void Store::RecordEventBatch(
         if (!CheckStep(update_stmt.Step(), SQLITE_DONE, &ec)) {
           return fail(ec);
         }
-      }
-
-      if (std::find(touched_sessions.begin(), touched_sessions.end(),
-                    event.session_id) == touched_sessions.end()) {
-        touched_sessions.push_back(event.session_id);
       }
     }
 
@@ -3925,6 +3949,56 @@ void Store::ExpireLedgerAsync(std::int64_t now_ms,
           return RollbackDbFailure<ExpireResult>(db, ec.message());
         }
         return common::Result<ExpireResult>::Success(std::move(result));
+      },
+      std::move(complete));
+}
+
+void Store::PruneEventsAsync(std::int64_t now_ms,
+                             std::int64_t retention_ms,
+                             ResultCompletion<int> complete) {
+  SubmitDb<int>(
+      [now_ms, retention_ms](sqlite3* db) -> common::Result<int> {
+        if (retention_ms <= 0 || now_ms <= retention_ms) {
+          return common::Result<int>::Success(0);
+        }
+        const std::int64_t cutoff_ms = now_ms - retention_ms;
+        ErrorCode ec;
+        {
+          SqliteStatement exists_stmt = PrepareOn(
+              db,
+              "SELECT EXISTS(SELECT 1 FROM events "
+              "WHERE received_at_ms < ?);",
+              &ec);
+          if (!exists_stmt) {
+            return common::Result<int>::Failure(ec.message());
+          }
+          exists_stmt.BindInt64(1, cutoff_ms);
+          const int rc = exists_stmt.Step();
+          if (rc != SQLITE_ROW) {
+            return common::Result<int>::Failure(SqlError(rc).message());
+          }
+          if (exists_stmt.ColumnInt64(0) == 0) {
+            return common::Result<int>::Success(0);
+          }
+        }
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<int>::Failure(ec.message());
+        }
+        SqliteStatement delete_stmt = PrepareOn(
+            db, "DELETE FROM events WHERE received_at_ms < ?;", &ec);
+        if (!delete_stmt) {
+          return RollbackDbFailure<int>(db, ec.message());
+        }
+        delete_stmt.BindInt64(1, cutoff_ms);
+        const int rc = delete_stmt.Step();
+        if (rc != SQLITE_DONE) {
+          return RollbackDbFailure<int>(db, SqlError(rc).message());
+        }
+        const int removed = sqlite3_changes(db);
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<int>(db, ec.message());
+        }
+        return common::Result<int>::Success(removed);
       },
       std::move(complete));
 }

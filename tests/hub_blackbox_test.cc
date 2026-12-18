@@ -1043,16 +1043,22 @@ class HubBlackBoxTest : public ::testing::Test {
                      const std::string& machine_id,
                      const std::string& session_id, std::size_t count,
                      std::chrono::milliseconds timeout,
-                     boost::json::array* out) {
+                     boost::json::array* out = nullptr) {
     const std::string target = "/api/events?limit=500&machine_id=" +
                                machine_id + "&session_id=" + session_id;
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     for (;;) {
       boost::json::value value;
-      if (GetApiJson(cookie, target, &value) && value.is_array() &&
-          value.get_array().size() >= count) {
-        *out = std::move(value.as_array());
-        return true;
+      if (GetApiJson(cookie, target, &value) && value.is_array()) {
+        const bool ready = count == 0
+                               ? value.get_array().empty()
+                               : value.get_array().size() >= count;
+        if (ready) {
+          if (out != nullptr) {
+            *out = std::move(value.as_array());
+          }
+          return true;
+        }
       }
       if (std::chrono::steady_clock::now() >= deadline) {
         return false;
@@ -1658,6 +1664,271 @@ TEST_F(HubBlackBoxTest, EventsSearchAndFilters) {
             "invalid_query");
   ASSERT_TRUE(GetApi(cookie, "/api/events?task_id=0", &response));
   EXPECT_EQ(response.status, 400u);
+}
+
+TEST_F(HubBlackBoxTest,
+       EventRetentionPrunesOldEventsAcrossFtsAndPreservesSession) {
+  process_.Stop(false);
+  ResetHubStorage();
+  port_ = PickFreePort();
+  ASSERT_NE(port_, 0);
+  std::string error;
+  ASSERT_TRUE(StartHub(port_, &error, kWorkerTokenA,
+                       {"--event-retention-ms", "1000",
+                        "--token-budget-tokens", "100"}))
+      << error;
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  WsClient worker;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker, kWorkerTokenA, "machine-a"));
+  std::string frame;
+  boost::json::object stale_usage;
+  stale_usage["total_tokens"] = 60;
+  stale_usage["note"] = "stale needle";
+  ASSERT_TRUE(worker.Send(
+      MakeEventFrame("s-retention", 1, "usage", stale_usage)));
+  ASSERT_TRUE(worker.Recv(&frame));
+  EXPECT_EQ(StringField(ParseObject(frame), "type"), "cursor_ack");
+  EXPECT_EQ(IntField(ParseObject(frame), "acked_seq"), 1);
+
+  boost::json::array events;
+  ASSERT_TRUE(WaitForEvents(cookie, "machine-a", "s-retention", 1,
+                            std::chrono::seconds(2), &events));
+  HttpResponse response;
+  ASSERT_TRUE(GetApi(cookie, "/api/events?q=stale", &response));
+  ASSERT_EQ(response.status, 200u);
+  ASSERT_EQ(ParseArray(response.body).size(), 1u);
+
+  ASSERT_TRUE(WaitForEvents(cookie, "machine-a", "s-retention", 0,
+                            std::chrono::seconds(6)))
+      << ReadFileOrEmpty(log_path_);
+  ASSERT_TRUE(GetApi(cookie, "/api/events?q=stale", &response));
+  EXPECT_EQ(response.status, 200u);
+  EXPECT_TRUE(ParseArray(response.body).empty());
+
+  // Replaying a pruned sequence stays acknowledged and does not resurrect
+  // the event or double-count its usage.
+  ASSERT_TRUE(worker.Send(
+      MakeEventFrame("s-retention", 1, "usage", stale_usage)));
+  ASSERT_TRUE(worker.Recv(&frame));
+  EXPECT_EQ(StringField(ParseObject(frame), "type"), "cursor_ack");
+  EXPECT_EQ(IntField(ParseObject(frame), "acked_seq"), 1);
+  ASSERT_TRUE(GetApi(cookie, "/api/events?q=stale", &response));
+  EXPECT_TRUE(ParseArray(response.body).empty());
+
+  boost::json::object fresh_usage;
+  fresh_usage["total_tokens"] = 50;
+  fresh_usage["note"] = "fresh survivor";
+  ASSERT_TRUE(worker.Send(
+      MakeEventFrame("s-retention", 2, "usage", fresh_usage)));
+  ASSERT_TRUE(worker.Recv(&frame));
+  EXPECT_EQ(StringField(ParseObject(frame), "type"), "cursor_ack");
+  EXPECT_EQ(IntField(ParseObject(frame), "acked_seq"), 2);
+  boost::json::array fresh_events;
+  ASSERT_TRUE(WaitForEvents(cookie, "machine-a", "s-retention", 1,
+                            std::chrono::seconds(2), &fresh_events));
+  ASSERT_EQ(fresh_events.size(), 1u);
+  const boost::json::object fresh = fresh_events[0].as_object();
+  EXPECT_EQ(IntField(fresh, "seq"), 2);
+  const boost::json::object* fresh_payload = EventPayload(fresh);
+  ASSERT_NE(fresh_payload, nullptr);
+  EXPECT_EQ(StringFieldOrEmpty(*fresh_payload, "note"), "fresh survivor");
+  ASSERT_TRUE(GetApi(cookie, "/api/events?q=fresh", &response));
+  EXPECT_EQ(response.status, 200u);
+  const boost::json::array fresh_search = ParseArray(response.body);
+  ASSERT_EQ(fresh_search.size(), 1u);
+  EXPECT_EQ(IntField(fresh_search[0].as_object(), "seq"), 2);
+
+  boost::json::object budget_alert;
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [](const boost::json::object& alert) {
+        return HasStringField(alert, "type", "token_budget_exceeded") &&
+               HasStringField(alert, "state", "active") &&
+               HasStringField(alert, "session_id", "s-retention");
+      },
+      std::chrono::seconds(2), &budget_alert));
+  const boost::json::object budget_details =
+      ObjectField(budget_alert, "details");
+  EXPECT_EQ(IntField(budget_details, "token_budget_tokens"), 100);
+  EXPECT_EQ(IntField(budget_details, "reported_tokens"), 110);
+  EXPECT_EQ(IntField(budget_details, "event_tokens"), 50);
+  EXPECT_EQ(IntField(budget_details, "event_seq"), 2);
+  const std::int64_t alert_id = IntField(budget_alert, "id");
+  EXPECT_EQ(IntField(budget_alert, "trigger_count"), 1);
+
+  ASSERT_TRUE(WaitForEvents(cookie, "machine-a", "s-retention", 0,
+                            std::chrono::seconds(6)))
+      << ReadFileOrEmpty(log_path_);
+  for (const char* query : {"/api/events?q=stale", "/api/events?q=fresh"}) {
+    ASSERT_TRUE(GetApi(cookie, query, &response));
+    ASSERT_EQ(response.status, 200u);
+    EXPECT_TRUE(ParseArray(response.body).empty()) << query;
+  }
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [alert_id](const boost::json::object& alert) {
+        return IntField(alert, "id") == alert_id &&
+               HasStringField(alert, "state", "active");
+      },
+      std::chrono::seconds(2)));
+  boost::json::value sessions_value;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/sessions", &sessions_value));
+  ASSERT_TRUE(sessions_value.is_array());
+  bool found_session = false;
+  for (const boost::json::value& item : sessions_value.get_array()) {
+    if (!item.is_object()) {
+      continue;
+    }
+    const boost::json::object& session = item.as_object();
+    if (StringFieldOrEmpty(session, "machine_id") != "machine-a" ||
+        StringFieldOrEmpty(session, "session_id") != "s-retention") {
+      continue;
+    }
+    found_session = true;
+    EXPECT_EQ(StringField(session, "state"), "active");
+    EXPECT_EQ(IntField(session, "acked_seq"), 2);
+    EXPECT_GT(IntField(session, "last_event_ms"), 0);
+  }
+  EXPECT_TRUE(found_session);
+}
+
+TEST_F(HubBlackBoxTest, EventRetentionKeepsCheckpointsAndRunningTask) {
+  process_.Stop(false);
+  ResetHubStorage();
+  port_ = PickFreePort();
+  ASSERT_NE(port_, 0);
+  std::string error;
+  ASSERT_TRUE(StartHub(port_, &error, kWorkerTokenA,
+                       {"--event-retention-ms", "4000"}))
+      << error;
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  std::int64_t task_id = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Retention task", "demo", {}, {"src/**"},
+                         &task_id));
+  WsClient worker;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker, kWorkerTokenA, "machine-a"));
+  ASSERT_TRUE(ClaimAndStart(&worker, task_id, "handoff-s"));
+  std::string frame;
+  ASSERT_TRUE(worker.Send(MakeEventsWithNotes(
+      "handoff-s", {{1, "message", "checkpoint source"}})));
+  ASSERT_TRUE(worker.Recv(&frame));
+  EXPECT_EQ(IntField(ParseObject(frame), "acked_seq"), 1);
+
+  HttpResponse post_response;
+  bool post_ok = false;
+  std::thread export_thread([&]() {
+    post_ok = PostApi(cookie,
+                      "/api/tasks/" + std::to_string(task_id) +
+                          "/checkpoint",
+                      "{\"system_prompt\":\"keep\"}", &post_response);
+  });
+  std::string export_frame;
+  const bool got_export = worker.Recv(&export_frame);
+  std::string export_type;
+  std::string export_correlation;
+  std::size_t export_event_count = 0;
+  bool sent_export = false;
+  if (got_export) {
+    const boost::json::object export_request = ParseObject(export_frame);
+    export_type = StringFieldOrEmpty(export_request, "type");
+    export_correlation = StringFieldOrEmpty(export_request, "correlation_id");
+    const boost::json::value* events = export_request.if_contains("events");
+    if (events != nullptr && events->is_array()) {
+      export_event_count = events->get_array().size();
+    }
+    boost::json::object checkpoint;
+    checkpoint["version"] = 1;
+    checkpoint["task_id"] = task_id;
+    checkpoint["source_machine"] = "machine-a";
+    boost::json::array messages;
+    boost::json::object message;
+    message["role"] = "user";
+    message["content"] = "retained checkpoint";
+    messages.push_back(std::move(message));
+    checkpoint["messages"] = std::move(messages);
+    checkpoint["files_touched"] = boost::json::array{};
+    const std::string note = "retention checkpoint note";
+    checkpoint["dropped_fields_note"] = note;
+    sent_export = worker.Send(protocol::BuildCheckpointExported(
+        checkpoint, note, export_correlation));
+  } else {
+    worker.Close();
+  }
+  export_thread.join();
+  ASSERT_TRUE(got_export) << ReadFileOrEmpty(log_path_);
+  EXPECT_EQ(export_type, "checkpoint_export_request");
+  ASSERT_FALSE(export_correlation.empty());
+  EXPECT_EQ(export_event_count, 1u);
+  ASSERT_TRUE(sent_export);
+  ASSERT_TRUE(post_ok);
+  ASSERT_EQ(post_response.status, 200u) << post_response.body;
+  const boost::json::object checkpoint_json =
+      ObjectField(ParseObject(post_response.body), "checkpoint");
+  const std::int64_t checkpoint_id = IntField(checkpoint_json, "id");
+  ASSERT_GT(checkpoint_id, 0);
+
+  ASSERT_TRUE(WaitForEvents(cookie, "machine-a", "handoff-s", 0,
+                            std::chrono::seconds(10)))
+      << ReadFileOrEmpty(log_path_);
+  boost::json::value checkpoints_value;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/checkpoints", &checkpoints_value));
+  ASSERT_TRUE(checkpoints_value.is_array());
+  bool found_checkpoint = false;
+  for (const boost::json::value& item : checkpoints_value.get_array()) {
+    if (item.is_object() &&
+        IntField(item.as_object(), "id") == checkpoint_id) {
+      found_checkpoint = true;
+      EXPECT_EQ(IntField(item.as_object(), "task_id"), task_id);
+    }
+  }
+  EXPECT_TRUE(found_checkpoint);
+  boost::json::value tasks_value;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/tasks", &tasks_value));
+  ASSERT_TRUE(tasks_value.is_array());
+  bool found_task = false;
+  for (const boost::json::value& item : tasks_value.get_array()) {
+    if (item.is_object() && IntField(item.as_object(), "id") == task_id) {
+      found_task = true;
+      EXPECT_EQ(StringField(item.as_object(), "state"), "running");
+    }
+  }
+  EXPECT_TRUE(found_task);
+}
+
+TEST_F(HubBlackBoxTest, EventRetentionZeroDisablesPruning) {
+  process_.Stop(false);
+  ResetHubStorage();
+  port_ = PickFreePort();
+  ASSERT_NE(port_, 0);
+  std::string error;
+  ASSERT_TRUE(StartHub(port_, &error, kWorkerTokenA,
+                       {"--event-retention-ms", "0"}))
+      << error;
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  WsClient worker;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker, kWorkerTokenA, "machine-a"));
+  std::string frame;
+  ASSERT_TRUE(worker.Send(MakeEventsWithNotes(
+      "s-disabled", {{1, "tool_call", "disabled retention"}})));
+  ASSERT_TRUE(worker.Recv(&frame));
+  EXPECT_EQ(IntField(ParseObject(frame), "acked_seq"), 1);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+  HttpResponse response;
+  ASSERT_TRUE(GetApi(cookie,
+                     "/api/events?limit=500&machine_id=machine-a"
+                     "&session_id=s-disabled",
+                     &response));
+  ASSERT_EQ(response.status, 200u);
+  const boost::json::array events = ParseArray(response.body);
+  ASSERT_EQ(events.size(), 1u);
+  EXPECT_EQ(IntField(events[0].as_object(), "seq"), 1);
+  ASSERT_TRUE(GetApi(cookie, "/api/events?q=disabled", &response));
+  ASSERT_EQ(response.status, 200u);
+  EXPECT_EQ(ParseArray(response.body).size(), 1u);
 }
 
 TEST_F(HubBlackBoxTest, MachineRevocationDisconnectsAndPersists) {
@@ -4048,7 +4319,7 @@ TEST(HubProcessTest, RejectsUnsafeBindAddress) {
   std::filesystem::remove_all(temp_dir, ec);
 }
 
-TEST(HubProcessTest, RejectsInvalidAlertThresholdsAndShowsHelp) {
+TEST(HubProcessTest, RejectsInvalidLimitsAndShowsHelp) {
   ASSERT_FALSE(agent_hub::tests::g_hub_bin.empty())
       << "pass --hub-bin=PATH (done by CTest)";
   const std::string temp_dir = CreateTempDir();
@@ -4067,6 +4338,7 @@ TEST(HubProcessTest, RejectsInvalidAlertThresholdsAndShowsHelp) {
     EXPECT_NE(help.find("--session-stuck-ms"), std::string::npos);
     EXPECT_NE(help.find("--heartbeat-lost-ms"), std::string::npos);
     EXPECT_NE(help.find("--token-budget-tokens"), std::string::npos);
+    EXPECT_NE(help.find("--event-retention-ms"), std::string::npos);
   }
 
   struct Case {
@@ -4081,6 +4353,10 @@ TEST(HubProcessTest, RejectsInvalidAlertThresholdsAndShowsHelp) {
       {"--heartbeat-lost-ms", "86400001"},
       {"--token-budget-tokens", "0"},
       {"--token-budget-tokens", "1000000000001"},
+      {"--event-retention-ms", "-1"},
+      {"--event-retention-ms", "31536000001"},
+      {"--event-retention-ms", "abc"},
+      {"--event-retention-ms", "1.5"},
   };
   for (const Case& test_case : cases) {
     const std::string log_path = temp_dir + "/invalid.log";
@@ -4105,6 +4381,28 @@ TEST(HubProcessTest, RejectsInvalidAlertThresholdsAndShowsHelp) {
     ASSERT_TRUE(process.WaitForExit(std::chrono::seconds(5), &exit_code))
         << ReadFileOrEmpty(log_path);
     EXPECT_EQ(exit_code, 2) << test_case.flag << "=" << test_case.value;
+  }
+
+  const char* valid_retention_values[] = {"0", "31536000000"};
+  for (int i = 0; i < 2; ++i) {
+    const std::string suffix = std::to_string(i);
+    const std::uint16_t port = PickFreePort();
+    ASSERT_NE(port, 0);
+    const std::string log_path = temp_dir + "/live-" + suffix + ".log";
+    agent_hub::tests::ChildProcess process;
+    ASSERT_TRUE(process.Start(
+        {agent_hub::tests::g_hub_bin, "--bind", "127.0.0.1", "--port",
+         std::to_string(port), "--db", temp_dir + "/live-" + suffix +
+             ".sqlite3",
+         "--operator-token", kOperatorToken, "--worker-token",
+         std::string("machine-a=") + kWorkerTokenA, "--event-retention-ms",
+         valid_retention_values[i]},
+        log_path));
+    const bool healthy = WaitForHealth(port, std::chrono::seconds(5));
+    process.Stop(false);
+    EXPECT_TRUE(healthy) << "--event-retention-ms="
+                         << valid_retention_values[i] << "\n"
+                         << ReadFileOrEmpty(log_path);
   }
   std::error_code ec;
   std::filesystem::remove_all(temp_dir, ec);

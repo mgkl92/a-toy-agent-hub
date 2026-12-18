@@ -291,6 +291,10 @@ class Store {
                        ResultCompletion<GateDecisionResult> complete);
   void ExpireLedgerAsync(std::int64_t now_ms,
                          ResultCompletion<ExpireResult> complete);
+  // Deletes events whose hub-received time is older than retention_ms.
+  // retention_ms <= 0 disables pruning. Returns the number removed.
+  void PruneEventsAsync(std::int64_t now_ms, std::int64_t retention_ms,
+                        ResultCompletion<int> complete);
 
   // Loads a task's owning session events for a worker-side handoff export.
   void PrepareCheckpointExportAsync(

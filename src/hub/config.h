@@ -17,6 +17,10 @@ inline constexpr std::int64_t kDefaultSessionStuckMs = 5 * 60 * 1000;
 inline constexpr std::int64_t kDefaultHeartbeatLostMs = 15000;
 inline constexpr std::int64_t kDefaultTokenBudgetTokens = 1000000;
 inline constexpr std::int64_t kMaxTokenBudgetTokens = 1000000000000LL;
+inline constexpr std::int64_t kDefaultEventRetentionMs =
+    7LL * 24 * 60 * 60 * 1000;
+inline constexpr std::int64_t kMaxEventRetentionMs =
+    365LL * 24 * 60 * 60 * 1000;
 static_assert(kDefaultGateTtlMs == 300000,
               "--gate-ttl-ms usage text must match kDefaultGateTtlMs");
 static_assert(kDefaultSessionStuckMs == 300000,
@@ -25,6 +29,8 @@ static_assert(kDefaultHeartbeatLostMs == 15000,
               "--heartbeat-lost-ms usage text must match default");
 static_assert(kDefaultTokenBudgetTokens == 1000000,
               "--token-budget-tokens usage text must match default");
+static_assert(kDefaultEventRetentionMs == 604800000,
+              "--event-retention-ms usage text must match default");
 
 struct WorkerCredential {
   std::string machine_id;
@@ -46,6 +52,7 @@ struct HubConfig {
   std::int64_t session_stuck_ms = kDefaultSessionStuckMs;
   std::int64_t heartbeat_lost_ms = kDefaultHeartbeatLostMs;
   std::int64_t token_budget_tokens = kDefaultTokenBudgetTokens;
+  std::int64_t event_retention_ms = kDefaultEventRetentionMs;
   common::Sha256Digest operator_token_hash;
   std::vector<WorkerCredential> worker_credentials;
   std::vector<GitRepoConfig> git_repos;
