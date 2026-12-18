@@ -38,3 +38,29 @@ add_test(
     "--worker-bin=$<TARGET_FILE:agent_hub_worker>"
 )
 set_tests_properties(hub_blackbox PROPERTIES TIMEOUT 180)
+
+# The pi extension is TypeScript loaded directly by Node's built-in type
+# stripping when available; skip the test on hosts without that toolchain.
+find_program(AGENT_HUB_NODE_EXECUTABLE NAMES node)
+if(AGENT_HUB_NODE_EXECUTABLE)
+  execute_process(
+    COMMAND "${AGENT_HUB_NODE_EXECUTABLE}" -p
+            "process.features.typescript ? 'yes' : 'no'"
+    OUTPUT_VARIABLE AGENT_HUB_NODE_TS_SUPPORT
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE AGENT_HUB_NODE_TS_RESULT
+    ERROR_QUIET
+  )
+  if(AGENT_HUB_NODE_TS_RESULT EQUAL 0 AND
+     AGENT_HUB_NODE_TS_SUPPORT STREQUAL "yes")
+    add_test(
+      NAME pi_extension
+      COMMAND "${AGENT_HUB_NODE_EXECUTABLE}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/pi_extension_test.mjs"
+              "${PROJECT_SOURCE_DIR}/integrations/pi/agent-hub.ts"
+              "$<TARGET_FILE:agent_hub_hub>"
+              "$<TARGET_FILE:agent_hub_worker>"
+    )
+    set_tests_properties(pi_extension PROPERTIES TIMEOUT 30)
+  endif()
+endif()

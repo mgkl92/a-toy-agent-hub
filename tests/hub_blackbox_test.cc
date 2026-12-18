@@ -1776,6 +1776,75 @@ TEST_F(HubBlackBoxTest, WorkerRunSendsHeartbeatsAndEvents) {
   }
 }
 
+TEST_F(HubBlackBoxTest, WorkerIngestSessionMetadataUpdatesRuntimeAndLabel) {
+  ASSERT_TRUE(StartWorker("run"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+
+  HttpResponse response;
+  boost::json::object start_payload;
+  start_payload["runtime"] = "pi";
+  start_payload["label"] = "initial";
+  ASSERT_TRUE(PostWorkerEvent("pi-session", "session_start",
+                              boost::json::value(start_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+  boost::json::object rename_payload;
+  rename_payload["runtime"] = "pi";
+  rename_payload["label"] = "renamed";
+  ASSERT_TRUE(PostWorkerEvent("pi-session", "session_info_changed",
+                              boost::json::value(rename_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+  boost::json::array events;
+  ASSERT_TRUE(WaitForEvents(cookie, "machine-a", "pi-session", 2,
+                            std::chrono::seconds(10), &events))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  const auto find_session =
+      [](const boost::json::array& sessions, const std::string& machine_id,
+         const std::string& session_id) -> const boost::json::object* {
+    for (const boost::json::value& item : sessions) {
+      if (!item.is_object()) {
+        continue;
+      }
+      const boost::json::object& session = item.as_object();
+      if (StringFieldOrEmpty(session, "machine_id") == machine_id &&
+          StringFieldOrEmpty(session, "session_id") == session_id) {
+        return &session;
+      }
+    }
+    return nullptr;
+  };
+
+  ASSERT_TRUE(GetApi(cookie, "/api/sessions", &response));
+  ASSERT_EQ(response.status, 200u);
+  boost::json::array sessions = ParseArray(response.body);
+  const boost::json::object* session =
+      find_session(sessions, "machine-a", "pi-session");
+  ASSERT_NE(session, nullptr);
+  EXPECT_EQ(StringFieldOrEmpty(*session, "runtime"), "pi");
+  EXPECT_EQ(StringFieldOrEmpty(*session, "label"), "renamed");
+  EXPECT_EQ(StringFieldOrEmpty(*session, "working_dir"), "");
+
+  boost::json::object clear_payload;
+  clear_payload["label"] = "";
+  ASSERT_TRUE(PostWorkerEvent("pi-session", "session_info_changed",
+                              boost::json::value(clear_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+  ASSERT_TRUE(WaitForEvents(cookie, "machine-a", "pi-session", 3,
+                            std::chrono::seconds(10), &events))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(GetApi(cookie, "/api/sessions", &response));
+  ASSERT_EQ(response.status, 200u);
+  sessions = ParseArray(response.body);
+  session = find_session(sessions, "machine-a", "pi-session");
+  ASSERT_NE(session, nullptr);
+  EXPECT_EQ(StringFieldOrEmpty(*session, "runtime"), "pi");
+  EXPECT_EQ(StringFieldOrEmpty(*session, "label"), "");
+}
+
 TEST_F(HubBlackBoxTest, WorkerSpoolsOfflineReplaysAndPersistsAcrossRestart) {
   // Stop the fixture hub so the worker starts against an unreachable hub.
   process_.Stop(false);

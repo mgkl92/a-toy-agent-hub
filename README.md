@@ -76,6 +76,15 @@ Implemented and exercised by the black-box test suite:
   spools the event and returns `{ok, session_id, seq}`; authenticated
   `GET /healthz` reports local readiness. Non-loopback ingest bind addresses
   are rejected.
+- Pi extension (`integrations/pi/agent-hub.ts`) for the worker's loopback
+  endpoint: posts session lifecycle (`session_start`, `session_info_changed`,
+  `session_compact`, `agent_start`, `agent_settled`, `session_shutdown`), tool
+  (`tool_call`, `tool_result`) and `usage` events using a bounded asynchronous
+  queue. Configuration comes from `AGENT_HUB_INGEST_URL`,
+  `AGENT_HUB_INGEST_TOKEN` and optional `AGENT_HUB_SESSION_ID` (set by the
+  worker for launch-mode tasks); non-loopback URLs or a missing token disable
+  reporting without affecting pi, and the local JSONL transcript is never
+  touched.
 - Worker task execution loop (enabled by `--runtime-command` in `run` mode):
   polls the next eligible task with `task_claim`, advances it to `running`,
   acquires/renews/releases its path-scope leases, creates or reuses a per-task
@@ -121,9 +130,9 @@ Implemented and exercised by the black-box test suite:
   stored checkpoints emit a `checkpoint` WebUI notification in addition to
   appearing in `GET /api/checkpoints`.
 
-Next slices (tracked in the spec): pi hook, alerts, service packaging and CI
-matrix, attach mode and WebUI session browsing, and cross-platform repository
-hygiene (case-collision hook, LF/autocrlf enforcement).
+Next slices (tracked in the spec): alerts, service packaging and CI matrix,
+attach mode and WebUI session browsing, and cross-platform repository hygiene
+(case-collision hook, LF/autocrlf enforcement).
 
 ## Build and test
 
@@ -268,8 +277,58 @@ curl -X POST http://127.0.0.1:8788/events \
   -d '{"session_id":"session-1","event_type":"tool_call","payload":{"tool":"read"}}'
 ```
 
+## Pi extension
+
+Copy `integrations/pi/agent-hub.ts` to `~/.pi/agent/extensions/agent-hub.ts`
+(or a project's `.pi/extensions/`) and point it at a running worker:
+
+```bash
+export AGENT_HUB_INGEST_URL=http://127.0.0.1:8788
+export AGENT_HUB_INGEST_TOKEN=local-hook-secret
+pi
+```
+
+`AGENT_HUB_INGEST_URL` must be an `http://` loopback origin (`127.0.0.0/8`,
+`localhost` or `[::1]`) with no credentials, path, query or fragment; it
+defaults to `http://127.0.0.1:8788`. `AGENT_HUB_INGEST_TOKEN` is required and
+must match the worker's `--ingest-token`. When the token is missing, the URL
+is not a loopback origin, or `fetch` is unavailable, the extension disables
+reporting and shows one warning in the UI instead of affecting pi.
+
+When a worker launches pi as a task runtime, the worker already sets
+`AGENT_HUB_SESSION_ID` to the task's owning session, so all pi events attach to
+that task; export `AGENT_HUB_INGEST_URL` and `AGENT_HUB_INGEST_TOKEN` in the
+worker service environment to match the worker's `--ingest-bind`,
+`--ingest-port` and `--ingest-token` (otherwise the runtime inherits no token
+and the extension stays disabled). When pi is run manually without that
+override, events use `ctx.sessionManager.getSessionId()` and the local JSONL
+transcript is never read or modified.
+
+The extension reports `session_start` (runtime `pi`, reason, local session id,
+optional `label` from the pi session name and active provider/model),
+`session_info_changed` (`runtime` and `label`; an empty label clears it),
+`session_compact`, `agent_start`, `agent_settled`, `session_shutdown` (runtime
+and reason), `tool_call` (`tool` and sanitized `arguments`), `tool_result`
+(`tool`, text-only `content` with image placeholders, `is_error` and optional
+`duration_ms`) and `usage` events for assistant messages, nested tool-result
+usage and compaction (`runtime`, `kind`, provider/model/stop reason when known,
+input/output/cache/reasoning/total tokens, cost total and context
+tokens/window/percent). Lifecycle payloads omit `cwd` and session file names;
+the hub uses `runtime` and `label` to populate the session row. Tool arguments
+and tool result text are forwarded as runtime-provided sanitized, truncated
+text and may themselves contain absolute paths. Tool arguments are depth- and
+size-limited, tool result text is truncated at
+8 KiB, and the queue holds at most 128 events; delivery is serialized with a
+2 s per-request timeout, capped exponential retry backoff for clear
+pre-delivery connection failures and explicit 5xx/408/429 responses,
+drop-and-warn for permanent 4xx and ambiguous failures, and a 1.5 s flush
+during `session_shutdown`. Handlers never block the agent loop, the bearer
+token is only sent in the `Authorization` header and is never logged.
+
 ## Repository layout
 
+- `integrations/pi/` – pi extension that forwards session lifecycle, tool
+  and usage events to the worker loopback endpoint.
 - `src/common/` – logging, crypto helpers (SHA-256, RNG, constant-time
   compare), clock, path-glob validation/overlap, Boost exception
   termination hooks.

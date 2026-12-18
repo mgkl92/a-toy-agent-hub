@@ -224,6 +224,65 @@ bool CheckStep(int rc, int expected, ErrorCode* ec) {
   return false;
 }
 
+void ReadPayloadString(const boost::json::object& payload,
+                       std::string_view key, bool* has_value,
+                       std::string* out) {
+  const boost::json::value* value = payload.if_contains(key);
+  if (value != nullptr && value->is_string()) {
+    *has_value = true;
+    *out = std::string(value->as_string());
+  }
+}
+
+// Applies optional session metadata carried by session lifecycle events to
+// the session row created on first event. Empty labels clear the label; an
+// empty runtime is ignored.
+ErrorCode ApplySessionMetadata(sqlite3* db, const std::string& machine_id,
+                               const protocol::IncomingEvent& event) {
+  if (!event.payload.is_object()) {
+    return {};
+  }
+  const boost::json::object& payload = event.payload.as_object();
+  bool has_runtime = false;
+  bool has_label = false;
+  std::string runtime;
+  std::string label;
+  if (event.event_type == "session_start") {
+    ReadPayloadString(payload, "runtime", &has_runtime, &runtime);
+    ReadPayloadString(payload, "label", &has_label, &label);
+  } else if (event.event_type == "session_info_changed") {
+    ReadPayloadString(payload, "label", &has_label, &label);
+  } else {
+    return {};
+  }
+  const bool set_runtime = has_runtime && !runtime.empty();
+  if (!set_runtime && !has_label) {
+    return {};
+  }
+  ErrorCode ec;
+  SqliteStatement stmt = PrepareOn(
+      db,
+      "UPDATE sessions SET "
+      "runtime = CASE WHEN ?1 THEN ?2 ELSE runtime END, "
+      "label = CASE WHEN ?3 THEN ?4 ELSE label END "
+      "WHERE machine_id = ?5 AND session_id = ?6;",
+      &ec);
+  if (!stmt) {
+    return ec;
+  }
+  stmt.BindInt64(1, set_runtime ? 1 : 0);
+  stmt.BindText(2, set_runtime ? std::string_view(runtime)
+                              : std::string_view());
+  stmt.BindInt64(3, has_label ? 1 : 0);
+  stmt.BindText(4, has_label ? std::string_view(label) : std::string_view());
+  stmt.BindText(5, machine_id);
+  stmt.BindText(6, event.session_id);
+  if (!CheckStep(stmt.Step(), SQLITE_DONE, &ec)) {
+    return ec;
+  }
+  return {};
+}
+
 constexpr char kLeaseColumns[] =
     "id, repo, path_glob, holder_machine, holder_session, task_id, "
     "granted_at_ms, expires_at_ms, state";
@@ -1001,6 +1060,14 @@ void Store::RecordEventBatch(
 
       const bool inserted = sqlite3_changes(db) > 0;
       if (inserted) {
+        if (event.event_type == "session_start" ||
+            event.event_type == "session_info_changed") {
+          const ErrorCode metadata_ec =
+              ApplySessionMetadata(db, machine_id, event);
+          if (metadata_ec) {
+            return fail(metadata_ec);
+          }
+        }
         AcceptedEvent accepted;
         accepted.id = sqlite3_last_insert_rowid(db);
         accepted.session_id = event.session_id;
