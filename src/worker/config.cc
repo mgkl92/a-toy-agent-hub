@@ -2,6 +2,7 @@
 
 #include <charconv>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -9,6 +10,7 @@
 #include <boost/asio/ip/address.hpp>
 #include <boost/system/error_code.hpp>
 
+#include "common/strings.h"
 #include "common/version.h"
 
 #ifdef _WIN32
@@ -34,6 +36,18 @@ constexpr int kMaxRequestTimeoutMs = 60 * 60 * 1000;
 constexpr int kMaxTaskTimeoutMs = 24 * 60 * 60 * 1000;
 constexpr int kMinLeaseTtlMs = 1;
 constexpr int kMaxLeaseTtlMs = 24 * 60 * 60 * 1000;
+constexpr int kMinBranchReportMs = 50;
+constexpr int kMaxBranchReportMs = 60 * 60 * 1000;
+
+bool HasControlOrSpace(std::string_view text) {
+  for (const char c : text) {
+    const unsigned char byte = static_cast<unsigned char>(c);
+    if (byte <= 0x20 || byte == 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
 
 std::string DetectHostname() {
 #ifdef _WIN32
@@ -242,8 +256,9 @@ bool ParseWorkerArgs(int argc, char** argv, WorkerConfig* config, bool* help,
       }
       has_hub_url = true;
     } else if (argument == "--machine-id") {
-      if (value.empty()) {
-        *error = "--machine-id must not be empty";
+      if (!common::IsValidMachineId(value)) {
+        *error = "--machine-id must match [A-Za-z0-9._-]+ and not start "
+                 "with '.'";
         return false;
       }
       config->machine_id = std::string(value);
@@ -370,6 +385,32 @@ bool ParseWorkerArgs(int argc, char** argv, WorkerConfig* config, bool* help,
         *error = "invalid --task-timeout-ms: " + std::string(value);
         return false;
       }
+    } else if (argument == "--branch-report-ms") {
+      if (!ParseIntOption(value, kMinBranchReportMs, kMaxBranchReportMs,
+                          &config->branch_report_ms)) {
+        *error = "invalid --branch-report-ms: " + std::string(value);
+        return false;
+      }
+    } else if (argument == "--push-remote") {
+      if (value.empty() || HasControlOrSpace(value)) {
+        *error = "--push-remote must be a non-empty remote name";
+        return false;
+      }
+      config->push_remote = std::string(value);
+    } else if (argument == "--git-ssh-command") {
+      if (value.empty() ||
+          !std::filesystem::path(std::string(value)).is_absolute()) {
+        *error = "--git-ssh-command must be an absolute path";
+        return false;
+      }
+      config->git_ssh_command = std::string(value);
+    } else if (argument == "--git-ssh-key") {
+      if (value.empty() ||
+          !std::filesystem::path(std::string(value)).is_absolute()) {
+        *error = "--git-ssh-key must be an absolute path";
+        return false;
+      }
+      config->git_ssh_key = std::string(value);
     } else if (argument == "--protected-branch") {
       if (value.empty()) {
         *error = "--protected-branch must not be empty";
@@ -414,6 +455,14 @@ bool ParseWorkerArgs(int argc, char** argv, WorkerConfig* config, bool* help,
   }
   if (!config->runtime_args.empty() && config->runtime_command.empty()) {
     *error = "--runtime-arg requires --runtime-command";
+    return false;
+  }
+  if (config->git_ssh_command.empty() != config->git_ssh_key.empty()) {
+    *error = "--git-ssh-command and --git-ssh-key must be provided together";
+    return false;
+  }
+  if (!config->git_ssh_command.empty() && config->push_remote.empty()) {
+    *error = "--git-ssh-command requires --push-remote";
     return false;
   }
   if (config->command == "run" && ingest_token.empty()) {

@@ -768,7 +768,7 @@ void Store::SubmitSnapshot(
       std::move(complete));
 }
 
-void Store::Enqueue(DbOp op) {
+bool Store::Enqueue(DbOp op) {
   bool queued = false;
   {
     std::lock_guard<std::mutex> lock(queue_mutex_);
@@ -779,7 +779,7 @@ void Store::Enqueue(DbOp op) {
   }
   if (queued) {
     queue_cv_.notify_one();
-    return;
+    return true;
   }
   if (op.complete) {
     auto complete = std::move(op.complete);
@@ -788,6 +788,7 @@ void Store::Enqueue(DbOp op) {
           boost::system::errc::no_buffer_space));
     });
   }
+  return false;
 }
 
 void Store::DbWorkerLoop() {
@@ -1054,6 +1055,130 @@ void Store::RecordEventBatch(
     }
   };
   Enqueue(std::move(op));
+}
+
+bool Store::RecordGitAuditEventAsync(
+    std::string repo, std::int64_t seq, std::string event_type,
+    boost::json::value payload,
+    std::function<void(ErrorCode, GitAuditEventResult)> complete) {
+  const std::int64_t received_at_ms = common::NowMillis();
+  auto result = std::make_shared<GitAuditEventResult>();
+  DbOp op;
+  op.run = [repo = std::move(repo), seq, event_type = std::move(event_type),
+            payload = std::move(payload), received_at_ms,
+            result](sqlite3* db) mutable -> ErrorCode {
+    ErrorCode ec = ExecOn(db, "BEGIN IMMEDIATE;");
+    if (ec) {
+      return ec;
+    }
+    auto fail = [&](ErrorCode error) {
+      ExecOn(db, "ROLLBACK;");
+      result->inserted = false;
+      result->event = AcceptedEvent{};
+      return error;
+    };
+    const std::string machine_id(kGitHookSyntheticMachine);
+    {
+      SqliteStatement machine_stmt = PrepareOn(
+          db,
+          "INSERT OR IGNORE INTO machines (machine_id, display_name, os, arch, "
+          "worker_version, capabilities_json, token_hash, revoked, "
+          "first_seen_ms, last_seen_ms) VALUES (?, 'Hub git hooks', "
+          "'hub', '', '', '[]', '', 0, 0, 0);",
+          &ec);
+      if (!machine_stmt) {
+        return fail(ec);
+      }
+      machine_stmt.BindText(1, machine_id);
+      if (!CheckStep(machine_stmt.Step(), SQLITE_DONE, &ec)) {
+        return fail(ec);
+      }
+    }
+    const std::string session_id = "git:" + repo;
+    {
+      SqliteStatement session_stmt = PrepareOn(
+          db,
+          "INSERT INTO sessions (machine_id, session_id, runtime, label, "
+          "working_dir, state, last_event_ms, acked_seq) VALUES (?, ?, "
+          "'git', ?, '', '', NULL, 0) ON CONFLICT(machine_id, session_id) "
+          "DO NOTHING;",
+          &ec);
+      if (!session_stmt) {
+        return fail(ec);
+      }
+      session_stmt.BindText(1, machine_id);
+      session_stmt.BindText(2, session_id);
+      session_stmt.BindText(3, repo);
+      if (!CheckStep(session_stmt.Step(), SQLITE_DONE, &ec)) {
+        return fail(ec);
+      }
+    }
+    const std::string payload_json = protocol::SerializeJson(payload);
+    int insert_rc = SQLITE_OK;
+    {
+      SqliteStatement event_stmt = PrepareOn(
+          db,
+          "INSERT OR IGNORE INTO events (machine_id, session_id, seq, "
+          "event_type, payload_json, received_at_ms) "
+          "VALUES (?, ?, ?, ?, ?, ?);",
+          &ec);
+      if (!event_stmt) {
+        return fail(ec);
+      }
+      event_stmt.BindText(1, machine_id);
+      event_stmt.BindText(2, session_id);
+      event_stmt.BindInt64(3, seq);
+      event_stmt.BindText(4, event_type);
+      event_stmt.BindText(5, payload_json);
+      event_stmt.BindInt64(6, received_at_ms);
+      insert_rc = event_stmt.Step();
+      if (insert_rc != SQLITE_DONE) {
+        return fail(SqlError(insert_rc));
+      }
+    }
+    const bool inserted = sqlite3_changes(db) > 0;
+    if (inserted) {
+      AcceptedEvent accepted;
+      accepted.id = sqlite3_last_insert_rowid(db);
+      accepted.session_id = session_id;
+      accepted.seq = seq;
+      accepted.event_type = event_type;
+      accepted.payload = std::move(payload);
+      accepted.received_at_ms = received_at_ms;
+      result->inserted = true;
+      result->event = std::move(accepted);
+      SqliteStatement update_stmt = PrepareOn(
+          db,
+          "UPDATE sessions SET "
+          "last_event_ms = MAX(COALESCE(last_event_ms, 0), ?), "
+          "acked_seq = MAX(acked_seq, ?) "
+          "WHERE machine_id = ? AND session_id = ?;",
+          &ec);
+      if (!update_stmt) {
+        return fail(ec);
+      }
+      update_stmt.BindInt64(1, received_at_ms);
+      update_stmt.BindInt64(2, seq);
+      update_stmt.BindText(3, machine_id);
+      update_stmt.BindText(4, session_id);
+      if (!CheckStep(update_stmt.Step(), SQLITE_DONE, &ec)) {
+        return fail(ec);
+      }
+    }
+    ec = ExecOn(db, "COMMIT;");
+    if (ec) {
+      return fail(ec);
+    }
+    return {};
+  };
+  op.complete = [complete = std::move(complete), result](ErrorCode ec) mutable {
+    if (ec) {
+      complete(ec, GitAuditEventResult{});
+    } else {
+      complete(ec, std::move(*result));
+    }
+  };
+  return Enqueue(std::move(op));
 }
 
 void Store::SnapshotMachinesAsync(std::int64_t now_ms,

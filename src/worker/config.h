@@ -59,6 +59,14 @@ inline constexpr char kWorkerUsage[] =
     "(default: 10000)\n"
     "  --task-timeout-ms N      Runtime operation timeout; 0 disables "
     "(default: 300000)\n"
+    "  --branch-report-ms N     Interval for polling branch HEAD progress "
+    "(default: 2000)\n"
+    "  --push-remote NAME       Git remote used to push task branches; "
+    "enables automatic push\n"
+    "  --git-ssh-command PATH   Absolute ssh executable for git pushes "
+    "(requires --git-ssh-key)\n"
+    "  --git-ssh-key PATH       Deploy key file for git pushes "
+    "(requires --git-ssh-command)\n"
     "  --protected-branch NAME  Branch protected from pushes; repeatable "
     "(default: main, master)\n"
     "  --network-allowlist HOST Allowed network egress host; repeatable\n"
@@ -96,6 +104,10 @@ struct WorkerConfig {
   std::string worktree_root = "agent_worker_worktrees";
   std::map<std::string, std::string> repos;
   std::string git_command = "git";
+  std::string push_remote;
+  std::string git_ssh_command;
+  std::string git_ssh_key;
+  int branch_report_ms = 2000;
   std::vector<std::string> protected_branches = {"main", "master"};
   std::vector<std::string> network_allowlist;
   int task_poll_ms = 500;

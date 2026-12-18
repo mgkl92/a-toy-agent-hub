@@ -89,12 +89,27 @@ Implemented and exercised by the black-box test suite:
   variables, enforces `--task-timeout-ms`, kills process trees on timeout or
   cancellation, normalizes captured stdout/stderr to UTF-8, refuses shell
   argv operations unless the task declares the matching `shell:*` capability
-  and uses an explicit `-c`, `/c` or `-Command` argv form, and reports
-  lifecycle/output events through the spool.
+  and uses an explicit `-c`, `/c` or `-Command` argv form, polls the task
+  branch HEAD while the runtime runs and emits `branch_progress` events, and
+  reports lifecycle/output events through the spool. With `--push-remote`,
+  the worker pushes the task branch after a successful runtime and emits
+  `branch_pushed` (or `branch_push_failed`, failing the task); when
+  `--git-ssh-command` and `--git-ssh-key` are configured, pushes pass an
+  explicit `-c core.sshCommand=...` with `-o IdentitiesOnly=yes`.
+- Hub-hosted bare repositories via `--git-repo NAME=PATH` (repeatable): on
+  startup the hub installs a managed `pre-receive` hook that rejects pushes to
+  configured protected branches (default `main`, `master`, extendable with
+  `--protected-branch NAME`), refs outside `agent/<machine_id>-<task_id>`,
+  deletions and non-fast-forward updates. The hook appends JSON audit lines
+  which the hub ingests idempotently into the ledger as `git_push_accepted` /
+  `git_push_rejected` events under synthetic machine `hub-git` and session
+  `git:<repo>`, including parsed `machine_id` and `task_id` when the branch
+  matches the convention. Existing unmanaged hooks are never overwritten.
 
-Next slices (tracked in the spec): branch commit/push progress reporting, git
-hooks (forced-push and branch-name validation), checkpoint handoff, pi hook,
-alerts, service packaging and CI matrix.
+Next slices (tracked in the spec): checkpoint handoff, pi hook, alerts,
+service packaging and CI matrix, attach mode and WebUI session browsing, and
+cross-platform repository hygiene (case-collision hook, LF/autocrlf
+enforcement).
 
 ## Build and test
 
@@ -141,9 +156,11 @@ refused), `--port`, `--db`, `--operator-token` (required), `--worker-token
 MACHINE_ID=TOKEN` (repeatable, at least one required), `--tls-cert PATH` and
 `--tls-key PATH` (PEM certificate chain and private key; provide both or
 neither), `--gate-ttl-ms N` (undecided gate lifetime, default 300000,
-maximum 24 hours), `-h` / `--help`. With both TLS options the same listener
-serves HTTPS and WSS; without them it serves plain HTTP/WS for local
-development.
+maximum 24 hours), `--git-repo NAME=PATH` (bare repository whose managed
+`pre-receive` hook enforces push policy; repeatable), `--protected-branch
+NAME` (repeatable, defaults to `main` and `master`), `-h` / `--help`. With
+both TLS options the same listener serves HTTPS and WSS; without them it
+serves plain HTTP/WS for local development.
 
 The WebUI Activity panel accepts free-text search and machine/session/task
 filters backed by the hub's FTS index. The Machines panel can revoke a
@@ -196,6 +213,10 @@ repositories it may check out:
   --git-command git \
   --protected-branch main --protected-branch master \
   --network-allowlist api.example.com \
+  --push-remote origin \
+  --git-ssh-command C:/Windows/System32/OpenSSH/ssh.exe \
+  --git-ssh-key C:/keys/machine-a_deploy_key \
+  --branch-report-ms 2000 \
   --task-timeout-ms 300000 --lease-ttl-ms 30000
 ```
 
@@ -204,14 +225,25 @@ Task runtime argv templates expand `{task_id}`, `{repo}`, `{branch}`,
 `{machine_id}`; the child also receives matching `AGENT_HUB_*` environment
 variables and runs with the task worktree as its working directory. The
 worker renews path leases while worktree preparation, gate waits and runtime
-execution are in progress. Other options: `--repo NAME=PATH` (repeatable),
-`--runtime-arg VALUE` (repeatable), `--worktree-root PATH`, `--git-command
-PATH`, `--task-poll-ms N`, `--task-request-timeout-ms N`,
-`--protected-branch NAME` (repeatable), and `--network-allowlist HOST`
-(repeatable; exact host or `*.suffix` wildcard). Each configured `--repo`
-adds a `repo:<name>` token to the worker's hello capabilities for auto-claim
-eligibility. Shell argv operations also require the task to declare the
-matching `shell:*` capability and use an explicit command option.
+execution are in progress. While the runtime runs, the worker polls the task
+branch HEAD at `--branch-report-ms` and emits `branch_progress` events when
+it changes (and once at completion). With `--push-remote NAME`, a successful
+runtime is followed by a git push of the task branch and a `branch_pushed`
+event; a failed push emits `branch_push_failed` and fails the task with
+reason `push_failed`. `--git-ssh-command PATH` (must be absolute) and
+`--git-ssh-key PATH` (must be absolute) add an explicit `core.sshCommand`
+with the deploy key and `IdentitiesOnly=yes` to the push without using an
+agent or credential helper, and must be provided together with
+`--push-remote`. An SSH push remote is rejected unless both SSH flags are
+set; local/file remotes push without them. Other options:
+`--repo NAME=PATH` (repeatable), `--runtime-arg VALUE` (repeatable),
+`--worktree-root PATH`, `--git-command PATH`, `--task-poll-ms N`,
+`--task-request-timeout-ms N`, `--protected-branch NAME` (repeatable), and
+`--network-allowlist HOST` (repeatable; exact host or `*.suffix` wildcard).
+Each configured `--repo` adds a `repo:<name>` token to the worker's hello
+capabilities for auto-claim eligibility. Shell argv operations also require
+the task to declare the matching `shell:*` capability and use an explicit
+command option.
 
 Local hooks submit events to the loopback endpoint:
 
@@ -230,7 +262,8 @@ curl -X POST http://127.0.0.1:8788/events \
 - `src/protocol/` – shared protocol constants, JSON message parsing and
   frame builders.
 - `src/hub/` – hub executable, HTTP/WebSocket server, SQLite wrapper, ledger
-  store and the embedded WebUI assets (`src/hub/web/`).
+  store, managed git hooks/audit ingestion and the embedded WebUI assets
+  (`src/hub/web/`).
 - `src/worker/` – worker executable, outbound WebSocket client, heartbeat and
   reconnect manager, durable event spool, loopback ingestion endpoint, task
   execution loop, process executor, git worktree manager and gate policy.

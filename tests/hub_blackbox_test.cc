@@ -1009,6 +1009,27 @@ class HubBlackBoxTest : public ::testing::Test {
         log_path);
   }
 
+  bool InitBareRemoteWithSeed(const std::string& git_path,
+                              const std::string& repo_path,
+                              const std::string& bare_path) {
+    if (!InitGitRepo(git_path, repo_path)) {
+      return false;
+    }
+    const std::string log_path = temp_dir_ + "/git_fixture.log";
+    if (!RunProcessArgs(
+            {git_path, "init", "--bare", "--initial-branch=main", bare_path},
+            log_path)) {
+      return false;
+    }
+    if (!RunProcessArgs(
+            {git_path, "-C", repo_path, "remote", "add", "origin", bare_path},
+            log_path)) {
+      return false;
+    }
+    return RunProcessArgs(
+        {git_path, "-C", repo_path, "push", "-u", "origin", "main"}, log_path);
+  }
+
   void ResetHubStorage() {
     std::error_code ec;
     std::filesystem::remove(db_path_, ec);
@@ -3633,6 +3654,433 @@ TEST_F(HubBlackBoxTest, WorkerRequiresShellCapabilityForShellArgv) {
                    std::string::npos;
       },
       std::chrono::seconds(5)));
+}
+
+TEST_F(HubBlackBoxTest, WorkerReportsBranchProgressPushesAndAuditsAcceptedPush) {
+  const std::string git_path = FindExecutableOnPath("git");
+  ASSERT_FALSE(git_path.empty());
+  const std::string repo_path = temp_dir_ + "/repo";
+  const std::string bare_path = temp_dir_ + "/remote.git";
+  ASSERT_TRUE(InitBareRemoteWithSeed(git_path, repo_path, bare_path));
+  const std::string worktree_root = temp_dir_ + "/worktrees";
+  const std::string initial_log = temp_dir_ + "/initial_head.log";
+  ASSERT_TRUE(RunProcessArgs(
+      {git_path, "-C", repo_path, "rev-parse", "HEAD"}, initial_log));
+  const std::string initial_head = TrimWhitespace(ReadFileOrEmpty(initial_log));
+  ASSERT_FALSE(initial_head.empty());
+
+  process_.Stop(false);
+  std::string error;
+  ASSERT_TRUE(StartHub(port_, &error, kWorkerTokenA,
+                       {"--git-repo", "demo=" + bare_path}))
+      << error;
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+
+  ASSERT_TRUE(StartWorker(
+      "run", {"--runtime-command", git_path, "--runtime-arg", "commit",
+              "--runtime-arg", "--allow-empty", "--runtime-arg", "-m",
+              "--runtime-arg", "agent progress", "--worktree-root",
+              worktree_root, "--repo", "demo=" + repo_path, "--git-command",
+              git_path, "--push-remote", "origin", "--branch-report-ms", "100",
+              "--task-poll-ms", "50", "--task-request-timeout-ms", "3000",
+              "--lease-ttl-ms", "2000", "--task-timeout-ms", "8000"}))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  std::int64_t task_id = 0;
+  ASSERT_TRUE(
+      CreateTask(cookie, "Push progress", "demo", {}, {"src/**"}, &task_id));
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", task_id, "done",
+                               std::chrono::seconds(20)))
+      << ReadFileOrEmpty(worker_log_path_) << "\n"
+      << ReadFileOrEmpty(log_path_);
+  const std::string expected_branch =
+      "agent/machine-a-" + std::to_string(task_id);
+
+  boost::json::object progress_event;
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [task_id, expected_branch](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "branch_progress")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        if (payload == nullptr) {
+          return false;
+        }
+        const boost::json::value* id = payload->if_contains("task_id");
+        const boost::json::value* changed = payload->if_contains("changed");
+        return id != nullptr && id->is_int64() && id->get_int64() == task_id &&
+               HasStringField(*payload, "repo", "demo") &&
+               HasStringField(*payload, "branch", expected_branch) &&
+               changed != nullptr && changed->is_bool() &&
+               changed->get_bool();
+      },
+      std::chrono::seconds(10), &progress_event))
+      << ReadFileOrEmpty(worker_log_path_);
+  const boost::json::object* progress_payload = EventPayload(progress_event);
+  ASSERT_NE(progress_payload, nullptr);
+  const std::string head_commit =
+      StringFieldOrEmpty(*progress_payload, "head_commit");
+  ASSERT_FALSE(head_commit.empty());
+  EXPECT_NE(head_commit, initial_head);
+
+  boost::json::object pushed_event;
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [task_id, expected_branch, &head_commit](
+          const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "branch_pushed")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        if (payload == nullptr) {
+          return false;
+        }
+        const boost::json::value* id = payload->if_contains("task_id");
+        return id != nullptr && id->is_int64() && id->get_int64() == task_id &&
+               HasStringField(*payload, "repo", "demo") &&
+               HasStringField(*payload, "branch", expected_branch) &&
+               HasStringField(*payload, "remote", "origin") &&
+               HasStringField(*payload, "head_commit", head_commit);
+      },
+      std::chrono::seconds(10), &pushed_event))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "hub-git",
+      [task_id, expected_branch, &head_commit](
+          const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "git_push_accepted")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        if (payload == nullptr) {
+          return false;
+        }
+        const boost::json::value* id = payload->if_contains("task_id");
+        return id != nullptr && id->is_int64() && id->get_int64() == task_id &&
+               HasStringField(*payload, "repo", "demo") &&
+               HasStringField(*payload, "branch", expected_branch) &&
+               HasStringField(*payload, "ref",
+                              "refs/heads/" + expected_branch) &&
+               HasStringField(*payload, "machine_id", "machine-a") &&
+               HasStringField(*payload, "new_commit", head_commit) &&
+               HasStringField(*payload, "outcome", "accepted");
+      },
+      std::chrono::seconds(10)))
+      << ReadFileOrEmpty(log_path_);
+
+  const std::string verify_log = temp_dir_ + "/verify_head.log";
+  ASSERT_TRUE(RunProcessArgs(
+      {git_path, "--git-dir", bare_path, "rev-parse", "--verify",
+       "refs/heads/" + expected_branch},
+      verify_log));
+  EXPECT_EQ(TrimWhitespace(ReadFileOrEmpty(verify_log)), head_commit);
+}
+
+TEST_F(HubBlackBoxTest, HubGitHooksRejectProtectedInvalidAndForcedPushes) {
+  const std::string git_path = FindExecutableOnPath("git");
+  ASSERT_FALSE(git_path.empty());
+  const std::string repo_path = temp_dir_ + "/repo";
+  const std::string bare_path = temp_dir_ + "/remote.git";
+  ASSERT_TRUE(InitBareRemoteWithSeed(git_path, repo_path, bare_path));
+  const std::string initial_log = temp_dir_ + "/initial_head.log";
+  ASSERT_TRUE(RunProcessArgs(
+      {git_path, "-C", repo_path, "rev-parse", "HEAD"}, initial_log));
+  const std::string initial_head = TrimWhitespace(ReadFileOrEmpty(initial_log));
+  ASSERT_FALSE(initial_head.empty());
+
+  process_.Stop(false);
+  std::string error;
+  ASSERT_TRUE(StartHub(port_, &error, kWorkerTokenA,
+                       {"--git-repo", "demo=" + bare_path}))
+      << error;
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  const std::string git_log = temp_dir_ + "/git_push.log";
+
+  EXPECT_FALSE(RunProcessArgs(
+      {git_path, "-C", repo_path, "push", "origin",
+       "HEAD:refs/heads/feature/bad"},
+      git_log));
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "hub-git",
+      [](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "git_push_rejected")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        return payload != nullptr && HasStringField(*payload, "repo", "demo") &&
+               HasStringField(*payload, "ref", "refs/heads/feature/bad") &&
+               HasStringField(*payload, "reason", "branch_convention") &&
+               HasStringField(*payload, "outcome", "rejected");
+      },
+      std::chrono::seconds(10)))
+      << ReadFileOrEmpty(git_log) << "\n"
+      << ReadFileOrEmpty(log_path_);
+
+  ASSERT_TRUE(RunProcessArgs(
+      {git_path, "-C", repo_path, "checkout", "-b", "agent/machine-a-77"},
+      git_log));
+  ASSERT_TRUE(RunProcessArgs(
+      {git_path, "-C", repo_path, "commit", "--allow-empty", "-m",
+       "agent commit"},
+      git_log));
+  ASSERT_TRUE(RunProcessArgs(
+      {git_path, "-C", repo_path, "push", "origin", "agent/machine-a-77"},
+      git_log))
+      << ReadFileOrEmpty(git_log);
+  const std::string old_agent_log = temp_dir_ + "/old_agent_head.log";
+  ASSERT_TRUE(RunProcessArgs(
+      {git_path, "--git-dir", bare_path, "rev-parse", "--verify",
+       "refs/heads/agent/machine-a-77"},
+      old_agent_log));
+  const std::string old_agent_head =
+      TrimWhitespace(ReadFileOrEmpty(old_agent_log));
+  ASSERT_FALSE(old_agent_head.empty());
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "hub-git",
+      [](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "git_push_accepted")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        const boost::json::value* task_id =
+            payload != nullptr ? payload->if_contains("task_id") : nullptr;
+        return payload != nullptr && task_id != nullptr &&
+               task_id->is_int64() && task_id->get_int64() == 77 &&
+               HasStringField(*payload, "machine_id", "machine-a") &&
+               HasStringField(*payload, "branch", "agent/machine-a-77");
+      },
+      std::chrono::seconds(10)))
+      << ReadFileOrEmpty(log_path_);
+
+  ASSERT_TRUE(RunProcessArgs(
+      {git_path, "-C", repo_path, "checkout", "main"}, git_log));
+  ASSERT_TRUE(RunProcessArgs(
+      {git_path, "-C", repo_path, "commit", "--allow-empty", "-m",
+       "divergent commit"},
+      git_log));
+  EXPECT_FALSE(RunProcessArgs(
+      {git_path, "-C", repo_path, "push", "--force", "origin",
+       "HEAD:refs/heads/agent/machine-a-77"},
+      git_log));
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "hub-git",
+      [](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "git_push_rejected")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        return payload != nullptr &&
+               HasStringField(*payload, "ref",
+                              "refs/heads/agent/machine-a-77") &&
+               HasStringField(*payload, "reason", "non_fast_forward");
+      },
+      std::chrono::seconds(10)))
+      << ReadFileOrEmpty(git_log) << "\n"
+      << ReadFileOrEmpty(log_path_);
+  const std::string after_force_log = temp_dir_ + "/after_force.log";
+  ASSERT_TRUE(RunProcessArgs(
+      {git_path, "--git-dir", bare_path, "rev-parse", "--verify",
+       "refs/heads/agent/machine-a-77"},
+      after_force_log));
+  EXPECT_EQ(TrimWhitespace(ReadFileOrEmpty(after_force_log)), old_agent_head);
+
+  EXPECT_FALSE(RunProcessArgs(
+      {git_path, "-C", repo_path, "push", "origin", "main"}, git_log));
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "hub-git",
+      [](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "git_push_rejected")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        return payload != nullptr &&
+               HasStringField(*payload, "ref", "refs/heads/main") &&
+               HasStringField(*payload, "reason", "protected_branch");
+      },
+      std::chrono::seconds(10)))
+      << ReadFileOrEmpty(git_log) << "\n"
+      << ReadFileOrEmpty(log_path_);
+  const std::string main_log = temp_dir_ + "/main_head.log";
+  ASSERT_TRUE(RunProcessArgs(
+      {git_path, "--git-dir", bare_path, "rev-parse", "--verify",
+       "refs/heads/main"},
+      main_log));
+  EXPECT_EQ(TrimWhitespace(ReadFileOrEmpty(main_log)), initial_head);
+}
+
+TEST_F(HubBlackBoxTest, WorkerFailsTaskWhenBranchPushFails) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  const std::string git_path = FindExecutableOnPath("git");
+  ASSERT_FALSE(git_path.empty());
+  const std::string repo_path = temp_dir_ + "/repo";
+  ASSERT_TRUE(InitGitRepo(git_path, repo_path));
+  const std::string worktree_root = temp_dir_ + "/worktrees";
+
+  ASSERT_TRUE(StartWorker(
+      "run", {"--runtime-command", git_path, "--runtime-arg", "commit",
+              "--runtime-arg", "--allow-empty", "--runtime-arg", "-m",
+              "--runtime-arg", "agent progress", "--worktree-root",
+              worktree_root, "--repo", "demo=" + repo_path, "--git-command",
+              git_path, "--push-remote", "origin", "--task-poll-ms", "50",
+              "--task-request-timeout-ms", "3000", "--lease-ttl-ms", "2000",
+              "--task-timeout-ms", "8000"}))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  std::int64_t task_id = 0;
+  ASSERT_TRUE(
+      CreateTask(cookie, "Push fails", "demo", {}, {"src/**"}, &task_id));
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", task_id, "failed",
+                               std::chrono::seconds(20)))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [task_id](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "branch_push_failed")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        const boost::json::value* id =
+            payload != nullptr ? payload->if_contains("task_id") : nullptr;
+        return payload != nullptr && id != nullptr && id->is_int64() &&
+               id->get_int64() == task_id &&
+               HasStringField(*payload, "repo", "demo") &&
+               HasStringField(*payload, "remote", "origin") &&
+               !StringFieldOrEmpty(*payload, "error").empty();
+      },
+      std::chrono::seconds(10)))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [task_id](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "task_failed")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        const boost::json::value* id =
+            payload != nullptr ? payload->if_contains("task_id") : nullptr;
+        return payload != nullptr && id != nullptr && id->is_int64() &&
+               id->get_int64() == task_id &&
+               HasStringField(*payload, "reason", "push_failed");
+      },
+      std::chrono::seconds(10)))
+      << ReadFileOrEmpty(worker_log_path_);
+}
+
+TEST_F(HubBlackBoxTest, HubRefusesUnmanagedGitHookAndNonBareRepo) {
+  const std::string git_path = FindExecutableOnPath("git");
+  ASSERT_FALSE(git_path.empty());
+  const std::string repo_path = temp_dir_ + "/repo";
+  const std::string bare_path = temp_dir_ + "/remote.git";
+  ASSERT_TRUE(InitGitRepo(git_path, repo_path));
+  const std::string git_log = temp_dir_ + "/git_init.log";
+  ASSERT_TRUE(RunProcessArgs(
+      {git_path, "init", "--bare", "--initial-branch=main", bare_path},
+      git_log));
+
+  std::error_code ec;
+  std::filesystem::create_directories(bare_path + "/hooks", ec);
+  ASSERT_FALSE(ec);
+  {
+    std::ofstream hook(bare_path + "/hooks/pre-receive");
+    ASSERT_TRUE(hook.good());
+    hook << "#!/bin/sh\nexit 0\n";
+  }
+
+  const std::string hub_log = temp_dir_ + "/hook_hub.log";
+  ChildProcess hub;
+  ASSERT_TRUE(hub.Start(
+      {agent_hub::tests::g_hub_bin, "--bind", "127.0.0.1", "--port",
+       std::to_string(PickFreePort()), "--db", temp_dir_ + "/hook_hub.sqlite3",
+       "--operator-token", kOperatorToken, "--worker-token",
+       std::string("machine-a=") + kWorkerTokenA, "--git-repo",
+       "demo=" + bare_path},
+      hub_log));
+  int exit_code = 0;
+  ASSERT_TRUE(hub.WaitForExit(std::chrono::seconds(10), &exit_code))
+      << ReadFileOrEmpty(hub_log);
+  EXPECT_NE(exit_code, 0);
+  EXPECT_NE(ReadFileOrEmpty(hub_log).find("unmanaged pre-receive hook"),
+            std::string::npos);
+
+  const std::string non_bare_log = temp_dir_ + "/non_bare_hub.log";
+  ChildProcess non_bare_hub;
+  ASSERT_TRUE(non_bare_hub.Start(
+      {agent_hub::tests::g_hub_bin, "--bind", "127.0.0.1", "--port",
+       std::to_string(PickFreePort()), "--db",
+       temp_dir_ + "/non_bare_hub.sqlite3", "--operator-token", kOperatorToken,
+       "--worker-token", std::string("machine-a=") + kWorkerTokenA,
+       "--git-repo", "demo=" + repo_path},
+      non_bare_log));
+  exit_code = 0;
+  ASSERT_TRUE(non_bare_hub.WaitForExit(std::chrono::seconds(10), &exit_code))
+      << ReadFileOrEmpty(non_bare_log);
+  EXPECT_NE(exit_code, 0);
+  EXPECT_NE(ReadFileOrEmpty(non_bare_log).find("not a bare repository"),
+            std::string::npos);
+}
+
+TEST_F(HubBlackBoxTest, WorkerRejectsSshPushRemoteWithoutDeployKey) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  const std::string git_path = FindExecutableOnPath("git");
+  ASSERT_FALSE(git_path.empty());
+  const std::string repo_path = temp_dir_ + "/repo";
+  ASSERT_TRUE(InitGitRepo(git_path, repo_path));
+  const std::string git_log = temp_dir_ + "/git_remote.log";
+  ASSERT_TRUE(RunProcessArgs(
+      {git_path, "-C", repo_path, "remote", "add", "origin",
+       "git@example.invalid:demo.git"},
+      git_log));
+  const std::string worktree_root = temp_dir_ + "/worktrees";
+
+  ASSERT_TRUE(StartWorker(
+      "run", {"--runtime-command", git_path, "--runtime-arg", "commit",
+              "--runtime-arg", "--allow-empty", "--runtime-arg", "-m",
+              "--runtime-arg", "agent progress", "--worktree-root",
+              worktree_root, "--repo", "demo=" + repo_path, "--git-command",
+              git_path, "--push-remote", "origin", "--task-poll-ms", "50",
+              "--task-request-timeout-ms", "3000", "--lease-ttl-ms", "2000",
+              "--task-timeout-ms", "8000"}))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  std::int64_t task_id = 0;
+  ASSERT_TRUE(
+      CreateTask(cookie, "SSH push rejected", "demo", {}, {"src/**"},
+                 &task_id));
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", task_id, "failed",
+                               std::chrono::seconds(20)))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [task_id](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "branch_push_failed")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        const boost::json::value* id =
+            payload != nullptr ? payload->if_contains("task_id") : nullptr;
+        return payload != nullptr && id != nullptr && id->is_int64() &&
+               id->get_int64() == task_id &&
+               StringFieldOrEmpty(*payload, "error")
+                       .find("ssh push remote requires") !=
+                   std::string::npos;
+      },
+      std::chrono::seconds(10)))
+      << ReadFileOrEmpty(worker_log_path_);
 }
 
 }  // namespace

@@ -13,6 +13,7 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/use_awaitable.hpp>
 
+#include "common/strings.h"
 #include "worker/process_executor.h"
 
 namespace agent_hub::worker {
@@ -74,10 +75,39 @@ std::string SummarizeError(const GitResult& result) {
   return "exit_code=" + std::to_string(result.exit_code);
 }
 
-boost::asio::awaitable<GitResult> RunGit(ProcessExecutor* executor,
-                                         const std::string& git_command,
-                                         const std::string& directory,
-                                         std::vector<std::string> args) {
+bool LooksLikeSshRemoteUrl(std::string_view url) {
+  if (url.starts_with("ssh://")) {
+    return true;
+  }
+  if (url.starts_with("file://") || url.starts_with("/") ||
+      url.starts_with("./") || url.starts_with("../") ||
+      url.starts_with(".\\") || url.starts_with("..\\") ||
+      url.starts_with("\\\\")) {
+    return false;
+  }
+  if (url.size() >= 3 &&
+      std::isalpha(static_cast<unsigned char>(url[0])) != 0 &&
+      url[1] == ':' && (url[2] == '/' || url[2] == '\\')) {
+    return false;
+  }
+  const std::size_t colon = url.find(':');
+  const std::size_t slash = url.find_first_of("/\\");
+  return colon != std::string_view::npos &&
+         (slash == std::string_view::npos || colon < slash);
+}
+
+std::string BuildSshCommand(const std::string& ssh_command,
+                            const std::string& ssh_key) {
+  return common::SingleQuoteShell(ssh_command) + " -i " +
+         common::SingleQuoteShell(ssh_key) + " -o IdentitiesOnly=yes";
+}
+
+boost::asio::awaitable<GitResult> RunGit(
+    ProcessExecutor* executor, const std::string& git_command,
+    const std::string& directory, std::vector<std::string> args,
+    int timeout_ms = 60000,
+    std::shared_ptr<OperationControl> control = nullptr,
+    bool optional_locks = false) {
   Operation operation;
   operation.argv.push_back(git_command);
   operation.argv.push_back("-C");
@@ -86,8 +116,13 @@ boost::asio::awaitable<GitResult> RunGit(ProcessExecutor* executor,
     operation.argv.push_back(std::move(arg));
   }
   operation.env_overrides["GIT_TERMINAL_PROMPT"] = "0";
-  operation.timeout_ms = 60000;
-  auto control = std::make_shared<OperationControl>();
+  if (optional_locks) {
+    operation.env_overrides["GIT_OPTIONAL_LOCKS"] = "0";
+  }
+  operation.timeout_ms = timeout_ms;
+  if (control == nullptr) {
+    control = std::make_shared<OperationControl>();
+  }
   auto result = co_await executor->Run(std::move(operation), control);
   GitResult git;
   git.launched = result.launched;
@@ -194,6 +229,81 @@ boost::asio::awaitable<WorktreeResult> PrepareTaskWorktree(
     co_return result;
   }
   result.head_commit = Trim(head_result.output);
+  result.ok = true;
+  co_return result;
+}
+
+boost::asio::awaitable<HeadResult> ReadWorktreeHead(
+    ProcessExecutor* executor, const std::string& git_command,
+    const std::string& worktree_path,
+    std::shared_ptr<OperationControl> control) {
+  HeadResult result;
+  auto head = co_await RunGit(executor, git_command, worktree_path,
+                              {"rev-parse", "HEAD"}, 5000,
+                              std::move(control), true);
+  if (!head.launched || head.exit_code != 0) {
+    result.error = "failed to read worktree head: " + SummarizeError(head);
+    co_return result;
+  }
+  result.head_commit = Trim(head.output);
+  if (result.head_commit.empty()) {
+    result.error = "worktree head is empty";
+    co_return result;
+  }
+  result.ok = true;
+  co_return result;
+}
+
+boost::asio::awaitable<PushResult> PushTaskBranch(
+    ProcessExecutor* executor, const PushRequest& request,
+    std::shared_ptr<OperationControl> control) {
+  PushResult result;
+  if (request.remote.empty()) {
+    result.error = "push remote is not configured";
+    co_return result;
+  }
+  if (control == nullptr) {
+    control = std::make_shared<OperationControl>();
+  }
+  auto remote_url = co_await RunGit(
+      executor, request.git_command, request.worktree_path,
+      {"remote", "get-url", request.remote}, 5000, control, true);
+  if (!remote_url.launched || remote_url.exit_code != 0) {
+    result.error =
+        "failed to resolve push remote: " + SummarizeError(remote_url);
+    co_return result;
+  }
+  if (request.ssh_command.empty() &&
+      LooksLikeSshRemoteUrl(Trim(remote_url.output))) {
+    result.error =
+        "ssh push remote requires --git-ssh-command and --git-ssh-key";
+    co_return result;
+  }
+  auto head = co_await ReadWorktreeHead(executor, request.git_command,
+                                        request.worktree_path, control);
+  if (!head.ok) {
+    result.error = head.error;
+    co_return result;
+  }
+  result.head_commit = head.head_commit;
+
+  std::vector<std::string> args;
+  if (!request.ssh_command.empty()) {
+    args.push_back("-c");
+    args.push_back("core.sshCommand=" +
+                   BuildSshCommand(request.ssh_command, request.ssh_key));
+  }
+  args.push_back("push");
+  args.push_back(request.remote);
+  args.push_back("refs/heads/" + request.branch + ":refs/heads/" +
+                 request.branch);
+  auto pushed = co_await RunGit(executor, request.git_command,
+                                request.worktree_path, std::move(args),
+                                60000, control);
+  if (!pushed.launched || pushed.exit_code != 0) {
+    result.error = "git push failed: " + SummarizeError(pushed);
+    co_return result;
+  }
   result.ok = true;
   co_return result;
 }

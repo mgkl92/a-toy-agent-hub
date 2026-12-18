@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -25,6 +26,8 @@
 #include "protocol/messages.h"
 
 namespace agent_hub::hub {
+
+inline constexpr std::string_view kGitHookSyntheticMachine = "hub-git";
 
 struct CursorAck {
   std::string session_id;
@@ -43,6 +46,11 @@ struct AcceptedEvent {
 struct EventBatchResult {
   std::vector<CursorAck> acks;
   std::vector<AcceptedEvent> accepted;
+};
+
+struct GitAuditEventResult {
+  bool inserted = false;
+  AcceptedEvent event;
 };
 
 struct TaskRecord {
@@ -181,6 +189,15 @@ class Store {
       std::function<void(boost::system::error_code, EventBatchResult)>
           complete);
 
+  // Records a hub git-hook audit event under the synthetic machine "hub-git"
+  // and session "git:<repo>". The line number is the idempotency key so a
+  // restarted hub can rescan the audit file without duplicating events.
+  bool RecordGitAuditEventAsync(
+      std::string repo, std::int64_t seq, std::string event_type,
+      boost::json::value payload,
+      std::function<void(boost::system::error_code, GitAuditEventResult)>
+          complete);
+
   // Coordination mutations. All transitions run as single-writer SQLite
   // transactions and report stable error codes on business-rule failures.
   void CreateTaskAsync(NewTask task, ResultCompletion<TaskRecord> complete);
@@ -249,7 +266,7 @@ class Store {
 
   // Queues database work; reports backpressure through the completion
   // callback when the bounded queue is full or the store is shutting down.
-  void Enqueue(DbOp op);
+  bool Enqueue(DbOp op);
   void DbWorkerLoop();
   bool Migrate(std::string* error);
 

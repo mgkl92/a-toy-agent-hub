@@ -116,6 +116,13 @@ void TaskRunner::Stop() {
   AbortActive("connection_closed");
   if (active_task_ != nullptr) {
     active_task_->renew_timer.cancel();
+    active_task_->branch_timer.cancel();
+    if (active_task_->branch_operation != nullptr) {
+      active_task_->branch_operation->Cancel();
+    }
+    if (active_task_->operation_control != nullptr) {
+      active_task_->operation_control->Cancel();
+    }
   }
 }
 
@@ -130,6 +137,10 @@ void TaskRunner::AbortActive(const std::string& reason) {
   if (active_task_->operation_control != nullptr) {
     active_task_->operation_control->Cancel();
   }
+  if (active_task_->branch_operation != nullptr) {
+    active_task_->branch_operation->Cancel();
+  }
+  active_task_->branch_timer.cancel();
   if (active_task_->gate_wait != nullptr) {
     active_task_->gate_wait->timer.cancel();
   }
@@ -441,12 +452,26 @@ TaskRunner::RunTaskStages(std::shared_ptr<ActiveTask> active,
     co_return ExecutionOutcome{ExecutionOutcome::Kind::kFailed,
                                "worktree_failed"};
   }
+  active->repo = task.repo;
+  active->branch = task.branch;
+  active->worktree_path = worktree.path;
+  active->last_reported_commit = worktree.head_commit;
+  active->worktree_prepared = true;
   json::object ready;
   ready["task_id"] = task.id;
   ready["path"] = worktree.path;
   ready["branch"] = task.branch;
   ready["head_commit"] = worktree.head_commit;
   EmitEvent(session_id, "worktree_ready", std::move(ready));
+  {
+    auto self = shared_from_this();
+    asio::co_spawn(
+        executor_,
+        [self, active]() -> asio::awaitable<void> {
+          co_await self->BranchProgressLoop(active);
+        },
+        asio::detached);
+  }
   if (active->abort_requested) {
     co_return ExecutionOutcome{
         ExecutionOutcome::Kind::kFailed,
@@ -589,6 +614,7 @@ TaskRunner::RunTaskStages(std::shared_ptr<ActiveTask> active,
   started["argv"] = std::move(started_argv);
   started["working_directory"] = operation.working_directory;
   started["timeout_ms"] = config_->task_timeout_ms;
+  active->runtime_started = true;
   EmitEvent(session_id, "runtime_started", std::move(started));
   OperationResult result =
       co_await process_executor_.Run(std::move(operation), control);
@@ -716,6 +742,73 @@ boost::asio::awaitable<void> TaskRunner::LeaseRenewLoop(
   }
 }
 
+boost::asio::awaitable<void> TaskRunner::BranchProgressLoop(
+    std::shared_ptr<ActiveTask> active) {
+  const int interval_ms = std::max(50, config_->branch_report_ms);
+  while (!stopped_ && !active->done && !active->abort_requested) {
+    active->branch_timer.expires_after(std::chrono::milliseconds(interval_ms));
+    auto [ec] = co_await active->branch_timer.async_wait(
+        asio::as_tuple(asio::use_awaitable));
+    if (ec || stopped_ || active->done || active->abort_requested) {
+      co_return;
+    }
+    co_await ReportBranchProgress(active, false);
+  }
+}
+
+boost::asio::awaitable<void> TaskRunner::ReportBranchProgress(
+    std::shared_ptr<ActiveTask> active, bool final_report) {
+  if (stopped_ || active->worktree_path.empty()) {
+    co_return;
+  }
+  if (active->done && !final_report) {
+    co_return;
+  }
+  auto control = std::make_shared<OperationControl>();
+  active->branch_operation = control;
+  if (!final_report && (active->abort_requested || stopped_)) {
+    control->Cancel();
+  }
+  auto head = co_await ReadWorktreeHead(
+      &process_executor_, config_->git_command, active->worktree_path,
+      control);
+  if (active->branch_operation == control) {
+    active->branch_operation.reset();
+  }
+  std::string observed_head;
+  if (head.ok) {
+    observed_head = head.head_commit;
+  } else if (final_report && !active->last_reported_commit.empty()) {
+    LOG(WARNING) << "failed to read final branch head, reporting last "
+                    "observed commit: "
+                 << head.error;
+    observed_head = active->last_reported_commit;
+  } else {
+    if (!stopped_ && !active->done) {
+      LOG(WARNING) << "failed to read branch progress: " << head.error;
+    }
+    co_return;
+  }
+  if (active->done && !final_report) {
+    co_return;
+  }
+  const std::string previous = active->last_reported_commit;
+  const bool changed = observed_head != previous;
+  if (!changed && !final_report) {
+    co_return;
+  }
+  active->last_reported_commit = observed_head;
+  json::object progress;
+  progress["task_id"] = active->task_id;
+  progress["repo"] = active->repo;
+  progress["branch"] = active->branch;
+  progress["head_commit"] = observed_head;
+  progress["previous_head"] = previous;
+  progress["phase"] = final_report ? "completed" : "observed";
+  progress["changed"] = changed;
+  EmitEvent(active->session_id, "branch_progress", std::move(progress));
+}
+
 boost::asio::awaitable<void> TaskRunner::ReleaseLeases(
     std::shared_ptr<ActiveTask> active) {
   std::vector<std::int64_t> lease_ids;
@@ -764,6 +857,11 @@ boost::asio::awaitable<void> TaskRunner::ExecuteTask(
 
   active->done = true;
   active->renew_timer.cancel();
+  active->branch_timer.cancel();
+  if (active->branch_operation != nullptr) {
+    active->branch_operation->Cancel();
+    active->branch_operation.reset();
+  }
   if (active->gate_wait != nullptr) {
     active->gate_wait->timer.cancel();
     active->gate_wait.reset();
@@ -771,6 +869,54 @@ boost::asio::awaitable<void> TaskRunner::ExecuteTask(
   if (active->operation_control != nullptr) {
     active->operation_control->Cancel();
     active->operation_control.reset();
+  }
+  if (!stopped_ && active->worktree_prepared && active->runtime_started) {
+    co_await ReportBranchProgress(active, true);
+  }
+  if (!stopped_ && outcome.kind == ExecutionOutcome::Kind::kCompleted &&
+      active->worktree_prepared && !config_->push_remote.empty()) {
+    PushRequest push_request;
+    push_request.git_command = config_->git_command;
+    push_request.worktree_path = active->worktree_path;
+    push_request.remote = config_->push_remote;
+    push_request.branch = active->branch;
+    push_request.ssh_command = config_->git_ssh_command;
+    push_request.ssh_key = config_->git_ssh_key;
+    auto push_control = std::make_shared<OperationControl>();
+    active->operation_control = push_control;
+    auto pushed =
+        co_await PushTaskBranch(&process_executor_, push_request, push_control);
+    if (active->operation_control == push_control) {
+      active->operation_control.reset();
+    }
+    if (!stopped_) {
+      if (pushed.ok) {
+        active->last_reported_commit = pushed.head_commit;
+        json::object pushed_event;
+        pushed_event["task_id"] = task.id;
+        pushed_event["repo"] = active->repo;
+        pushed_event["branch"] = active->branch;
+        pushed_event["remote"] = config_->push_remote;
+        pushed_event["head_commit"] = pushed.head_commit;
+        EmitEvent(session_id, "branch_pushed", std::move(pushed_event));
+      } else {
+        const bool aborted =
+            active->abort_requested || push_control->cancelled();
+        json::object failed_push;
+        failed_push["task_id"] = task.id;
+        failed_push["repo"] = active->repo;
+        failed_push["branch"] = active->branch;
+        failed_push["remote"] = config_->push_remote;
+        failed_push["head_commit"] = pushed.head_commit;
+        failed_push["error"] = pushed.error;
+        EmitEvent(session_id, "branch_push_failed", std::move(failed_push));
+        outcome.kind = ExecutionOutcome::Kind::kFailed;
+        outcome.reason =
+            aborted ? (active->abort_reason.empty() ? "operation_cancelled"
+                                                    : active->abort_reason)
+                    : "push_failed";
+      }
+    }
   }
   if (!stopped_) {
     if (outcome.kind != ExecutionOutcome::Kind::kHubTerminal &&
@@ -785,6 +931,9 @@ boost::asio::awaitable<void> TaskRunner::ExecuteTask(
             json::object completed;
             completed["task_id"] = task.id;
             completed["branch"] = task.branch;
+            if (!active->last_reported_commit.empty()) {
+              completed["head_commit"] = active->last_reported_commit;
+            }
             EmitEvent(session_id, "task_completed", std::move(completed));
           } else {
             json::object failed;
@@ -802,6 +951,10 @@ boost::asio::awaitable<void> TaskRunner::ExecuteTask(
             json::object failed_event;
             failed_event["task_id"] = task.id;
             failed_event["reason"] = outcome.reason;
+            failed_event["branch"] = task.branch;
+            if (!active->last_reported_commit.empty()) {
+              failed_event["head_commit"] = active->last_reported_commit;
+            }
             EmitEvent(session_id, "task_failed", std::move(failed_event));
           } else {
             json::object failed;

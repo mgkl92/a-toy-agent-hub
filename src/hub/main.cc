@@ -1,3 +1,4 @@
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <csignal>
@@ -21,8 +22,10 @@
 
 #include "common/crypto.h"
 #include "common/logging.h"
+#include "common/strings.h"
 #include "common/version.h"
 #include "hub/config.h"
+#include "hub/git_hooks.h"
 #include "hub/http_server.h"
 #include "hub/store.h"
 
@@ -49,7 +52,45 @@ constexpr char kUsage[] =
     "(requires --tls-cert)\n"
     "  --gate-ttl-ms N          Undecided gate TTL in milliseconds "
     "(default: 300000, max: 86400000)\n"
+    "  --git-repo NAME=PATH     Bare git repository hosted by the hub; "
+    "repeatable\n"
+    "  --protected-branch NAME  Branch protected from pushes; repeatable "
+    "(default: main, master)\n"
     "  -h, --help               Show this help\n";
+
+bool IsValidRepoName(std::string_view value) {
+  if (value.empty()) {
+    return false;
+  }
+  for (const char c : value) {
+    const unsigned char byte = static_cast<unsigned char>(c);
+    if (!((byte >= 'a' && byte <= 'z') ||
+          (byte >= 'A' && byte <= 'Z') ||
+          (byte >= '0' && byte <= '9') || c == '.' || c == '_' ||
+          c == '-')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsValidProtectedBranch(std::string_view value) {
+  if (value.empty() || value.front() == '/' || value.back() == '/' ||
+      value.find("..") != std::string_view::npos ||
+      value.find("//") != std::string_view::npos) {
+    return false;
+  }
+  for (const char c : value) {
+    const unsigned char byte = static_cast<unsigned char>(c);
+    if (!((byte >= 'a' && byte <= 'z') ||
+          (byte >= 'A' && byte <= 'Z') ||
+          (byte >= '0' && byte <= '9') || c == '.' || c == '_' ||
+          c == '-' || c == '/')) {
+      return false;
+    }
+  }
+  return true;
+}
 
 bool ParseArgs(int argc, char** argv, HubConfig* config, bool* help,
                std::string* error) {
@@ -88,8 +129,14 @@ bool ParseArgs(int argc, char** argv, HubConfig* config, bool* help,
         *error = "--worker-token expects MACHINE_ID=TOKEN";
         return false;
       }
+      const std::string_view machine_id = value.substr(0, equals);
+      if (!common::IsValidMachineId(machine_id)) {
+        *error = "--worker-token machine id must match [A-Za-z0-9._-]+ and "
+                 "not start with '.'";
+        return false;
+      }
       WorkerCredential credential;
-      credential.machine_id = std::string(value.substr(0, equals));
+      credential.machine_id = std::string(machine_id);
       credential.token_hash =
           common::Sha256Digest::Compute(value.substr(equals + 1));
       config->worker_credentials.push_back(std::move(credential));
@@ -115,6 +162,34 @@ bool ParseArgs(int argc, char** argv, HubConfig* config, bool* help,
         return false;
       }
       config->gate_ttl_ms = ttl_ms;
+    } else if (argument == "--git-repo") {
+      const std::size_t equals = value.find('=');
+      if (equals == std::string_view::npos || equals == 0 ||
+          equals + 1 >= value.size()) {
+        *error = "--git-repo expects NAME=PATH";
+        return false;
+      }
+      const std::string_view name = value.substr(0, equals);
+      if (!IsValidRepoName(name)) {
+        *error = "invalid git repo name: " + std::string(name);
+        return false;
+      }
+      for (const GitRepoConfig& existing : config->git_repos) {
+        if (existing.name == name) {
+          *error = "duplicate git repo name: " + std::string(name);
+          return false;
+        }
+      }
+      GitRepoConfig repo;
+      repo.name = std::string(name);
+      repo.path = std::string(value.substr(equals + 1));
+      config->git_repos.push_back(std::move(repo));
+    } else if (argument == "--protected-branch") {
+      if (!IsValidProtectedBranch(value)) {
+        *error = "invalid protected branch: " + std::string(value);
+        return false;
+      }
+      config->protected_branches.emplace_back(value);
     } else {
       *error = "unknown option: " + std::string(argument);
       return false;
@@ -182,6 +257,9 @@ asio::awaitable<void> ShutdownOnSignal(asio::io_context* io,
 }  // namespace agent_hub::hub
 
 int main(int argc, char** argv) {
+  if (argc >= 2 && std::string_view(argv[1]) == "--git-hook-record") {
+    return agent_hub::hub::RunGitHookRecord(argc, argv);
+  }
   agent_hub::common::InitLogging(argv[0]);
 
   agent_hub::hub::HubConfig config;
@@ -195,6 +273,11 @@ int main(int argc, char** argv) {
   if (help) {
     std::fputs(agent_hub::hub::kUsage, stdout);
     return 0;
+  }
+
+  if (!agent_hub::hub::InstallGitHooks(config, argv[0], &error)) {
+    LOG(ERROR) << error;
+    return 1;
   }
 
   asio::io_context io;

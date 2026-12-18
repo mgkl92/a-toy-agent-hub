@@ -73,16 +73,25 @@ class TaskRunner : public std::enable_shared_from_this<TaskRunner> {
   struct ActiveTask {
     std::int64_t task_id = 0;
     std::string session_id;
+    std::string repo;
+    std::string branch;
+    std::string worktree_path;
+    std::string last_reported_commit;
     std::vector<std::int64_t> lease_ids;
     std::shared_ptr<OperationControl> operation_control;
+    std::shared_ptr<OperationControl> branch_operation;
     std::shared_ptr<GateWait> gate_wait;
     boost::asio::steady_timer renew_timer;
+    boost::asio::steady_timer branch_timer;
+    bool worktree_prepared = false;
+    bool runtime_started = false;
     bool done = false;
     bool abort_requested = false;
     std::string abort_reason;
 
     explicit ActiveTask(Executor executor)
-        : renew_timer(std::move(executor)) {}
+        : renew_timer(std::move(executor)),
+          branch_timer(std::move(executor)) {}
   };
 
   struct ExecutionOutcome {
@@ -98,6 +107,10 @@ class TaskRunner : public std::enable_shared_from_this<TaskRunner> {
                                            std::string session_id);
   boost::asio::awaitable<void> LeaseRenewLoop(
       std::shared_ptr<ActiveTask> active);
+  boost::asio::awaitable<void> BranchProgressLoop(
+      std::shared_ptr<ActiveTask> active);
+  boost::asio::awaitable<void> ReportBranchProgress(
+      std::shared_ptr<ActiveTask> active, bool final_report);
   boost::asio::awaitable<void> ReleaseLeases(
       std::shared_ptr<ActiveTask> active);
   boost::asio::awaitable<common::Result<protocol::TaskInfo>> SendTaskUpdate(

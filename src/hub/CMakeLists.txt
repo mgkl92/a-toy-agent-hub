@@ -24,6 +24,7 @@ agent_hub_embed_asset(
   "${HUB_WEB_DIR}/app.css" kAppCss "${HUB_GEN_DIR}/app_css.h")
 
 add_executable(agent_hub_hub
+  git_hooks.cc
   main.cc
   http_server.cc
   sqlite.cc

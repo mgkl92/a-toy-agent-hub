@@ -50,6 +50,7 @@
 #include "common/time.h"
 #include "common/version.h"
 #include "hub/config.h"
+#include "hub/git_hooks.h"
 #include "hub/store.h"
 #include "index_html.h"
 #include "protocol/messages.h"
@@ -1290,7 +1291,11 @@ class HttpServer::Impl {
         maintenance_timer_(io),
         config_(std::move(config)),
         store_(store),
-        broadcaster_(std::make_shared<Broadcaster>()) {}
+        broadcaster_(std::make_shared<Broadcaster>()) {
+    for (const GitRepoConfig& repo : config_.git_repos) {
+      git_audit_cursors_.push_back({repo, 0, 0});
+    }
+  }
 
   bool Start(std::string* error);
   void Stop();
@@ -1334,6 +1339,7 @@ class HttpServer::Impl {
       const http::request<http::string_body>& request);
   asio::awaitable<void> MaintenanceLoop();
   void HandleExpirations(const ExpireResult& result);
+  void PollGitHookAudits();
   bool IsOperatorAuthorized(
       const http::request<http::string_body>& request);
   bool FindWorkerCredential(std::string_view token,
@@ -1361,6 +1367,13 @@ class HttpServer::Impl {
   ConnectionRegistry connections_;
   std::mutex workers_mutex_;
   std::vector<std::weak_ptr<WorkerConnection>> workers_;
+
+  struct GitAuditCursor {
+    GitRepoConfig repo;
+    std::uint64_t offset = 0;
+    std::int64_t line_number = 0;
+  };
+  std::vector<GitAuditCursor> git_audit_cursors_;
 };
 
 bool HttpServer::Impl::Start(std::string* error) {
@@ -1872,6 +1885,58 @@ void HttpServer::Impl::PushGateDecision(const GateRecord& gate) {
                      protocol::BuildGateDecision(GateToJson(gate)));
 }
 
+void HttpServer::Impl::PollGitHookAudits() {
+  for (GitAuditCursor& cursor : git_audit_cursors_) {
+    const std::uint64_t start_offset = cursor.offset;
+    const std::int64_t start_line = cursor.line_number;
+    std::vector<std::string> lines;
+    const std::string audit_path = GitHookAuditPath(cursor.repo.path);
+    if (!ReadGitHookAuditLines(audit_path, &cursor.offset, &lines)) {
+      LOG(WARNING) << "failed to read git hook audit file for repo "
+                   << cursor.repo.name;
+      continue;
+    }
+    std::int64_t line_number = cursor.line_number;
+    bool all_queued = true;
+    for (const std::string& line : lines) {
+      ++line_number;
+      GitHookAuditRecord record;
+      if (!ParseGitHookAuditLine(cursor.repo.name, line, &record)) {
+        LOG(WARNING) << "invalid git hook audit record for repo "
+                     << cursor.repo.name;
+        continue;
+      }
+      auto broadcaster = broadcaster_;
+      if (!store_->RecordGitAuditEventAsync(
+              cursor.repo.name, line_number, record.event_type,
+              boost::json::value(std::move(record.payload)),
+              [broadcaster](ErrorCode ec, GitAuditEventResult result) {
+                if (ec) {
+                  LOG(WARNING) << "failed to record git hook audit event: "
+                               << ec.message();
+                  return;
+                }
+                if (result.inserted && broadcaster != nullptr) {
+                  broadcaster->Broadcast(protocol::BuildEventNotification(
+                      kGitHookSyntheticMachine, result.event.id,
+                      result.event.session_id, result.event.seq,
+                      result.event.event_type, result.event.payload,
+                      result.event.received_at_ms));
+                }
+              })) {
+        all_queued = false;
+        break;
+      }
+    }
+    if (!all_queued) {
+      cursor.offset = start_offset;
+      cursor.line_number = start_line;
+      break;
+    }
+    cursor.line_number = line_number;
+  }
+}
+
 asio::awaitable<void> HttpServer::Impl::MaintenanceLoop() {
   for (;;) {
     if (stopping_.load()) {
@@ -1883,6 +1948,7 @@ asio::awaitable<void> HttpServer::Impl::MaintenanceLoop() {
     if (ec || stopping_.load()) {
       co_return;
     }
+    PollGitHookAudits();
     const Executor executor = co_await asio::this_coro::executor;
     auto result = co_await RunAsync<ExpireResult>(
         executor,
