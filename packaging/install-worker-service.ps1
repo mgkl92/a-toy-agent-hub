@@ -1,4 +1,4 @@
-# Installs agent_worker as a Windows service wrapped by NSSM.
+# Installs agent_worker as a native Windows service (Service Control Manager).
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
@@ -6,16 +6,16 @@ function Show-Usage {
   Write-Output @"
 Usage: install-worker-service.ps1 [options] [--] [agent_worker args...]
 
-Register agent_worker as a Windows service through the NSSM service wrapper.
-Arguments after the installer options are passed to agent_worker; the script
-adds the "run" subcommand. NSSM must be on PATH or supplied with --nssm.
+Register agent_worker as a native Windows service managed by the Service
+Control Manager. Arguments after the installer options are passed to
+agent_worker; the script adds the "service" subcommand, the service name and
+the working directory.
 
 Installer options:
   --dry-run            Print the planned configuration and exit without changes
   --binary PATH        Worker executable (default: agent_worker.exe next to script)
-  --nssm PATH          NSSM executable (default: nssm.exe on PATH)
   --service-name NAME  Windows service name (default: AgentHubWorker)
-  --working-dir PATH   Working directory (default: %ProgramData%\AgentHub)
+  --working-dir PATH   Working directory and log root (default: %ProgramData%\AgentHub)
   --                   End installer options
   -h, --help           Show this help
 "@
@@ -64,7 +64,6 @@ function Quote-ProcessArgument([string]$Value) {
 
 $dryRun = $false
 $serviceName = "AgentHubWorker"
-$nssmPath = "nssm.exe"
 $binaryPath = Join-Path $PSScriptRoot "agent_worker.exe"
 $programData = if ($env:ProgramData) { $env:ProgramData } else { "C:\ProgramData" }
 $workingDir = Join-Path $programData "AgentHub"
@@ -80,10 +79,6 @@ while ($index -lt $allArgs.Count) {
   } elseif ($argument -eq "--binary") {
     if ($index + 1 -ge $allArgs.Count) { Fail "--binary requires a path" }
     $binaryPath = [string]$allArgs[$index + 1]
-    $index += 2
-  } elseif ($argument -eq "--nssm") {
-    if ($index + 1 -ge $allArgs.Count) { Fail "--nssm requires a path" }
-    $nssmPath = [string]$allArgs[$index + 1]
     $index += 2
   } elseif ($argument -eq "--service-name") {
     if ($index + 1 -ge $allArgs.Count) { Fail "--service-name requires a value" }
@@ -121,55 +116,49 @@ if (-not (Test-Path -LiteralPath $binaryFull -PathType Leaf)) {
 $workingFull = [System.IO.Path]::GetFullPath($workingDir)
 $logDirectory = Join-Path $workingFull "logs"
 
-$parameterList = New-Object System.Collections.Generic.List[string]
-$parameterList.Add("run")
+$serviceArgumentList = New-Object System.Collections.Generic.List[string]
+$serviceArgumentList.Add("service")
+$serviceArgumentList.Add((Quote-ProcessArgument $serviceName))
+$serviceArgumentList.Add((Quote-ProcessArgument $workingFull))
 foreach ($workerArgument in $workerArgs) {
-  $parameterList.Add((Quote-ProcessArgument $workerArgument))
+  $serviceArgumentList.Add((Quote-ProcessArgument $workerArgument))
 }
-$appParameters = $parameterList -join " "
+$serviceArguments = $serviceArgumentList -join " "
+$imagePath = (Quote-ProcessArgument $binaryFull) + " " + $serviceArguments
 
 if ($dryRun) {
   Write-Output "ServiceName: $serviceName"
-  Write-Output "NssmPath: $nssmPath"
   Write-Output "BinaryPath: $binaryFull"
-  Write-Output "AppParameters: $appParameters"
   Write-Output "WorkingDirectory: $workingFull"
   Write-Output "LogDirectory: $logDirectory"
+  Write-Output "ServiceArguments: $serviceArguments"
+  Write-Output "ImagePath: $imagePath"
   exit 0
 }
 
-$nssmExecutable = $null
-if (Test-Path -LiteralPath $nssmPath -PathType Leaf) {
-  $nssmExecutable = (Resolve-Path -LiteralPath $nssmPath).Path
-} else {
-  $nssmCommand = Get-Command $nssmPath -ErrorAction SilentlyContinue
-  if ($null -eq $nssmCommand) {
-    Fail "nssm executable not found: $nssmPath"
-  }
-  $nssmExecutable = $nssmCommand.Source
-}
-
 if ($null -ne (Get-Service -Name $serviceName -ErrorAction SilentlyContinue)) {
-  Fail "service already exists: $serviceName (remove it with nssm remove first)"
+  Fail "service already exists: $serviceName (remove it with sc.exe delete $serviceName first)"
 }
 
 New-Item -ItemType Directory -Path $workingFull -Force | Out-Null
 New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
 
-function Invoke-Nssm([string[]]$NssmArguments) {
-  & $nssmExecutable @NssmArguments
+try {
+  New-Service -Name $serviceName -BinaryPathName $imagePath `
+    -StartupType Automatic -ErrorAction Stop | Out-Null
+} catch {
+  Fail "failed to create service ${serviceName}: $($_.Exception.Message)"
+}
+
+function Invoke-Sc([string[]]$ScArguments) {
+  & sc.exe @ScArguments
   if ($LASTEXITCODE -ne 0) {
-    Fail "nssm failed with exit code ${LASTEXITCODE}: $($NssmArguments -join ' ')"
+    Fail "sc.exe failed with exit code ${LASTEXITCODE}: $($ScArguments -join ' ')"
   }
 }
 
-Invoke-Nssm @("install", $serviceName, $binaryFull, $appParameters)
-Invoke-Nssm @("set", $serviceName, "AppDirectory", $workingFull)
-Invoke-Nssm @("set", $serviceName, "AppStdout", (Join-Path $logDirectory "worker.out.log"))
-Invoke-Nssm @("set", $serviceName, "AppStderr", (Join-Path $logDirectory "worker.err.log"))
-Invoke-Nssm @("set", $serviceName, "AppRotateFiles", "1")
-Invoke-Nssm @("set", $serviceName, "AppExit", "Default", "Restart")
-Invoke-Nssm @("set", $serviceName, "AppRestartDelay", "5000")
-Invoke-Nssm @("set", $serviceName, "Start", "SERVICE_AUTO_START")
-Invoke-Nssm @("start", $serviceName)
-Write-Output "Installed service ${serviceName} using ${nssmExecutable}"
+Invoke-Sc @("failure", $serviceName, "reset=", "86400", "actions=",
+            "restart/5000/restart/5000/restart/5000")
+Invoke-Sc @("failureflag", $serviceName, "1")
+Invoke-Sc @("start", $serviceName)
+Write-Output "Installed native Windows service ${serviceName} (logs: ${logDirectory})"

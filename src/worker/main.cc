@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <boost/asio/as_tuple.hpp>
@@ -16,11 +17,19 @@
 
 #include "common/logging.h"
 #include "worker/config.h"
+#ifdef _WIN32
+#include "worker/windows_service.h"
+#endif
 #include "worker/worker.h"
 
 namespace asio = boost::asio;
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+  if (argc >= 2 && std::string_view(argv[1]) == "service") {
+    return agent_hub::worker::RunWindowsService(argc, argv);
+  }
+#endif
   agent_hub::common::InitLogging(argv[0]);
 
   agent_hub::worker::WorkerConfig config;

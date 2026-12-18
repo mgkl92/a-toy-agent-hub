@@ -2528,6 +2528,71 @@ TEST_F(HubBlackBoxTest, WorkerRejectsNonLoopbackIngestBind) {
   EXPECT_EQ(exit_code, 2);
 }
 
+TEST_F(HubBlackBoxTest, WindowsServiceCliValidatesAndRequiresScm) {
+#ifndef _WIN32
+  GTEST_SKIP() << "native Windows SCM service is Windows-only";
+#else
+  {
+    agent_hub::tests::ChildProcess help_process;
+    const std::string help_log = temp_dir_ + "/service-help.log";
+    ASSERT_TRUE(help_process.Start(
+        {agent_hub::tests::g_worker_bin, "service", "--help"}, help_log));
+    int exit_code = -1;
+    ASSERT_TRUE(
+        help_process.WaitForExit(std::chrono::seconds(5), &exit_code))
+        << ReadFileOrEmpty(help_log);
+    EXPECT_EQ(exit_code, 0);
+    const std::string help = ReadFileOrEmpty(help_log);
+    EXPECT_NE(help.find("Usage: agent_worker <run|once|service>"),
+              std::string::npos)
+        << help;
+    EXPECT_NE(help.find("service <name> <dir>"), std::string::npos) << help;
+  }
+  {
+    agent_hub::tests::ChildProcess invalid_process;
+    const std::string invalid_log = temp_dir_ + "/service-invalid.log";
+    ASSERT_TRUE(invalid_process.Start(
+        {agent_hub::tests::g_worker_bin, "service", "AgentHubWorkerTest",
+         "relative-work", "--hub-url", "ws://127.0.0.1:1/ws/worker"},
+        invalid_log));
+    int exit_code = -1;
+    ASSERT_TRUE(
+        invalid_process.WaitForExit(std::chrono::seconds(5), &exit_code))
+        << ReadFileOrEmpty(invalid_log);
+    EXPECT_EQ(exit_code, 2);
+    EXPECT_NE(ReadFileOrEmpty(invalid_log).find("absolute path"),
+              std::string::npos);
+  }
+  {
+    const std::string service_work = temp_dir_ + "/service-work";
+    std::error_code ec;
+    std::filesystem::create_directories(service_work, ec);
+    ASSERT_FALSE(ec) << ec.message();
+    agent_hub::tests::ChildProcess direct_process;
+    const std::string direct_log = temp_dir_ + "/service-direct.log";
+    ASSERT_TRUE(direct_process.Start(
+        {agent_hub::tests::g_worker_bin, "service", "AgentHubWorkerTest",
+         service_work, "--hub-url", "ws://127.0.0.1:1/ws/worker",
+         "--machine-id", "machine-a", "--token", "secret",
+         "--ingest-token", "ingest-secret", "--spool",
+         temp_dir_ + "/service.spool"},
+        direct_log));
+    int exit_code = -1;
+    ASSERT_TRUE(
+        direct_process.WaitForExit(std::chrono::seconds(10), &exit_code))
+        << ReadFileOrEmpty(direct_log);
+    EXPECT_EQ(exit_code, 1);
+    const std::string service_err_log =
+        ReadFileOrEmpty(service_work + "/logs/worker.err.log");
+    EXPECT_NE(
+        service_err_log.find(
+            "not started by the Windows Service Control Manager"),
+        std::string::npos)
+        << service_err_log;
+  }
+#endif
+}
+
 TEST_F(HubBlackBoxTest, WorkerRejectsEventsBeyondSpoolCap) {
   ASSERT_TRUE(StartWorker("run", {"--spool-max-bytes", "512"}));
   ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,

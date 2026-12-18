@@ -13,13 +13,22 @@
 namespace agent_hub::worker {
 
 inline constexpr char kWorkerUsage[] =
+#ifdef _WIN32
+    "Usage: agent_worker <run|once|service> [options]\n"
+#else
     "Usage: agent_worker <run|once> [options]\n"
+#endif
     "\n"
     "Subcommands:\n"
     "  run                      Run the worker service loop with the local\n"
     "                           event ingestion endpoint\n"
     "  once                     Connect once, register and drain the spool,\n"
     "                           then exit\n"
+#ifdef _WIN32
+    "  service <name> <dir>     Run as a native Windows service named <name>\n"
+    "                           in working directory <dir>; accepts run\n"
+    "                           options and is started by the SCM\n"
+#endif
     "\n"
     "Options:\n"
     "  --hub-url URL            Hub worker WebSocket URL, e.g.\n"

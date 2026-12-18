@@ -66,10 +66,12 @@ Implemented and exercised by the black-box test suite:
   and handles termination signals by cancelling timers/sockets, closing live
   connections, draining queued database work and exiting cleanly; a second
   signal forces shutdown immediately.
-- Worker executable (`agent_worker`) with `run` and `once` subcommands:
-  outbound WebSocket connection to the hub, bearer auth, hello with declared
-  capabilities and resume cursors, periodic heartbeat, reconnect with
-  exponential backoff and jitter, and graceful stop on signals.
+- Worker executable (`agent_worker`) with `run` and `once` subcommands (plus
+  Windows-only `service <service-name> <working-directory>` for native SCM
+  supervision): outbound WebSocket connection to the hub, bearer auth, hello
+  with declared capabilities and resume cursors, periodic heartbeat, reconnect
+  with exponential backoff and jitter, and graceful stop on signals or SCM
+  stop/shutdown controls.
 - Direct TLS/WSS on the hub with `--tls-cert`/`--tls-key`; all HTTP routes and
   both WebSocket endpoints share the TLS listener. Workers use `wss://` with a
   required `--ca-bundle` PEM bundle and hostname verification; plain `ws://`
@@ -176,7 +178,9 @@ Implemented and exercised by the black-box test suite:
   installer selects Linux systemd (system or `--user`) or macOS launchd
   (`LaunchDaemon` or `--user` `LaunchAgent` with `ProcessType` `Background`,
   `RunAtLoad` and `KeepAlive`); the Windows PowerShell installer registers
-  `agent_worker run` through an NSSM service wrapper. Installers support
+  `agent_worker service <service-name> <working-directory>` as a native SCM
+  service with automatic restart recovery and stdout/stderr logs under
+  `<working-directory>\logs`. Installers support
   `--print` (POSIX) / `--dry-run` (Windows) previews and write credential
   bearing service files owner-only. `.github/workflows/ci.yml` runs a Linux,
   macOS and Windows (MinGW-w64) build/test/install matrix, with extra Linux
@@ -280,7 +284,8 @@ cmake --install build/mingw-release --prefix dist/windows-x64
 
 The Linux hub installs as a systemd unit, and the worker installs with one
 command per OS (arguments after the installer options are passed to the
-binary; the worker installer adds `run`):
+binary; the POSIX worker installer adds `run`, the Windows installer adds
+`service <service-name> <working-directory>`):
 
 ```bash
 # Linux hub (systemd, system unit)
@@ -302,9 +307,8 @@ sudo ./dist/macos/install-worker-service.sh \
   --spool /var/lib/agent-hub/worker.spool \
   --ingest-token local-hook-secret
 
-# Windows worker (PowerShell, NSSM service wrapper)
+# Windows worker (PowerShell, native Windows service)
 .\dist\windows-x64\install-worker-service.ps1 `
-  --nssm C:\tools\nssm.exe `
   --hub-url ws://127.0.0.1:8787/ws/worker `
   --machine-id machine-a --token worker-secret-a `
   --spool C:\ProgramData\AgentHub\worker.spool `
@@ -316,11 +320,13 @@ Installer options include `--binary PATH`, `--service-name NAME` and
 (user systemd unit or launchd LaunchAgent for workers that need logged-in
 user session context). POSIX scripts support `--print` and the PowerShell
 script supports `--dry-run` to print the generated unit/plist or planned
-NSSM commands without touching the host. Service definitions contain worker
-tokens where the worker arguments include them and are written
-owner-readable only (`0600` for POSIX unit/plist files). The Windows
-installer requires NSSM on `PATH` or via `--nssm`; native SCM service
-support is a later phase.
+native Windows service registration without touching the host. Service
+definitions contain worker tokens where the worker arguments include them
+and are written owner-readable only (`0600` for POSIX unit/plist files). The
+Windows installer registers a native SCM service with automatic restart
+recovery (`sc.exe failure`) and no external service wrapper dependency; the
+worker service entry redirects stdout/stderr to
+`<working-directory>\logs\worker.out.log` and `worker.err.log`.
 
 ## Continuous integration
 
@@ -387,7 +393,11 @@ connected machines and live events arrive.
 
 `run` starts the loopback ingestion endpoint and reconnects to the hub with
 exponential backoff until interrupted. `once` performs a single registration,
-drains pending spooled events and exits. Use `agent_worker --help` for all
+drains pending spooled events and exits. On Windows, `agent_worker service
+<service-name> <working-directory> <run options>` runs the same loop as a
+native Windows service managed by the Service Control Manager and appends
+stdout/stderr to `<working-directory>\logs\worker.out.log` and
+`worker.err.log`. Use `agent_worker --help` for all
 options including heartbeat and reconnect intervals and the spool size cap.
 `--hub-url` accepts `ws://` for local loopback development or `wss://` for
 TLS. A `wss://` URL requires `--ca-bundle PATH`, a PEM CA bundle used to
@@ -507,7 +517,7 @@ token is only sent in the `Authorization` header and is never logged.
   clang-tidy and repository-hygiene jobs.
 - `.githooks/` - pre-commit hook copied and made executable by the setup
   script.
-- `packaging/` - OS service installers for systemd, launchd and NSSM.
+- `packaging/` - OS service installers for systemd, launchd and Windows SCM.
 - `scripts/` - repository hygiene checker and setup script.
 - `integrations/pi/` – pi extension that forwards session lifecycle, tool
   and usage events to the worker loopback endpoint.

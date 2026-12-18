@@ -74,7 +74,6 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
     execute_process(
       COMMAND "${POWERSHELL_EXECUTABLE}" -NoProfile -ExecutionPolicy Bypass
         -File "${worker_installer}" --dry-run
-        --nssm "nssm.exe"
         --binary "${worker_path}"
         --service-name "AgentHubWorker"
         --working-dir "${PACKAGE_DIR}/worker-work"
@@ -94,7 +93,9 @@ if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
     endif()
     if(NOT ps_output MATCHES "ServiceName: AgentHubWorker" OR
        NOT ps_output MATCHES "WorkingDirectory: .*worker-work" OR
-       NOT ps_output MATCHES "AppParameters: run --hub-url ws://127\\.0\\.0\\.1:8787/ws/worker" OR
+       NOT ps_output MATCHES "LogDirectory: .*worker-work.*logs" OR
+       NOT ps_output MATCHES "ServiceArguments: service AgentHubWorker .*worker-work --hub-url ws://127\\.0\\.0\\.1:8787/ws/worker" OR
+       NOT ps_output MATCHES "ImagePath: .*agent_worker[^\n]*service AgentHubWorker" OR
        NOT ps_output MATCHES "BinaryPath: .*agent_worker")
       message(FATAL_ERROR
         "unexpected Windows service installer output:\n${ps_output}")

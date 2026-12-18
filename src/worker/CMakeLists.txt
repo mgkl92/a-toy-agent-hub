@@ -7,6 +7,7 @@ add_executable(agent_hub_worker
   process_executor.cc
   spool.cc
   task_runner.cc
+  windows_service.cc
   worker.cc
 )
 set_target_properties(agent_hub_worker PROPERTIES OUTPUT_NAME agent_worker)
@@ -26,5 +27,6 @@ target_link_libraries(agent_hub_worker
 )
 
 if(WIN32)
-  target_link_libraries(agent_hub_worker PRIVATE ws2_32 mswsock crypt32 bcrypt)
+  target_link_libraries(agent_hub_worker PRIVATE
+    ws2_32 mswsock crypt32 bcrypt advapi32)
 endif()

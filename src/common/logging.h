@@ -4,7 +4,7 @@
 namespace agent_hub::common {
 
 // Initializes glog once per process. Logs go to stderr so that service
-// managers (systemd, launchd, NSSM) and tests capture them uniformly.
+// managers (systemd, launchd, Windows SCM) and tests capture them uniformly.
 void InitLogging(const char* program_name);
 
 }  // namespace agent_hub::common
