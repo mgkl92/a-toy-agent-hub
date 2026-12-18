@@ -58,6 +58,44 @@ std::string SanitizeComponent(std::string_view text) {
   return out;
 }
 
+enum class WorktreePathState { kMissing, kDirectory, kNotDirectory };
+
+std::string BuildWorktreePath(const WorktreeRequest& request) {
+  const std::filesystem::path path =
+      std::filesystem::path(request.worktree_root) /
+      SanitizeComponent(request.repo_name) /
+      (SanitizeComponent(request.machine_id) + "-" +
+       std::to_string(request.task_id));
+  return path.string();
+}
+
+WorktreePathState InspectWorktreePath(const std::string& text) {
+  std::error_code ec;
+  const std::filesystem::path path(text);
+  if (!std::filesystem::exists(path, ec)) {
+    return WorktreePathState::kMissing;
+  }
+  if (!std::filesystem::is_directory(path, ec)) {
+    return WorktreePathState::kNotDirectory;
+  }
+  return WorktreePathState::kDirectory;
+}
+
+bool EnsureWorktreeParent(const std::string& text, std::string* error) {
+  const std::filesystem::path parent =
+      std::filesystem::path(text).parent_path();
+  if (parent.empty()) {
+    return true;
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(parent, ec);
+  if (ec) {
+    *error = "failed to create worktree directory: " + ec.message();
+    return false;
+  }
+  return true;
+}
+
 std::string SummarizeError(const GitResult& result) {
   std::string detail = Trim(result.error_output);
   if (detail.empty()) {
@@ -138,22 +176,17 @@ boost::asio::awaitable<GitResult> RunGit(
 boost::asio::awaitable<WorktreeResult> PrepareTaskWorktree(
     ProcessExecutor* executor, const WorktreeRequest& request) {
   WorktreeResult result;
-  const std::filesystem::path path =
-      std::filesystem::path(request.worktree_root) /
-      SanitizeComponent(request.repo_name) /
-      (SanitizeComponent(request.machine_id) + "-" +
-       std::to_string(request.task_id));
-  result.path = path.string();
+  result.path = BuildWorktreePath(request);
 
-  std::error_code ec;
-  if (std::filesystem::exists(path, ec)) {
-    if (!std::filesystem::is_directory(path, ec)) {
+  const WorktreePathState path_state = InspectWorktreePath(result.path);
+  if (path_state != WorktreePathState::kMissing) {
+    if (path_state != WorktreePathState::kDirectory) {
       result.error = "worktree path exists and is not a directory: " +
                      result.path;
       co_return result;
     }
     auto branch_result =
-        co_await RunGit(executor, request.git_command, path.string(),
+        co_await RunGit(executor, request.git_command, result.path,
                         {"rev-parse", "--abbrev-ref", "HEAD"});
     if (!branch_result.launched || branch_result.exit_code != 0) {
       result.error = "existing worktree is not valid: " +
@@ -167,7 +200,7 @@ boost::asio::awaitable<WorktreeResult> PrepareTaskWorktree(
       co_return result;
     }
     auto head_result =
-        co_await RunGit(executor, request.git_command, path.string(),
+        co_await RunGit(executor, request.git_command, result.path,
                         {"rev-parse", "HEAD"});
     if (!head_result.launched || head_result.exit_code != 0) {
       result.error = "failed to read worktree head: " +
@@ -179,13 +212,8 @@ boost::asio::awaitable<WorktreeResult> PrepareTaskWorktree(
     co_return result;
   }
 
-  const std::filesystem::path parent = path.parent_path();
-  if (!parent.empty()) {
-    std::filesystem::create_directories(parent, ec);
-    if (ec) {
-      result.error = "failed to create worktree directory: " + ec.message();
-      co_return result;
-    }
+  if (!EnsureWorktreeParent(result.path, &result.error)) {
+    co_return result;
   }
 
   const std::string ref_name = "refs/heads/" + request.branch;
