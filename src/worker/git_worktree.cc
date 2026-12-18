@@ -217,9 +217,11 @@ boost::asio::awaitable<WorktreeResult> PrepareTaskWorktree(
   }
 
   const std::string ref_name = "refs/heads/" + request.branch;
+  std::vector<std::string> branch_exists_args = {
+      "show-ref", "--verify", "--quiet", ref_name};
   auto branch_exists = co_await RunGit(
       executor, request.git_command, request.repo_path,
-      {"show-ref", "--verify", "--quiet", ref_name});
+      std::move(branch_exists_args));
   if (!branch_exists.launched) {
     result.error = "failed to inspect repository branches: " +
                    SummarizeError(branch_exists);
@@ -293,9 +295,11 @@ boost::asio::awaitable<PushResult> PushTaskBranch(
   if (control == nullptr) {
     control = std::make_shared<OperationControl>();
   }
+  std::vector<std::string> remote_args = {
+      "remote", "get-url", request.remote};
   auto remote_url = co_await RunGit(
       executor, request.git_command, request.worktree_path,
-      {"remote", "get-url", request.remote}, 5000, control, true);
+      std::move(remote_args), 5000, control, true);
   if (!remote_url.launched || remote_url.exit_code != 0) {
     result.error =
         "failed to resolve push remote: " + SummarizeError(remote_url);
