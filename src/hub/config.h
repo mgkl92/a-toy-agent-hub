@@ -12,8 +12,19 @@ namespace agent_hub::hub {
 inline constexpr std::int64_t kMaxLedgerTtlMs = 24LL * 60 * 60 * 1000;
 inline constexpr std::int64_t kDefaultGateTtlMs = 5 * 60 * 1000;
 inline constexpr std::int64_t kMaxGateTtlMs = kMaxLedgerTtlMs;
+inline constexpr std::int64_t kMaxAlertThresholdMs = kMaxLedgerTtlMs;
+inline constexpr std::int64_t kDefaultSessionStuckMs = 5 * 60 * 1000;
+inline constexpr std::int64_t kDefaultHeartbeatLostMs = 15000;
+inline constexpr std::int64_t kDefaultTokenBudgetTokens = 1000000;
+inline constexpr std::int64_t kMaxTokenBudgetTokens = 1000000000000LL;
 static_assert(kDefaultGateTtlMs == 300000,
               "--gate-ttl-ms usage text must match kDefaultGateTtlMs");
+static_assert(kDefaultSessionStuckMs == 300000,
+              "--session-stuck-ms usage text must match default");
+static_assert(kDefaultHeartbeatLostMs == 15000,
+              "--heartbeat-lost-ms usage text must match default");
+static_assert(kDefaultTokenBudgetTokens == 1000000,
+              "--token-budget-tokens usage text must match default");
 
 struct WorkerCredential {
   std::string machine_id;
@@ -32,6 +43,9 @@ struct HubConfig {
   std::string tls_cert_path;
   std::string tls_key_path;
   std::int64_t gate_ttl_ms = kDefaultGateTtlMs;
+  std::int64_t session_stuck_ms = kDefaultSessionStuckMs;
+  std::int64_t heartbeat_lost_ms = kDefaultHeartbeatLostMs;
+  std::int64_t token_budget_tokens = kDefaultTokenBudgetTokens;
   common::Sha256Digest operator_token_hash;
   std::vector<WorkerCredential> worker_credentials;
   std::vector<GitRepoConfig> git_repos;

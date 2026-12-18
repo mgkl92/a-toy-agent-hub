@@ -288,6 +288,28 @@ button.deny:hover {
   font-size: 13px;
 }
 
+h3 {
+  margin: 12px 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.alerts {
+  max-height: 200px;
+  margin-bottom: 8px;
+}
+
+.alerts li.alert-active {
+  color: var(--warn);
+}
+
+.alerts li.alert-resolved {
+  color: var(--muted);
+}
+
 [hidden] {
   display: none !important;
 }

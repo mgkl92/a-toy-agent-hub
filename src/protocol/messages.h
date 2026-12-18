@@ -59,6 +59,7 @@ inline constexpr std::string_view kTask = "task";
 inline constexpr std::string_view kLease = "lease";
 inline constexpr std::string_view kGate = "gate";
 inline constexpr std::string_view kCheckpoint = "checkpoint";
+inline constexpr std::string_view kAlert = "alert";
 
 }  // namespace message_type
 
@@ -347,6 +348,7 @@ std::string BuildTaskNotification(std::int64_t task_id);
 std::string BuildLeaseNotification(std::int64_t lease_id);
 std::string BuildGateNotification(std::int64_t gate_id);
 std::string BuildCheckpointNotification(std::int64_t checkpoint_id);
+std::string BuildAlertNotification(std::int64_t alert_id);
 
 }  // namespace agent_hub::protocol
 

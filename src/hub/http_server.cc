@@ -466,6 +466,10 @@ class Broadcaster {
     Broadcast(protocol::BuildCheckpointNotification(checkpoint_id));
   }
 
+  void NotifyAlert(std::int64_t alert_id) {
+    Broadcast(protocol::BuildAlertNotification(alert_id));
+  }
+
  private:
   std::mutex mutex_;
   std::vector<std::weak_ptr<Subscriber>> subscribers_;
@@ -1376,6 +1380,12 @@ void StartSnapshotCheckpoints(Store* store, std::int64_t /*now_ms*/,
   store->SnapshotCheckpointsAsync(std::move(complete));
 }
 
+void StartSnapshotAlerts(Store* store, std::int64_t /*now_ms*/,
+                         const QueryParams& params,
+                         Store::SnapshotCompletion complete) {
+  store->SnapshotAlertsAsync(params.limit, std::move(complete));
+}
+
 constexpr SnapshotRoute kSnapshotRoutes[] = {
     {"/api/machines", &StartSnapshotMachines},
     {"/api/sessions", &StartSnapshotSessions},
@@ -1384,6 +1394,7 @@ constexpr SnapshotRoute kSnapshotRoutes[] = {
     {"/api/leases", &StartSnapshotLeases},
     {"/api/gates", &StartSnapshotGates},
     {"/api/checkpoints", &StartSnapshotCheckpoints},
+    {"/api/alerts", &StartSnapshotAlerts},
 };
 
 const SnapshotRoute* FindSnapshotRoute(std::string_view path) {
@@ -2102,6 +2113,24 @@ asio::awaitable<void> HttpServer::Impl::MaintenanceLoop() {
       continue;
     }
     HandleExpirations(result.value());
+    auto alerts = co_await RunAsync<std::vector<AlertRecord>>(
+        executor,
+        [this](Store::ResultCompletion<std::vector<AlertRecord>> complete) {
+          store_->EvaluateAlertsAsync(common::NowMillis(),
+                                      std::move(complete));
+        });
+    if (stopping_.load()) {
+      co_return;
+    }
+    if (!alerts.ok()) {
+      if (alerts.error_code().empty()) {
+        LOG(WARNING) << "alert evaluation sweep failed: " << alerts.error();
+      }
+      continue;
+    }
+    for (const AlertRecord& alert : alerts.value()) {
+      broadcaster_->NotifyAlert(alert.id);
+    }
   }
 }
 

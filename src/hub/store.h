@@ -142,6 +142,31 @@ struct CheckpointRecord {
 
 boost::json::object CheckpointToJson(const CheckpointRecord& checkpoint);
 
+struct AlertRecord {
+  std::int64_t id = 0;
+  std::string type;
+  std::string dedupe_key;
+  std::string state;
+  std::string machine_id;
+  std::string session_id;
+  std::int64_t task_id = 0;
+  std::string branch;
+  std::string message;
+  boost::json::value details;
+  std::int64_t trigger_count = 0;
+  std::int64_t first_triggered_at_ms = 0;
+  std::int64_t last_triggered_at_ms = 0;
+  std::optional<std::int64_t> resolved_at_ms;
+};
+
+boost::json::object AlertToJson(const AlertRecord& alert);
+
+struct AlertConfig {
+  std::int64_t session_stuck_ms = kDefaultSessionStuckMs;
+  std::int64_t heartbeat_lost_ms = kDefaultHeartbeatLostMs;
+  std::int64_t token_budget_tokens = kDefaultTokenBudgetTokens;
+};
+
 struct NewCheckpoint {
   std::int64_t task_id = 0;
   std::string source_machine;
@@ -180,12 +205,12 @@ struct EventQuery {
 // callbacks are posted to the io_context, never run on the worker thread.
 class Store {
  public:
-  static constexpr std::int64_t kOnlineThresholdMs = 15000;
   static constexpr std::size_t kMaxPendingDbOps = 1024;
   static constexpr std::int64_t kMaxLeaseTtlMs = kMaxLedgerTtlMs;
 
   Store(boost::asio::io_context* io, std::string db_path,
-        std::int64_t gate_ttl_ms = kDefaultGateTtlMs);
+        std::int64_t gate_ttl_ms = kDefaultGateTtlMs,
+        AlertConfig alert_config = {});
   ~Store();
 
   Store(const Store&) = delete;
@@ -275,6 +300,14 @@ class Store {
   void SnapshotLeasesAsync(SnapshotCompletion complete);
   void SnapshotGatesAsync(SnapshotCompletion complete);
   void SnapshotCheckpointsAsync(SnapshotCompletion complete);
+  void SnapshotAlertsAsync(int limit, SnapshotCompletion complete);
+
+  // Re-evaluates clock-driven alerts, resolves cleared alerts and returns
+  // alerts created/updated/resolved since the previous sweep (for UI delta
+  // notifications). Runs on the database worker thread.
+  void EvaluateAlertsAsync(
+      std::int64_t now_ms,
+      ResultCompletion<std::vector<AlertRecord>> complete);
 
   // Returns whether the machine's configured token is revoked in the
   // ledger. A different token hash for the same machine is treated as a
@@ -309,6 +342,7 @@ class Store {
   boost::asio::io_context* io_;
   std::string db_path_;
   std::int64_t gate_ttl_ms_;
+  AlertConfig alert_config_;
   SqliteConnection writer_db_;
   std::unique_ptr<SqliteConnection> read_db_;
   std::mutex read_mutex_;

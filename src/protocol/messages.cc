@@ -1328,4 +1328,8 @@ std::string BuildCheckpointNotification(std::int64_t checkpoint_id) {
                              checkpoint_id);
 }
 
+std::string BuildAlertNotification(std::int64_t alert_id) {
+  return BuildIdNotification(message_type::kAlert, "alert_id", alert_id);
+}
+
 }  // namespace agent_hub::protocol

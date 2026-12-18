@@ -130,6 +130,23 @@ std::string MakeEventsWithNotes(
   return protocol::SerializeJson(object);
 }
 
+std::string MakeEventFrame(const std::string& session_id,
+                           std::int64_t seq,
+                           const std::string& event_type,
+                           const boost::json::object& payload) {
+  boost::json::object event;
+  event["session_id"] = session_id;
+  event["seq"] = seq;
+  event["event_type"] = event_type;
+  event["payload"] = payload;
+  boost::json::array events;
+  events.push_back(std::move(event));
+  boost::json::object object;
+  object["type"] = "events";
+  object["events"] = std::move(events);
+  return protocol::SerializeJson(object);
+}
+
 std::string MakeLargeEvents(const std::string& session_id,
                             std::int64_t first_seq, std::size_t count,
                             std::size_t payload_bytes) {
@@ -860,6 +877,47 @@ class HubBlackBoxTest : public ::testing::Test {
     return true;
   }
 
+  bool GetAlerts(const std::string& cookie,
+                 std::vector<boost::json::object>* out) {
+    boost::json::value value;
+    if (!GetApiJson(cookie, "/api/alerts?limit=500", &value) ||
+        !value.is_array()) {
+      return false;
+    }
+    out->clear();
+    for (const boost::json::value& item : value.get_array()) {
+      if (item.is_object()) {
+        out->push_back(item.as_object());
+      }
+    }
+    return true;
+  }
+
+  bool WaitForAlert(
+      const std::string& cookie,
+      const std::function<bool(const boost::json::object&)>& matches,
+      std::chrono::milliseconds timeout,
+      boost::json::object* out = nullptr) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      std::vector<boost::json::object> alerts;
+      if (GetAlerts(cookie, &alerts)) {
+        for (const boost::json::object& alert : alerts) {
+          if (matches(alert)) {
+            if (out != nullptr) {
+              *out = alert;
+            }
+            return true;
+          }
+        }
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+  }
+
   bool WaitForOnlineMachine(const std::string& cookie,
                             const std::string& machine_id,
                             std::chrono::milliseconds timeout,
@@ -1060,10 +1118,13 @@ TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
   ASSERT_TRUE(HttpRequest(port_, "GET", "/", "", {}, &response));
   EXPECT_EQ(response.status, 200u);
   EXPECT_NE(response.body.find("Agent Hub"), std::string::npos);
+  EXPECT_NE(response.body.find("alerts-list"), std::string::npos);
 
   ASSERT_TRUE(HttpRequest(port_, "GET", "/app.js", "", {}, &response));
   EXPECT_EQ(response.status, 200u);
   EXPECT_NE(response.body.find("connectWebSocket"), std::string::npos);
+  EXPECT_NE(response.body.find("/api/alerts"), std::string::npos);
+  EXPECT_NE(response.body.find("refreshAlerts"), std::string::npos);
 
   ASSERT_TRUE(HttpRequest(port_, "GET", "/app.css", "", {}, &response));
   EXPECT_EQ(response.status, 200u);
@@ -3073,6 +3134,619 @@ TEST_F(HubBlackBoxTest, LedgerMutationsNotifyUi) {
   EXPECT_EQ(IntField(notification, "gate_id"), gate_id);
 }
 
+TEST_F(HubBlackBoxTest, AlertsHeartbeatAndSessionThresholdsAndRecovery) {
+  process_.Stop(false);
+  ResetHubStorage();
+  std::string error;
+  ASSERT_TRUE(StartHub(port_, &error, kWorkerTokenA,
+                       {"--heartbeat-lost-ms", "1000",
+                        "--session-stuck-ms", "250"}))
+      << error;
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  WsClient ui;
+  ASSERT_TRUE(ConnectUi(&ui, cookie));
+  WsClient worker_a;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_a, kWorkerTokenA,
+                                       "machine-a"));
+
+  auto is_active_heartbeat = [](const boost::json::object& alert) {
+    return HasStringField(alert, "type", "heartbeat_lost") &&
+           HasStringField(alert, "state", "active") &&
+           HasStringField(alert, "machine_id", "machine-a");
+  };
+  std::vector<boost::json::object> alerts;
+  boost::json::object hb_alert;
+  ASSERT_TRUE(WaitForAlert(cookie, is_active_heartbeat,
+                           std::chrono::seconds(3), &hb_alert));
+  const std::int64_t hb_id = IntField(hb_alert, "id");
+  EXPECT_GT(hb_id, 0);
+  EXPECT_EQ(StringField(hb_alert, "session_id"), "");
+  EXPECT_EQ(IntField(hb_alert, "task_id"), 0);
+  EXPECT_EQ(IntField(hb_alert, "trigger_count"), 1);
+  EXPECT_GT(IntField(hb_alert, "first_triggered_at_ms"), 0);
+  EXPECT_EQ(IntField(hb_alert, "last_triggered_at_ms"),
+            IntField(hb_alert, "first_triggered_at_ms"));
+  const boost::json::value* resolved = hb_alert.if_contains("resolved_at_ms");
+  ASSERT_NE(resolved, nullptr);
+  EXPECT_TRUE(resolved->is_null());
+  EXPECT_FALSE(StringFieldOrEmpty(hb_alert, "message").empty());
+  const boost::json::object hb_details = ObjectField(hb_alert, "details");
+  EXPECT_GT(IntField(hb_details, "last_seen_ms"), 0);
+  EXPECT_EQ(IntField(hb_details, "threshold_ms"), 1000);
+  {
+    boost::json::value machines;
+    ASSERT_TRUE(GetApiJson(cookie, "/api/machines", &machines));
+    ASSERT_TRUE(machines.is_array());
+    const boost::json::object* machine = nullptr;
+    for (const boost::json::value& item : machines.get_array()) {
+      if (item.is_object() &&
+          HasStringField(item.as_object(), "machine_id", "machine-a")) {
+        machine = &item.as_object();
+        break;
+      }
+    }
+    ASSERT_NE(machine, nullptr);
+    EXPECT_FALSE(BoolField(*machine, "online"));
+  }
+
+  boost::json::object alert_notification;
+  ASSERT_TRUE(RecvNotificationOfType(&ui, "alert", &alert_notification));
+  EXPECT_EQ(IntField(alert_notification, "alert_id"), hb_id);
+
+  // Repeated sweeps do not duplicate an active alert.
+  std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+  ASSERT_TRUE(GetAlerts(cookie, &alerts));
+  int hb_active_count = 0;
+  for (const boost::json::object& alert : alerts) {
+    if (is_active_heartbeat(alert)) {
+      ++hb_active_count;
+      EXPECT_EQ(IntField(alert, "id"), hb_id);
+      EXPECT_EQ(IntField(alert, "trigger_count"), 1);
+    }
+  }
+  EXPECT_EQ(hb_active_count, 1);
+
+  HttpResponse list_response;
+  ASSERT_TRUE(GetApi(cookie, "/api/alerts?limit=0", &list_response));
+  EXPECT_EQ(list_response.status, 400u);
+  ASSERT_TRUE(GetApi(cookie, "/api/alerts?limit=1", &list_response));
+  EXPECT_EQ(list_response.status, 200u);
+  EXPECT_EQ(ParseArray(list_response.body).size(), 1u);
+
+  // A heartbeat resolves the alert; losing it again creates a fresh one.
+  ASSERT_TRUE(worker_a.Send(R"({"type":"heartbeat"})"));
+  boost::json::object hb_resolved;
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [hb_id](const boost::json::object& alert) {
+        return HasStringField(alert, "type", "heartbeat_lost") &&
+               HasStringField(alert, "state", "resolved") &&
+               IntField(alert, "id") == hb_id;
+      },
+      std::chrono::seconds(3), &hb_resolved));
+  EXPECT_GT(IntField(hb_resolved, "resolved_at_ms"), 0);
+  EXPECT_EQ(IntField(hb_resolved, "trigger_count"), 1);
+  {
+    boost::json::value machines;
+    ASSERT_TRUE(GetApiJson(cookie, "/api/machines", &machines));
+    ASSERT_TRUE(machines.is_array());
+    const boost::json::object* machine = nullptr;
+    for (const boost::json::value& item : machines.get_array()) {
+      if (item.is_object() &&
+          HasStringField(item.as_object(), "machine_id", "machine-a")) {
+        machine = &item.as_object();
+        break;
+      }
+    }
+    ASSERT_NE(machine, nullptr);
+    EXPECT_TRUE(BoolField(*machine, "online"));
+  }
+
+  boost::json::object hb_alert_again;
+  ASSERT_TRUE(WaitForAlert(cookie, is_active_heartbeat,
+                           std::chrono::seconds(3), &hb_alert_again));
+  const std::int64_t hb_again_id = IntField(hb_alert_again, "id");
+  EXPECT_NE(hb_again_id, hb_id);
+  EXPECT_EQ(IntField(hb_alert_again, "trigger_count"), 1);
+  ASSERT_TRUE(worker_a.Send(R"({"type":"heartbeat"})"));
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [hb_again_id](const boost::json::object& alert) {
+        return HasStringField(alert, "type", "heartbeat_lost") &&
+               HasStringField(alert, "state", "resolved") &&
+               IntField(alert, "id") == hb_again_id;
+      },
+      std::chrono::seconds(3)));
+
+  auto send_event = [&worker_a](std::int64_t seq,
+                                const std::string& event_type,
+                                const boost::json::object& payload) {
+    boost::json::object ack;
+    if (!RequestJson(
+            &worker_a,
+            MakeEventFrame("session-stuck", seq, event_type, payload),
+            &ack)) {
+      return false;
+    }
+    return StringField(ack, "type") == "cursor_ack";
+  };
+  boost::json::object first_payload;
+  first_payload["note"] = "start";
+  ASSERT_TRUE(send_event(1, "tool_call", first_payload));
+  auto is_active_stuck = [](const boost::json::object& alert) {
+    return HasStringField(alert, "type", "session_stuck") &&
+           HasStringField(alert, "state", "active") &&
+           HasStringField(alert, "machine_id", "machine-a") &&
+           HasStringField(alert, "session_id", "session-stuck");
+  };
+  boost::json::object stuck_alert;
+  ASSERT_TRUE(WaitForAlert(cookie, is_active_stuck,
+                           std::chrono::seconds(3), &stuck_alert));
+  const std::int64_t stuck_id = IntField(stuck_alert, "id");
+  EXPECT_EQ(IntField(stuck_alert, "task_id"), 0);
+  EXPECT_EQ(StringField(stuck_alert, "branch"), "");
+  EXPECT_EQ(IntField(stuck_alert, "trigger_count"), 1);
+  EXPECT_FALSE(
+      StringFieldOrEmpty(stuck_alert, "message").empty());
+  const boost::json::object stuck_details =
+      ObjectField(stuck_alert, "details");
+  EXPECT_GT(IntField(stuck_details, "last_event_ms"), 0);
+  EXPECT_EQ(IntField(stuck_details, "threshold_ms"), 250);
+  const boost::json::value* stuck_resolved_field =
+      stuck_alert.if_contains("resolved_at_ms");
+  ASSERT_NE(stuck_resolved_field, nullptr);
+  EXPECT_TRUE(stuck_resolved_field->is_null());
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+  ASSERT_TRUE(GetAlerts(cookie, &alerts));
+  int stuck_active_count = 0;
+  for (const boost::json::object& alert : alerts) {
+    if (is_active_stuck(alert)) {
+      ++stuck_active_count;
+      EXPECT_EQ(IntField(alert, "id"), stuck_id);
+      EXPECT_EQ(IntField(alert, "trigger_count"), 1);
+    }
+  }
+  EXPECT_EQ(stuck_active_count, 1);
+
+  // A new event resolves the stuck alert.
+  ASSERT_TRUE(send_event(2, "tool_call", first_payload));
+  boost::json::object stuck_resolved;
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [stuck_id](const boost::json::object& alert) {
+        return HasStringField(alert, "type", "session_stuck") &&
+               HasStringField(alert, "state", "resolved") &&
+               IntField(alert, "id") == stuck_id;
+      },
+      std::chrono::seconds(2), &stuck_resolved));
+  EXPECT_GT(IntField(stuck_resolved, "resolved_at_ms"), 0);
+
+  // Ending the session keeps it from re-triggering.
+  boost::json::object shutdown_payload;
+  shutdown_payload["reason"] = "done";
+  ASSERT_TRUE(send_event(3, "session_shutdown", shutdown_payload));
+  bool ended_found = false;
+  const auto ended_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  while (!ended_found &&
+         std::chrono::steady_clock::now() < ended_deadline) {
+    boost::json::value sessions;
+    if (GetApiJson(cookie, "/api/sessions", &sessions) &&
+        sessions.is_array()) {
+      for (const boost::json::value& item : sessions.get_array()) {
+        if (!item.is_object()) {
+          continue;
+        }
+        const boost::json::object& session = item.as_object();
+        if (HasStringField(session, "session_id", "session-stuck") &&
+            HasStringField(session, "state", "ended")) {
+          ended_found = true;
+          break;
+        }
+      }
+    }
+    if (!ended_found) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+  }
+  EXPECT_TRUE(ended_found);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+  ASSERT_TRUE(GetAlerts(cookie, &alerts));
+  for (const boost::json::object& alert : alerts) {
+    EXPECT_FALSE(is_active_stuck(alert));
+  }
+}
+
+TEST_F(HubBlackBoxTest, AlertsRespectMaxThresholdsAndTokenBudgetBoundary) {
+  process_.Stop(false);
+  ResetHubStorage();
+  std::string error;
+  ASSERT_TRUE(StartHub(port_, &error, kWorkerTokenA,
+                       {"--session-stuck-ms", "86400000",
+                        "--heartbeat-lost-ms", "86400000",
+                        "--token-budget-tokens", "1000000000000"}))
+      << error;
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  WsClient worker_a;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_a, kWorkerTokenA,
+                                       "machine-a"));
+
+  boost::json::object ack;
+  boost::json::object event_payload;
+  event_payload["note"] = "max thresholds";
+  ASSERT_TRUE(RequestJson(
+      &worker_a,
+      MakeEventFrame("sess-max", 1, "tool_call", event_payload), &ack));
+  EXPECT_EQ(StringField(ack, "type"), "cursor_ack");
+  boost::json::object usage_payload;
+  usage_payload["total_tokens"] = 1000000000000LL;
+  ASSERT_TRUE(RequestJson(
+      &worker_a, MakeEventFrame("sess-max", 2, "usage", usage_payload),
+      &ack));
+  EXPECT_EQ(StringField(ack, "type"), "cursor_ack");
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  std::vector<boost::json::object> alerts;
+  ASSERT_TRUE(GetAlerts(cookie, &alerts));
+  EXPECT_TRUE(alerts.empty());
+
+  boost::json::value machines;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/machines", &machines));
+  ASSERT_TRUE(machines.is_array());
+  bool machine_found = false;
+  for (const boost::json::value& item : machines.get_array()) {
+    if (item.is_object() &&
+        HasStringField(item.as_object(), "machine_id", "machine-a")) {
+      machine_found = true;
+      EXPECT_TRUE(BoolField(item.as_object(), "online"));
+    }
+  }
+  EXPECT_TRUE(machine_found);
+
+  boost::json::value sessions;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/sessions", &sessions));
+  ASSERT_TRUE(sessions.is_array());
+  bool session_found = false;
+  for (const boost::json::value& item : sessions.get_array()) {
+    if (item.is_object() &&
+        HasStringField(item.as_object(), "session_id", "sess-max")) {
+      session_found = true;
+      EXPECT_EQ(StringField(item.as_object(), "state"), "active");
+    }
+  }
+  EXPECT_TRUE(session_found);
+}
+
+TEST_F(HubBlackBoxTest, AlertsLeaseConflictBranchDriftAndTokenBudget) {
+  process_.Stop(false);
+  ResetHubStorage();
+  std::string error;
+  ASSERT_TRUE(StartHub(port_, &error, kWorkerTokenA,
+                       {"--token-budget-tokens", "100",
+                        "--session-stuck-ms", "60000",
+                        "--heartbeat-lost-ms", "60000"}))
+      << error;
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  WsClient worker_a;
+  WsClient worker_b;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_a, kWorkerTokenA,
+                                       "machine-a"));
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_b, kWorkerTokenB,
+                                       "machine-b"));
+  std::int64_t task_a = 0;
+  std::int64_t task_b = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Task A", "demo", {}, {"src/**"},
+                         &task_a));
+  ASSERT_TRUE(CreateTask(cookie, "Task B", "demo", {}, {"src/**"},
+                         &task_b));
+  ASSERT_TRUE(ClaimAndStart(&worker_a, task_a, "sA"));
+  ASSERT_TRUE(ClaimAndStart(&worker_b, task_b, "sB"));
+  const std::int64_t lease_a = AcquireLease(
+      &worker_a, task_a, "demo", "src/app/**", 60000, "sA");
+  ASSERT_GT(lease_a, 0);
+
+  boost::json::object response;
+  ASSERT_TRUE(RequestJson(
+      &worker_b,
+      AcquireLeaseFrame(task_b, "demo", "src/app/main.cc", 5000, "sB"),
+      &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "lease_conflict");
+  boost::json::object conflict_alert;
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [task_b](const boost::json::object& alert) {
+        return HasStringField(alert, "type", "lease_conflict") &&
+               HasStringField(alert, "state", "active") &&
+               HasStringField(alert, "machine_id", "machine-b") &&
+               IntField(alert, "task_id") == task_b;
+      },
+      std::chrono::seconds(2), &conflict_alert));
+  const std::int64_t conflict_id = IntField(conflict_alert, "id");
+  EXPECT_EQ(StringField(conflict_alert, "session_id"), "sB");
+  EXPECT_EQ(IntField(conflict_alert, "trigger_count"), 1);
+  const boost::json::value* conflict_resolved =
+      conflict_alert.if_contains("resolved_at_ms");
+  ASSERT_NE(conflict_resolved, nullptr);
+  EXPECT_TRUE(conflict_resolved->is_null());
+  const boost::json::object conflict_details =
+      ObjectField(conflict_alert, "details");
+  EXPECT_EQ(StringField(conflict_details, "operation"), "lease_acquire");
+  EXPECT_EQ(StringField(conflict_details, "repo"), "demo");
+  EXPECT_EQ(StringField(conflict_details, "path_glob"),
+            "src/app/main.cc");
+  EXPECT_EQ(IntField(conflict_details, "requested_ttl_ms"), 5000);
+  EXPECT_EQ(IntField(conflict_details, "conflicting_lease_id"), lease_a);
+  EXPECT_EQ(StringField(conflict_details, "conflicting_path_glob"),
+            "src/app/**");
+  EXPECT_EQ(StringField(conflict_details, "conflicting_holder_machine"),
+            "machine-a");
+  EXPECT_EQ(StringField(conflict_details, "conflicting_holder_session"),
+            "sA");
+  EXPECT_EQ(IntField(conflict_details, "conflicting_task_id"), task_a);
+
+  // Repeated conflicts update the same alert instead of duplicating it.
+  ASSERT_TRUE(RequestJson(
+      &worker_b,
+      AcquireLeaseFrame(task_b, "demo", "src/app/other.cc", 5000, "sB"),
+      &response));
+  EXPECT_EQ(StringField(response, "code"), "lease_conflict");
+  boost::json::object conflict_repeat;
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [conflict_id](const boost::json::object& alert) {
+        return HasStringField(alert, "type", "lease_conflict") &&
+               HasStringField(alert, "state", "active") &&
+               IntField(alert, "id") == conflict_id &&
+               IntField(alert, "trigger_count") == 2;
+      },
+      std::chrono::seconds(2), &conflict_repeat));
+  EXPECT_EQ(StringField(ObjectField(conflict_repeat, "details"),
+                        "path_glob"),
+            "src/app/other.cc");
+  std::vector<boost::json::object> alerts;
+  ASSERT_TRUE(GetAlerts(cookie, &alerts));
+  int active_conflicts = 0;
+  for (const boost::json::object& alert : alerts) {
+    if (HasStringField(alert, "type", "lease_conflict") &&
+        HasStringField(alert, "state", "active") &&
+        HasStringField(alert, "machine_id", "machine-b")) {
+      ++active_conflicts;
+      EXPECT_EQ(IntField(alert, "id"), conflict_id);
+    }
+  }
+  EXPECT_EQ(active_conflicts, 1);
+
+  // Releasing the conflicting lease resolves the alert.
+  ASSERT_TRUE(RequestJson(&worker_a, ReleaseLeaseFrame(lease_a), &response));
+  EXPECT_EQ(StringField(response, "type"), "lease_released");
+  boost::json::object conflict_resolved_alert;
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [conflict_id](const boost::json::object& alert) {
+        return HasStringField(alert, "type", "lease_conflict") &&
+               HasStringField(alert, "state", "resolved") &&
+               IntField(alert, "id") == conflict_id;
+      },
+      std::chrono::seconds(3), &conflict_resolved_alert));
+  EXPECT_GT(IntField(conflict_resolved_alert, "resolved_at_ms"), 0);
+  EXPECT_EQ(IntField(conflict_resolved_alert, "trigger_count"), 2);
+
+  // A new overlapping conflict opens a fresh alert.
+  const std::int64_t lease_a2 = AcquireLease(
+      &worker_a, task_a, "demo", "src/app/**", 60000, "sA");
+  ASSERT_GT(lease_a2, 0);
+  ASSERT_TRUE(RequestJson(
+      &worker_b,
+      AcquireLeaseFrame(task_b, "demo", "src/app/main.cc", 5000, "sB"),
+      &response));
+  EXPECT_EQ(StringField(response, "code"), "lease_conflict");
+  boost::json::object conflict_second;
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [conflict_id](const boost::json::object& alert) {
+        return HasStringField(alert, "type", "lease_conflict") &&
+               HasStringField(alert, "state", "active") &&
+               IntField(alert, "id") != conflict_id;
+      },
+      std::chrono::seconds(2), &conflict_second));
+  EXPECT_EQ(IntField(conflict_second, "trigger_count"), 1);
+
+  boost::json::value tasks_value;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/tasks", &tasks_value));
+  ASSERT_TRUE(tasks_value.is_array());
+  std::string expected_branch;
+  for (const boost::json::value& item : tasks_value.get_array()) {
+    if (item.is_object() &&
+        IntField(item.as_object(), "id") == task_a) {
+      expected_branch = StringField(item.as_object(), "branch");
+      break;
+    }
+  }
+  ASSERT_FALSE(expected_branch.empty());
+
+  auto send_a_event = [&worker_a](std::int64_t seq,
+                                  const std::string& event_type,
+                                  const boost::json::object& payload) {
+    boost::json::object ack;
+    if (!RequestJson(
+            &worker_a, MakeEventFrame("sA", seq, event_type, payload),
+            &ack)) {
+      return false;
+    }
+    return StringField(ack, "type") == "cursor_ack";
+  };
+
+  // Branch progress reporting a different branch raises branch drift.
+  boost::json::object drift_payload;
+  drift_payload["task_id"] = task_a;
+  drift_payload["repo"] = "demo";
+  drift_payload["branch"] = "feature/drift";
+  drift_payload["head_commit"] = "deadbeef";
+  drift_payload["previous_head"] = "cafebabe";
+  drift_payload["phase"] = "observed";
+  drift_payload["changed"] = true;
+  ASSERT_TRUE(send_a_event(1, "branch_progress", drift_payload));
+  boost::json::object drift_alert;
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [task_a](const boost::json::object& alert) {
+        return HasStringField(alert, "type", "branch_drift") &&
+               HasStringField(alert, "state", "active") &&
+               HasStringField(alert, "machine_id", "machine-a") &&
+               HasStringField(alert, "session_id", "sA") &&
+               IntField(alert, "task_id") == task_a;
+      },
+      std::chrono::seconds(2), &drift_alert));
+  const std::int64_t drift_id = IntField(drift_alert, "id");
+  EXPECT_EQ(StringField(drift_alert, "branch"), "feature/drift");
+  EXPECT_EQ(IntField(drift_alert, "trigger_count"), 1);
+  const boost::json::object drift_details =
+      ObjectField(drift_alert, "details");
+  EXPECT_EQ(StringField(drift_details, "source"), "branch_progress");
+  EXPECT_EQ(StringField(drift_details, "expected_repo"), "demo");
+  EXPECT_EQ(StringField(drift_details, "observed_repo"), "demo");
+  EXPECT_EQ(StringField(drift_details, "expected_branch"), expected_branch);
+  EXPECT_EQ(StringField(drift_details, "observed_branch"), "feature/drift");
+  EXPECT_EQ(StringField(drift_details, "head_commit"), "deadbeef");
+  EXPECT_EQ(StringField(drift_details, "previous_head"), "cafebabe");
+  EXPECT_EQ(StringField(drift_details, "phase"), "observed");
+  EXPECT_TRUE(BoolField(drift_details, "changed"));
+
+  drift_payload["branch"] = "feature/other";
+  ASSERT_TRUE(send_a_event(2, "branch_progress", drift_payload));
+  boost::json::object drift_repeat;
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [drift_id](const boost::json::object& alert) {
+        return HasStringField(alert, "type", "branch_drift") &&
+               HasStringField(alert, "state", "active") &&
+               IntField(alert, "id") == drift_id &&
+               IntField(alert, "trigger_count") == 2;
+      },
+      std::chrono::seconds(2), &drift_repeat));
+  EXPECT_EQ(StringField(drift_repeat, "branch"), "feature/other");
+  EXPECT_EQ(StringField(ObjectField(drift_repeat, "details"),
+                        "observed_branch"),
+            "feature/other");
+
+  drift_payload["branch"] = expected_branch;
+  ASSERT_TRUE(send_a_event(3, "branch_progress", drift_payload));
+  boost::json::object drift_resolved;
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [drift_id](const boost::json::object& alert) {
+        return HasStringField(alert, "type", "branch_drift") &&
+               HasStringField(alert, "state", "resolved") &&
+               IntField(alert, "id") == drift_id;
+      },
+      std::chrono::seconds(2), &drift_resolved));
+  EXPECT_GT(IntField(drift_resolved, "resolved_at_ms"), 0);
+  EXPECT_EQ(IntField(drift_resolved, "trigger_count"), 2);
+
+  // Cumulative usage at or below budget stays quiet; crossing triggers.
+  boost::json::object usage_payload;
+  usage_payload["input_tokens"] = 40;
+  usage_payload["output_tokens"] = 15;
+  usage_payload["cache_read_tokens"] = 5;
+  ASSERT_TRUE(send_a_event(4, "usage", usage_payload));
+  usage_payload = {};
+  usage_payload["total_tokens"] = 40;
+  ASSERT_TRUE(send_a_event(5, "usage", usage_payload));
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  ASSERT_TRUE(GetAlerts(cookie, &alerts));
+  for (const boost::json::object& alert : alerts) {
+    EXPECT_FALSE(HasStringField(alert, "type", "token_budget_exceeded") &&
+                 HasStringField(alert, "session_id", "sA"));
+  }
+
+  usage_payload = {};
+  usage_payload["reasoning_tokens"] = 1;
+  ASSERT_TRUE(send_a_event(6, "usage", usage_payload));
+  boost::json::object budget_alert;
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [](const boost::json::object& alert) {
+        return HasStringField(alert, "type", "token_budget_exceeded") &&
+               HasStringField(alert, "state", "active") &&
+               HasStringField(alert, "machine_id", "machine-a") &&
+               HasStringField(alert, "session_id", "sA");
+      },
+      std::chrono::seconds(2), &budget_alert));
+  const std::int64_t budget_id = IntField(budget_alert, "id");
+  EXPECT_EQ(IntField(budget_alert, "task_id"), task_a);
+  EXPECT_EQ(StringField(budget_alert, "branch"), expected_branch);
+  EXPECT_EQ(IntField(budget_alert, "trigger_count"), 1);
+  const boost::json::object budget_details =
+      ObjectField(budget_alert, "details");
+  EXPECT_EQ(IntField(budget_details, "token_budget_tokens"), 100);
+  EXPECT_EQ(IntField(budget_details, "reported_tokens"), 101);
+  EXPECT_EQ(IntField(budget_details, "event_tokens"), 1);
+  EXPECT_EQ(IntField(budget_details, "event_seq"), 6);
+
+  usage_payload["total_tokens"] = 10;
+  ASSERT_TRUE(send_a_event(7, "usage", usage_payload));
+  boost::json::object budget_repeat;
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [budget_id](const boost::json::object& alert) {
+        return HasStringField(alert, "type", "token_budget_exceeded") &&
+               HasStringField(alert, "state", "active") &&
+               IntField(alert, "id") == budget_id &&
+               IntField(alert, "trigger_count") == 2;
+      },
+      std::chrono::seconds(2), &budget_repeat));
+  const boost::json::object repeat_details =
+      ObjectField(budget_repeat, "details");
+  EXPECT_EQ(IntField(repeat_details, "reported_tokens"), 111);
+  EXPECT_EQ(IntField(repeat_details, "event_tokens"), 10);
+  EXPECT_EQ(IntField(repeat_details, "event_seq"), 7);
+
+  // Active alerts sort ahead of resolved history.
+  ASSERT_TRUE(GetAlerts(cookie, &alerts));
+  bool seen_resolved = false;
+  for (const boost::json::object& alert : alerts) {
+    const std::string state = StringField(alert, "state");
+    if (state == "resolved") {
+      seen_resolved = true;
+    } else {
+      EXPECT_FALSE(seen_resolved);
+    }
+  }
+
+  boost::json::object shutdown_payload;
+  ASSERT_TRUE(send_a_event(8, "session_shutdown", shutdown_payload));
+  boost::json::object budget_resolved;
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [budget_id](const boost::json::object& alert) {
+        return HasStringField(alert, "type", "token_budget_exceeded") &&
+               HasStringField(alert, "state", "resolved") &&
+               IntField(alert, "id") == budget_id;
+      },
+      std::chrono::seconds(3), &budget_resolved));
+  EXPECT_GT(IntField(budget_resolved, "resolved_at_ms"), 0);
+  EXPECT_EQ(IntField(budget_resolved, "trigger_count"), 2);
+
+  boost::json::value sessions;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/sessions", &sessions));
+  ASSERT_TRUE(sessions.is_array());
+  bool sA_ended = false;
+  for (const boost::json::value& item : sessions.get_array()) {
+    if (item.is_object() &&
+        HasStringField(item.as_object(), "session_id", "sA") &&
+        HasStringField(item.as_object(), "state", "ended")) {
+      sA_ended = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(sA_ended);
+}
+
 TEST_F(HubBlackBoxTest, TlsWorkerConnectsAndVerifiesCaBundle) {
   TestTlsFiles tls;
   ASSERT_TRUE(WriteTestTlsFiles(temp_dir_, &tls));
@@ -3271,6 +3945,68 @@ TEST(HubProcessTest, RejectsUnsafeBindAddress) {
   ASSERT_TRUE(process.WaitForExit(std::chrono::seconds(5), &exit_code))
       << ReadFileOrEmpty(log_path);
   EXPECT_EQ(exit_code, 1);
+  std::error_code ec;
+  std::filesystem::remove_all(temp_dir, ec);
+}
+
+TEST(HubProcessTest, RejectsInvalidAlertThresholdsAndShowsHelp) {
+  ASSERT_FALSE(agent_hub::tests::g_hub_bin.empty())
+      << "pass --hub-bin=PATH (done by CTest)";
+  const std::string temp_dir = CreateTempDir();
+  ASSERT_FALSE(temp_dir.empty());
+
+  const std::string help_log = temp_dir + "/help.log";
+  {
+    agent_hub::tests::ChildProcess process;
+    ASSERT_TRUE(process.Start({agent_hub::tests::g_hub_bin, "--help"},
+                              help_log));
+    int exit_code = -1;
+    ASSERT_TRUE(process.WaitForExit(std::chrono::seconds(5), &exit_code))
+        << ReadFileOrEmpty(help_log);
+    EXPECT_EQ(exit_code, 0);
+    const std::string help = ReadFileOrEmpty(help_log);
+    EXPECT_NE(help.find("--session-stuck-ms"), std::string::npos);
+    EXPECT_NE(help.find("--heartbeat-lost-ms"), std::string::npos);
+    EXPECT_NE(help.find("--token-budget-tokens"), std::string::npos);
+  }
+
+  struct Case {
+    const char* flag;
+    const char* value;
+  };
+  const Case cases[] = {
+      {"--session-stuck-ms", "0"},
+      {"--session-stuck-ms", "86400001"},
+      {"--session-stuck-ms", "abc"},
+      {"--heartbeat-lost-ms", "0"},
+      {"--heartbeat-lost-ms", "86400001"},
+      {"--token-budget-tokens", "0"},
+      {"--token-budget-tokens", "1000000000001"},
+  };
+  for (const Case& test_case : cases) {
+    const std::string log_path = temp_dir + "/invalid.log";
+    const std::vector<std::string> args = {
+        agent_hub::tests::g_hub_bin,
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        std::to_string(PickFreePort()),
+        "--db",
+        temp_dir + "/hub.sqlite3",
+        "--operator-token",
+        kOperatorToken,
+        "--worker-token",
+        std::string("machine-a=") + kWorkerTokenA,
+        test_case.flag,
+        test_case.value,
+    };
+    agent_hub::tests::ChildProcess process;
+    ASSERT_TRUE(process.Start(args, log_path));
+    int exit_code = -1;
+    ASSERT_TRUE(process.WaitForExit(std::chrono::seconds(5), &exit_code))
+        << ReadFileOrEmpty(log_path);
+    EXPECT_EQ(exit_code, 2) << test_case.flag << "=" << test_case.value;
+  }
   std::error_code ec;
   std::filesystem::remove_all(temp_dir, ec);
 }
@@ -3891,6 +4627,29 @@ TEST_F(HubBlackBoxTest, HubGitHooksRejectProtectedInvalidAndForcedPushes) {
       std::chrono::seconds(10)))
       << ReadFileOrEmpty(git_log) << "\n"
       << ReadFileOrEmpty(log_path_);
+  boost::json::object hook_drift;
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [](const boost::json::object& alert) {
+        if (!HasStringField(alert, "type", "branch_drift") ||
+            !HasStringField(alert, "state", "active") ||
+            !HasStringField(alert, "branch", "feature/bad")) {
+          return false;
+        }
+        const boost::json::value* details = alert.if_contains("details");
+        return details != nullptr && details->is_object() &&
+               HasStringField(details->as_object(), "source", "git_hook") &&
+               HasStringField(details->as_object(), "repo", "demo") &&
+               HasStringField(details->as_object(), "ref",
+                              "refs/heads/feature/bad") &&
+               HasStringField(details->as_object(), "reason",
+                              "branch_convention");
+      },
+      std::chrono::seconds(2), &hook_drift))
+      << ReadFileOrEmpty(git_log) << "\n"
+      << ReadFileOrEmpty(log_path_);
+  EXPECT_EQ(IntField(hook_drift, "trigger_count"), 1);
+  const std::int64_t hook_drift_id = IntField(hook_drift, "id");
 
   ASSERT_TRUE(RunProcessArgs(
       {git_path, "-C", repo_path, "checkout", "-b", "agent/machine-a-77"},
@@ -3954,6 +4713,25 @@ TEST_F(HubBlackBoxTest, HubGitHooksRejectProtectedInvalidAndForcedPushes) {
       << ReadFileOrEmpty(git_log) << "\n"
       << ReadFileOrEmpty(log_path_);
   const std::string after_force_log = temp_dir_ + "/after_force.log";
+  boost::json::object force_drift;
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [hook_drift_id](const boost::json::object& alert) {
+        if (!HasStringField(alert, "type", "branch_drift") ||
+            !HasStringField(alert, "state", "active") ||
+            IntField(alert, "id") == hook_drift_id) {
+          return false;
+        }
+        const boost::json::value* details = alert.if_contains("details");
+        return details != nullptr && details->is_object() &&
+               HasStringField(details->as_object(), "source", "git_hook") &&
+               HasStringField(details->as_object(), "ref",
+                              "refs/heads/agent/machine-a-77") &&
+               HasStringField(details->as_object(), "reason",
+                              "non_fast_forward");
+      },
+      std::chrono::seconds(2), &force_drift));
+  EXPECT_EQ(IntField(force_drift, "trigger_count"), 1);
   ASSERT_TRUE(RunProcessArgs(
       {git_path, "--git-dir", bare_path, "rev-parse", "--verify",
        "refs/heads/agent/machine-a-77"},

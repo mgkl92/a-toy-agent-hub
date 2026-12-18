@@ -52,6 +52,12 @@ constexpr char kUsage[] =
     "(requires --tls-cert)\n"
     "  --gate-ttl-ms N          Undecided gate TTL in milliseconds "
     "(default: 300000, max: 86400000)\n"
+    "  --session-stuck-ms N     Stuck-session alert threshold in "
+    "milliseconds (default: 300000, max: 86400000)\n"
+    "  --heartbeat-lost-ms N    Heartbeat-lost alert threshold in "
+    "milliseconds (default: 15000, max: 86400000)\n"
+    "  --token-budget-tokens N  Reported per-session token budget alert "
+    "threshold (default: 1000000, max: 1000000000000)\n"
     "  --git-repo NAME=PATH     Bare git repository hosted by the hub; "
     "repeatable\n"
     "  --protected-branch NAME  Branch protected from pushes; repeatable "
@@ -89,6 +95,19 @@ bool IsValidProtectedBranch(std::string_view value) {
       return false;
     }
   }
+  return true;
+}
+
+bool ParseInt64InRange(std::string_view value, std::int64_t min,
+                       std::int64_t max, std::int64_t* out) {
+  std::int64_t parsed = 0;
+  const auto [ptr, ec] =
+      std::from_chars(value.data(), value.data() + value.size(), parsed);
+  if (ec != std::errc() || ptr != value.data() + value.size() ||
+      parsed < min || parsed > max) {
+    return false;
+  }
+  *out = parsed;
   return true;
 }
 
@@ -154,14 +173,34 @@ bool ParseArgs(int argc, char** argv, HubConfig* config, bool* help,
       config->tls_key_path = std::string(value);
     } else if (argument == "--gate-ttl-ms") {
       std::int64_t ttl_ms = 0;
-      const auto [ptr, ec] =
-          std::from_chars(value.data(), value.data() + value.size(), ttl_ms);
-      if (ec != std::errc() || ptr != value.data() + value.size() ||
-          ttl_ms < 1 || ttl_ms > kMaxGateTtlMs) {
+      if (!ParseInt64InRange(value, 1, kMaxGateTtlMs, &ttl_ms)) {
         *error = "invalid gate-ttl-ms: " + std::string(value);
         return false;
       }
       config->gate_ttl_ms = ttl_ms;
+    } else if (argument == "--session-stuck-ms") {
+      std::int64_t threshold_ms = 0;
+      if (!ParseInt64InRange(value, 1, kMaxAlertThresholdMs,
+                             &threshold_ms)) {
+        *error = "invalid session-stuck-ms: " + std::string(value);
+        return false;
+      }
+      config->session_stuck_ms = threshold_ms;
+    } else if (argument == "--heartbeat-lost-ms") {
+      std::int64_t threshold_ms = 0;
+      if (!ParseInt64InRange(value, 1, kMaxAlertThresholdMs,
+                             &threshold_ms)) {
+        *error = "invalid heartbeat-lost-ms: " + std::string(value);
+        return false;
+      }
+      config->heartbeat_lost_ms = threshold_ms;
+    } else if (argument == "--token-budget-tokens") {
+      std::int64_t budget = 0;
+      if (!ParseInt64InRange(value, 1, kMaxTokenBudgetTokens, &budget)) {
+        *error = "invalid token-budget-tokens: " + std::string(value);
+        return false;
+      }
+      config->token_budget_tokens = budget;
     } else if (argument == "--git-repo") {
       const std::size_t equals = value.find('=');
       if (equals == std::string_view::npos || equals == 0 ||
@@ -281,7 +320,12 @@ int main(int argc, char** argv) {
   }
 
   asio::io_context io;
-  agent_hub::hub::Store store(&io, config.db_path, config.gate_ttl_ms);
+  agent_hub::hub::AlertConfig alert_config;
+  alert_config.session_stuck_ms = config.session_stuck_ms;
+  alert_config.heartbeat_lost_ms = config.heartbeat_lost_ms;
+  alert_config.token_budget_tokens = config.token_budget_tokens;
+  agent_hub::hub::Store store(&io, config.db_path, config.gate_ttl_ms,
+                              alert_config);
   if (!store.Open(&error)) {
     LOG(ERROR) << "failed to open store: " << error;
     return 1;

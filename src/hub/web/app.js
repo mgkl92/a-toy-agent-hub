@@ -7,6 +7,7 @@ const state = {
   filters: { q: "", machine_id: "", session_id: "", task_id: "" },
   activityRefreshScheduled: false,
   ledgerRefreshScheduled: false,
+  alertsRefreshScheduled: false,
 };
 
 function el(id) {
@@ -355,6 +356,51 @@ function activityUrl() {
   return "/api/events?" + params.toString();
 }
 
+function makeAlertItem(alert) {
+  const item = document.createElement("li");
+  item.dataset.alertId = String(alert.id);
+  item.className = "alert-item alert-" + alert.state;
+  const meta = document.createElement("span");
+  meta.className = "meta";
+  const target = [alert.machine_id, alert.session_id]
+    .filter(Boolean)
+    .join("/");
+  meta.textContent =
+    "[" + alert.state + "] " + alert.type + " #" + alert.id +
+    (target ? " " + target : "") +
+    (alert.task_id ? " task#" + alert.task_id : "") +
+    (alert.branch ? " " + alert.branch : "") + " ";
+  const body = document.createElement("span");
+  body.textContent =
+    alert.message + " (x" + alert.trigger_count + ") " +
+    describePayload(alert.details);
+  item.append(meta, body);
+  return item;
+}
+
+function renderAlerts(alerts) {
+  const list = el("alerts-list");
+  list.replaceChildren();
+  if (!alerts.length) {
+    const placeholder = document.createElement("li");
+    placeholder.className = "placeholder";
+    placeholder.textContent = "No alerts yet.";
+    list.append(placeholder);
+    return;
+  }
+  for (const alert of alerts) {
+    list.append(makeAlertItem(alert));
+  }
+}
+
+async function refreshAlerts() {
+  const alerts = await fetchJson("/api/alerts");
+  if (alerts) {
+    renderAlerts(alerts);
+  }
+  return alerts;
+}
+
 async function refreshActivity() {
   const events = await fetchJson(activityUrl());
   if (events) {
@@ -388,16 +434,29 @@ async function refreshLedgerPanels() {
 }
 
 async function refreshAll() {
-  const [machines, events] = await Promise.all([
+  const [machines, events, alerts] = await Promise.all([
     fetchJson("/api/machines"),
     fetchJson(activityUrl()),
+    fetchJson("/api/alerts"),
   ]);
   if (!machines) {
     return;
   }
   renderMachines(machines);
   renderActivity(events || []);
+  renderAlerts(alerts || []);
   await refreshLedgerPanels();
+}
+
+function scheduleAlertsRefresh() {
+  if (state.alertsRefreshScheduled) {
+    return;
+  }
+  state.alertsRefreshScheduled = true;
+  window.setTimeout(() => {
+    state.alertsRefreshScheduled = false;
+    refreshAlerts().catch((error) => console.error(error));
+  }, 100);
 }
 
 function scheduleActivityRefresh() {
@@ -440,6 +499,8 @@ function handleNotification(message) {
     message.type === "gate"
   ) {
     scheduleLedgerRefresh();
+  } else if (message.type === "alert") {
+    scheduleAlertsRefresh();
   }
 }
 

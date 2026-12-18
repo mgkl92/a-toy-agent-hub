@@ -114,6 +114,23 @@ Implemented and exercised by the black-box test suite:
   `git_push_rejected` events under synthetic machine `hub-git` and session
   `git:<repo>`, including parsed `machine_id` and `task_id` when the branch
   matches the convention. Existing unmanaged hooks are never overwritten.
+- Hub-derived alerts persisted in the ledger and exposed at `GET /api/alerts`
+  (active first, then resolved history, `limit` default 200 / max 500):
+  `session_stuck` (active session idle past `--session-stuck-ms`, default
+  300000), `heartbeat_lost` (machine heartbeat older than
+  `--heartbeat-lost-ms`, default 15000, also the machine `online` threshold),
+  `lease_conflict` (refused overlapping `lease_acquire`), `branch_drift`
+  (`branch_progress` reporting a branch/repo other than the task's assigned
+  branch, or a hub git hook rejecting `branch_convention` /
+  `non_fast_forward` pushes) and `token_budget_exceeded` (cumulative reported
+  `usage` tokens over `--token-budget-tokens`, default 1000000). Alert JSON
+  carries `id`, `type`, `state`, `machine_id`, `session_id`, `task_id`,
+  `branch`, `message`, `details`, `trigger_count`, `first_triggered_at_ms`,
+  `last_triggered_at_ms` and `resolved_at_ms`. Repeated triggers update one
+  active alert per `(type, dedupe_key)`; resolved alerts remain as history.
+  Alert changes are broadcast on maintenance sweeps (coalesced per alert) as
+  WebUI `alert` notifications carrying `alert_id` and refresh the Activity
+  panel alerts list.
 - Handoff checkpoints: `POST /api/tasks/{task_id}/checkpoint` (optional JSON
   `{"system_prompt": "..."}`) asks the task's owning worker to build a
   neutral checkpoint from the task session's ledger events, and `POST
@@ -130,9 +147,9 @@ Implemented and exercised by the black-box test suite:
   stored checkpoints emit a `checkpoint` WebUI notification in addition to
   appearing in `GET /api/checkpoints`.
 
-Next slices (tracked in the spec): alerts, service packaging and CI matrix,
-attach mode and WebUI session browsing, and cross-platform repository hygiene
-(case-collision hook, LF/autocrlf enforcement).
+Next slices (tracked in the spec): service packaging and CI matrix,
+attach mode and WebUI session browsing, and cross-platform repository
+hygiene (case-collision hook, LF/autocrlf enforcement).
 
 ## Build and test
 
@@ -179,14 +196,21 @@ refused), `--port`, `--db`, `--operator-token` (required), `--worker-token
 MACHINE_ID=TOKEN` (repeatable, at least one required), `--tls-cert PATH` and
 `--tls-key PATH` (PEM certificate chain and private key; provide both or
 neither), `--gate-ttl-ms N` (undecided gate lifetime, default 300000,
-maximum 24 hours), `--git-repo NAME=PATH` (bare repository whose managed
-`pre-receive` hook enforces push policy; repeatable), `--protected-branch
-NAME` (repeatable, defaults to `main` and `master`), `-h` / `--help`. With
-both TLS options the same listener serves HTTPS and WSS; without them it
-serves plain HTTP/WS for local development.
+maximum 24 hours), `--session-stuck-ms N` (stuck-session alert threshold,
+default 300000, range 1..86400000), `--heartbeat-lost-ms N` (heartbeat-lost
+alert and offline threshold, default 15000, range 1..86400000),
+`--token-budget-tokens N` (reported per-session token budget alert threshold,
+default 1000000, range 1..1000000000000), `--git-repo NAME=PATH` (bare
+repository whose managed `pre-receive` hook enforces push policy; repeatable),
+`--protected-branch NAME` (repeatable, defaults to `main` and `master`),
+`-h` / `--help`. With both TLS options the same listener serves HTTPS and
+WSS; without them it serves plain HTTP/WS for local development.
 
 The WebUI Activity panel accepts free-text search and machine/session/task
-filters backed by the hub's FTS index. The Machines panel can revoke a
+filters backed by the hub's FTS index, and lists alerts from
+`GET /api/alerts` (active first, then resolved history) with type, target,
+message, trigger count and details; live alert changes arrive over `/ws/ui`
+as `alert` notifications. The Machines panel can revoke a
 worker token; the Tasks panel can create and cancel tasks; the Leases panel
 can revoke active leases; the Gates panel shows the proposed operation JSON
 with approve/deny controls. `GET /api/events` accepts `limit`, `machine_id`,

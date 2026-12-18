@@ -5,9 +5,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -28,8 +30,9 @@ namespace {
 
 using ErrorCode = boost::system::error_code;
 
-constexpr int kSchemaVersion = 2;
+constexpr int kSchemaVersion = 3;
 constexpr int kMaxEventSnapshotLimit = 500;
+constexpr int kMaxAlertSnapshotLimit = 500;
 
 constexpr char kSchemaSql[] = R"SQL(
 BEGIN IMMEDIATE;
@@ -51,9 +54,10 @@ CREATE TABLE IF NOT EXISTS sessions (
   runtime TEXT NOT NULL DEFAULT '',
   label TEXT NOT NULL DEFAULT '',
   working_dir TEXT NOT NULL DEFAULT '',
-  state TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'active',
   last_event_ms INTEGER,
   acked_seq INTEGER NOT NULL DEFAULT 0,
+  reported_tokens INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (machine_id, session_id),
   FOREIGN KEY (machine_id) REFERENCES machines(machine_id) ON DELETE CASCADE
 );
@@ -140,7 +144,60 @@ CREATE TABLE IF NOT EXISTS checkpoints (
   dropped_fields_note TEXT NOT NULL DEFAULT '',
   created_at_ms INTEGER NOT NULL
 );
-PRAGMA user_version = 2;
+CREATE TABLE IF NOT EXISTS alerts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  type TEXT NOT NULL,
+  dedupe_key TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'active',
+  machine_id TEXT NOT NULL DEFAULT '',
+  session_id TEXT NOT NULL DEFAULT '',
+  task_id INTEGER NOT NULL DEFAULT 0,
+  branch TEXT NOT NULL DEFAULT '',
+  message TEXT NOT NULL DEFAULT '',
+  details_json TEXT NOT NULL DEFAULT '{}',
+  trigger_count INTEGER NOT NULL DEFAULT 1,
+  first_triggered_at_ms INTEGER NOT NULL,
+  last_triggered_at_ms INTEGER NOT NULL,
+  resolved_at_ms INTEGER,
+  notified INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX IF NOT EXISTS alerts_active_key
+  ON alerts(type, dedupe_key) WHERE state = 'active';
+CREATE INDEX IF NOT EXISTS alerts_state_idx
+  ON alerts(state, last_triggered_at_ms);
+PRAGMA user_version = 3;
+COMMIT;
+)SQL";
+
+constexpr char kMigrationV2ToV3Sql[] = R"SQL(
+BEGIN IMMEDIATE;
+ALTER TABLE sessions ADD COLUMN reported_tokens INTEGER NOT NULL DEFAULT 0;
+UPDATE sessions SET state = CASE
+  WHEN machine_id = 'hub-git' THEN 'ended'
+  ELSE 'active'
+END WHERE state = '';
+CREATE TABLE alerts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  type TEXT NOT NULL,
+  dedupe_key TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'active',
+  machine_id TEXT NOT NULL DEFAULT '',
+  session_id TEXT NOT NULL DEFAULT '',
+  task_id INTEGER NOT NULL DEFAULT 0,
+  branch TEXT NOT NULL DEFAULT '',
+  message TEXT NOT NULL DEFAULT '',
+  details_json TEXT NOT NULL DEFAULT '{}',
+  trigger_count INTEGER NOT NULL DEFAULT 1,
+  first_triggered_at_ms INTEGER NOT NULL,
+  last_triggered_at_ms INTEGER NOT NULL,
+  resolved_at_ms INTEGER,
+  notified INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX alerts_active_key
+  ON alerts(type, dedupe_key) WHERE state = 'active';
+CREATE INDEX alerts_state_idx
+  ON alerts(state, last_triggered_at_ms);
+PRAGMA user_version = 3;
 COMMIT;
 )SQL";
 
@@ -495,6 +552,240 @@ CheckpointRecord ReadCheckpointRow(SqliteStatement& stmt) {
   return checkpoint;
 }
 
+constexpr char kAlertColumns[] =
+    "id, type, dedupe_key, state, machine_id, session_id, task_id, branch, "
+    "message, details_json, trigger_count, first_triggered_at_ms, "
+    "last_triggered_at_ms, resolved_at_ms";
+
+std::string AlertSelectSql(std::string_view tail) {
+  return "SELECT " + std::string(kAlertColumns) + " " + std::string(tail);
+}
+
+AlertRecord ReadAlertRow(SqliteStatement& stmt) {
+  AlertRecord alert;
+  alert.id = stmt.ColumnInt64(0);
+  alert.type = stmt.ColumnText(1);
+  alert.dedupe_key = stmt.ColumnText(2);
+  alert.state = stmt.ColumnText(3);
+  alert.machine_id = stmt.ColumnText(4);
+  alert.session_id = stmt.ColumnText(5);
+  alert.task_id = stmt.ColumnInt64(6);
+  alert.branch = stmt.ColumnText(7);
+  alert.message = stmt.ColumnText(8);
+  alert.details = ParseStoredJson(stmt.ColumnText(9));
+  alert.trigger_count = stmt.ColumnInt64(10);
+  alert.first_triggered_at_ms = stmt.ColumnInt64(11);
+  alert.last_triggered_at_ms = stmt.ColumnInt64(12);
+  if (!stmt.IsNull(13)) {
+    alert.resolved_at_ms = stmt.ColumnInt64(13);
+  }
+  return alert;
+}
+
+struct AlertTrigger {
+  std::string type;
+  std::string dedupe_key;
+  std::string machine_id;
+  std::string session_id;
+  std::int64_t task_id = 0;
+  std::string branch;
+  std::string message;
+  boost::json::object details;
+  bool increment_existing = true;
+};
+
+bool TriggerAlert(sqlite3* db, const AlertTrigger& trigger,
+                  std::int64_t now_ms, ErrorCode* ec) {
+  const std::string details_json =
+      protocol::SerializeJson(boost::json::value(trigger.details));
+  std::int64_t existing_id = 0;
+  {
+    SqliteStatement find = PrepareOn(
+        db,
+        "SELECT id FROM alerts WHERE type = ? AND dedupe_key = ? AND "
+        "state = 'active';",
+        ec);
+    if (!find) {
+      return false;
+    }
+    find.BindText(1, trigger.type);
+    find.BindText(2, trigger.dedupe_key);
+    const int rc = find.Step();
+    if (rc == SQLITE_ROW) {
+      existing_id = find.ColumnInt64(0);
+    } else if (rc != SQLITE_DONE) {
+      *ec = SqlError(rc);
+      return false;
+    }
+  }
+  if (existing_id > 0) {
+    if (!trigger.increment_existing) {
+      return true;
+    }
+    SqliteStatement update = PrepareOn(
+        db,
+        "UPDATE alerts SET machine_id = ?, session_id = ?, task_id = ?, "
+        "branch = ?, message = ?, details_json = ?, "
+        "trigger_count = trigger_count + 1, last_triggered_at_ms = ?, "
+        "notified = 0 WHERE id = ?;",
+        ec);
+    if (!update) {
+      return false;
+    }
+    update.BindText(1, trigger.machine_id);
+    update.BindText(2, trigger.session_id);
+    update.BindInt64(3, trigger.task_id);
+    update.BindText(4, trigger.branch);
+    update.BindText(5, trigger.message);
+    update.BindText(6, details_json);
+    update.BindInt64(7, now_ms);
+    update.BindInt64(8, existing_id);
+    return CheckStep(update.Step(), SQLITE_DONE, ec);
+  }
+  SqliteStatement insert = PrepareOn(
+      db,
+      "INSERT INTO alerts (type, dedupe_key, state, machine_id, "
+      "session_id, task_id, branch, message, details_json, trigger_count, "
+      "first_triggered_at_ms, last_triggered_at_ms, resolved_at_ms, "
+      "notified) VALUES (?, ?, 'active', ?, ?, ?, ?, ?, ?, 1, ?, ?, "
+      "NULL, 0);",
+      ec);
+  if (!insert) {
+    return false;
+  }
+  insert.BindText(1, trigger.type);
+  insert.BindText(2, trigger.dedupe_key);
+  insert.BindText(3, trigger.machine_id);
+  insert.BindText(4, trigger.session_id);
+  insert.BindInt64(5, trigger.task_id);
+  insert.BindText(6, trigger.branch);
+  insert.BindText(7, trigger.message);
+  insert.BindText(8, details_json);
+  insert.BindInt64(9, now_ms);
+  insert.BindInt64(10, now_ms);
+  return CheckStep(insert.Step(), SQLITE_DONE, ec);
+}
+
+bool ResolveAlertByKey(sqlite3* db, std::string_view type,
+                       std::string_view dedupe_key, std::int64_t now_ms,
+                       ErrorCode* ec) {
+  SqliteStatement stmt = PrepareOn(
+      db,
+      "UPDATE alerts SET state = 'resolved', resolved_at_ms = ?, "
+      "notified = 0 WHERE type = ? AND dedupe_key = ? AND "
+      "state = 'active';",
+      ec);
+  if (!stmt) {
+    return false;
+  }
+  stmt.BindInt64(1, now_ms);
+  stmt.BindText(2, type);
+  stmt.BindText(3, dedupe_key);
+  return CheckStep(stmt.Step(), SQLITE_DONE, ec);
+}
+
+bool ResolveAlertById(sqlite3* db, std::int64_t alert_id,
+                      std::int64_t now_ms, ErrorCode* ec) {
+  SqliteStatement stmt = PrepareOn(
+      db,
+      "UPDATE alerts SET state = 'resolved', resolved_at_ms = ?, "
+      "notified = 0 WHERE id = ? AND state = 'active';",
+      ec);
+  if (!stmt) {
+    return false;
+  }
+  stmt.BindInt64(1, now_ms);
+  stmt.BindInt64(2, alert_id);
+  return CheckStep(stmt.Step(), SQLITE_DONE, ec);
+}
+
+std::string SessionAlertKey(std::string_view machine_id,
+                            std::string_view session_id) {
+  std::string key(machine_id);
+  key.push_back('|');
+  key.append(session_id);
+  return key;
+}
+
+bool JsonNonNegativeInt64(const boost::json::value& value,
+                          std::int64_t* out) {
+  if (value.is_int64()) {
+    if (value.get_int64() < 0) {
+      return false;
+    }
+    *out = value.get_int64();
+    return true;
+  }
+  if (value.is_uint64()) {
+    const std::uint64_t parsed = value.get_uint64();
+    if (parsed > static_cast<std::uint64_t>(
+                     std::numeric_limits<std::int64_t>::max())) {
+      return false;
+    }
+    *out = static_cast<std::int64_t>(parsed);
+    return true;
+  }
+  if (value.is_double()) {
+    const double parsed = value.get_double();
+    if (!(parsed >= 0.0) || parsed > 9.0e15) {
+      return false;
+    }
+    *out = static_cast<std::int64_t>(parsed);
+    return true;
+  }
+  return false;
+}
+
+bool ReadJsonInt64(const boost::json::object& object, std::string_view key,
+                   std::int64_t* out) {
+  const boost::json::value* value = object.if_contains(key);
+  return value != nullptr && JsonNonNegativeInt64(*value, out);
+}
+
+std::string ReadJsonStringOrEmpty(const boost::json::object& object,
+                                  std::string_view key) {
+  const boost::json::value* value = object.if_contains(key);
+  if (value == nullptr || !value->is_string()) {
+    return {};
+  }
+  return std::string(value->as_string());
+}
+
+bool UsageTokensFromPayload(const boost::json::value& payload,
+                            std::int64_t* out) {
+  if (!payload.is_object()) {
+    return false;
+  }
+  const boost::json::object& object = payload.as_object();
+  const boost::json::value* total = object.if_contains("total_tokens");
+  if (total != nullptr && JsonNonNegativeInt64(*total, out)) {
+    return true;
+  }
+  constexpr const char* kTokenFields[] = {
+      "input_tokens", "output_tokens", "cache_read_tokens",
+      "cache_write_tokens", "reasoning_tokens"};
+  const std::int64_t max_value = std::numeric_limits<std::int64_t>::max();
+  std::int64_t sum = 0;
+  bool found = false;
+  for (const char* key : kTokenFields) {
+    const boost::json::value* value = object.if_contains(key);
+    std::int64_t parsed = 0;
+    if (value == nullptr || !JsonNonNegativeInt64(*value, &parsed)) {
+      continue;
+    }
+    found = true;
+    if (parsed > max_value - sum) {
+      sum = max_value;
+    } else {
+      sum += parsed;
+    }
+  }
+  if (found) {
+    *out = sum;
+  }
+  return found;
+}
+
 bool LoadTaskById(sqlite3* db, std::int64_t task_id, TaskRecord* task,
                   bool* found, ErrorCode* ec) {
   SqliteStatement stmt = PrepareOn(
@@ -507,6 +798,36 @@ bool LoadTaskById(sqlite3* db, std::int64_t task_id, TaskRecord* task,
     return false;
   }
   stmt.BindInt64(1, task_id);
+  const int rc = stmt.Step();
+  if (rc == SQLITE_ROW) {
+    *task = ReadTaskRow(stmt);
+    *found = true;
+    return true;
+  }
+  if (rc == SQLITE_DONE) {
+    *found = false;
+    return true;
+  }
+  *ec = SqlError(rc);
+  return false;
+}
+
+bool LoadLatestTaskForSession(sqlite3* db, std::string_view machine_id,
+                              std::string_view session_id, TaskRecord* task,
+                              bool* found, ErrorCode* ec) {
+  SqliteStatement stmt = PrepareOn(
+      db,
+      "SELECT id, title, goal, repo, base_ref, branch, "
+      "required_capabilities_json, path_scope_json, state, owner_machine, "
+      "owner_session, created_at_ms, updated_at_ms FROM tasks "
+      "WHERE owner_machine = ? AND owner_session = ? "
+      "ORDER BY id DESC LIMIT 1;",
+      ec);
+  if (!stmt) {
+    return false;
+  }
+  stmt.BindText(1, machine_id);
+  stmt.BindText(2, session_id);
   const int rc = stmt.Step();
   if (rc == SQLITE_ROW) {
     *task = ReadTaskRow(stmt);
@@ -686,11 +1007,34 @@ boost::json::object CheckpointToJson(const CheckpointRecord& checkpoint) {
   return object;
 }
 
+boost::json::object AlertToJson(const AlertRecord& alert) {
+  boost::json::object object;
+  object["id"] = alert.id;
+  object["type"] = alert.type;
+  object["state"] = alert.state;
+  object["machine_id"] = alert.machine_id;
+  object["session_id"] = alert.session_id;
+  object["task_id"] = alert.task_id;
+  object["branch"] = alert.branch;
+  object["message"] = alert.message;
+  object["details"] = alert.details;
+  object["trigger_count"] = alert.trigger_count;
+  object["first_triggered_at_ms"] = alert.first_triggered_at_ms;
+  object["last_triggered_at_ms"] = alert.last_triggered_at_ms;
+  if (alert.resolved_at_ms.has_value()) {
+    object["resolved_at_ms"] = *alert.resolved_at_ms;
+  } else {
+    object["resolved_at_ms"] = nullptr;
+  }
+  return object;
+}
+
 Store::Store(boost::asio::io_context* io, std::string db_path,
-             std::int64_t gate_ttl_ms)
+             std::int64_t gate_ttl_ms, AlertConfig alert_config)
     : io_(io),
       db_path_(std::move(db_path)),
-      gate_ttl_ms_(gate_ttl_ms) {}
+      gate_ttl_ms_(gate_ttl_ms),
+      alert_config_(alert_config) {}
 
 Store::~Store() { Close(); }
 
@@ -789,24 +1133,32 @@ bool Store::Migrate(std::string* error) {
     }
     return false;
   }
-  const char* script = nullptr;
-  if (version == 0) {
-    script = kSchemaSql;
-  } else if (version == 1) {
-    script = kMigrationV1ToV2Sql;
-  } else {
-    if (error != nullptr) {
-      *error = "no migration path from schema version " +
-               std::to_string(version);
-    }
-    return false;
-  }
   std::string exec_error;
-  if (!writer_db_.Exec(script, &exec_error)) {
-    if (error != nullptr) {
-      *error = "migration failed: " + exec_error;
+  if (version == 0) {
+    if (!writer_db_.Exec(kSchemaSql, &exec_error)) {
+      if (error != nullptr) {
+        *error = "migration failed: " + exec_error;
+      }
+      return false;
     }
-    return false;
+    return true;
+  }
+  for (std::int64_t current = version; current < kSchemaVersion;
+       ++current) {
+    const char* script = nullptr;
+    if (current == 1) {
+      script = kMigrationV1ToV2Sql;
+    } else if (current == 2) {
+      script = kMigrationV2ToV3Sql;
+    }
+    if (script == nullptr || !writer_db_.Exec(script, &exec_error)) {
+      if (error != nullptr) {
+        *error = "migration failed: " +
+                 (script == nullptr ? std::string("unknown schema version")
+                                    : exec_error);
+      }
+      return false;
+    }
   }
   return true;
 }
@@ -963,6 +1315,10 @@ void Store::UpsertMachine(const protocol::Hello& hello,
     if (!CheckStep(stmt.Step(), SQLITE_DONE, &ec)) {
       return ec;
     }
+    if (!ResolveAlertByKey(db, "heartbeat_lost",
+                           "machine:" + hello.machine_id, now_ms, &ec)) {
+      return ec;
+    }
     return {};
   };
   op.complete = std::move(complete);
@@ -986,6 +1342,10 @@ void Store::TouchMachine(std::string machine_id, std::int64_t seen_ms,
     if (rc != SQLITE_DONE) {
       return SqlError(rc);
     }
+    if (!ResolveAlertByKey(db, "heartbeat_lost",
+                           "machine:" + machine_id, seen_ms, &ec)) {
+      return ec;
+    }
     return {};
   };
   op.complete = std::move(complete);
@@ -999,7 +1359,7 @@ void Store::RecordEventBatch(
   auto result = std::make_shared<EventBatchResult>();
 
   DbOp op;
-  op.run = [machine_id, events = std::move(events), received_at_ms,
+  op.run = [this, machine_id, events = std::move(events), received_at_ms,
             result](sqlite3* db) mutable -> ErrorCode {
     if (events.empty()) {
       return {};
@@ -1019,10 +1379,12 @@ void Store::RecordEventBatch(
     for (protocol::IncomingEvent& event : events) {
       // Ensure the session row exists before the event references it.
       {
+        const char* initial_state =
+            event.event_type == "session_shutdown" ? "ended" : "active";
         SqliteStatement session_stmt = PrepareOn(
             db,
-            "INSERT INTO sessions (machine_id, session_id, last_event_ms, "
-            "acked_seq) VALUES (?, ?, NULL, 0) "
+            "INSERT INTO sessions (machine_id, session_id, state, "
+            "last_event_ms, acked_seq) VALUES (?, ?, ?, NULL, 0) "
             "ON CONFLICT(machine_id, session_id) DO NOTHING;",
             &ec);
         if (!session_stmt) {
@@ -1030,6 +1392,7 @@ void Store::RecordEventBatch(
         }
         session_stmt.BindText(1, machine_id);
         session_stmt.BindText(2, event.session_id);
+        session_stmt.BindText(3, initial_state);
         if (!CheckStep(session_stmt.Step(), SQLITE_DONE, &ec)) {
           return fail(ec);
         }
@@ -1068,6 +1431,133 @@ void Store::RecordEventBatch(
             return fail(metadata_ec);
           }
         }
+        const std::string session_key =
+            SessionAlertKey(machine_id, event.session_id);
+        if (!ResolveAlertByKey(db, "session_stuck", session_key,
+                               received_at_ms, &ec)) {
+          return fail(ec);
+        }
+        if (event.event_type == "usage") {
+          std::int64_t tokens = 0;
+          if (UsageTokensFromPayload(event.payload, &tokens)) {
+            SqliteStatement token_stmt = PrepareOn(
+                db,
+                "UPDATE sessions SET reported_tokens = reported_tokens + ? "
+                "WHERE machine_id = ? AND session_id = ? "
+                "RETURNING reported_tokens;",
+                &ec);
+            if (!token_stmt) {
+              return fail(ec);
+            }
+            token_stmt.BindInt64(1, tokens);
+            token_stmt.BindText(2, machine_id);
+            token_stmt.BindText(3, event.session_id);
+            const int token_rc = token_stmt.Step();
+            if (token_rc != SQLITE_ROW) {
+              return fail(SqlError(token_rc == SQLITE_DONE ? SQLITE_ERROR
+                                                           : token_rc));
+            }
+            const std::int64_t reported_tokens =
+                token_stmt.ColumnInt64(0);
+            if (reported_tokens > alert_config_.token_budget_tokens) {
+              TaskRecord task;
+              bool task_found = false;
+              if (!LoadLatestTaskForSession(db, machine_id,
+                                            event.session_id, &task,
+                                            &task_found, &ec)) {
+                return fail(ec);
+              }
+              AlertTrigger trigger;
+              trigger.type = "token_budget_exceeded";
+              trigger.dedupe_key = session_key;
+              trigger.machine_id = machine_id;
+              trigger.session_id = event.session_id;
+              trigger.task_id = task_found ? task.id : 0;
+              trigger.branch = task_found ? task.branch : std::string();
+              trigger.message =
+                  "reported token usage exceeds the configured budget";
+              trigger.increment_existing = true;
+              boost::json::object details;
+              details["token_budget_tokens"] =
+                  alert_config_.token_budget_tokens;
+              details["reported_tokens"] = reported_tokens;
+              details["event_tokens"] = tokens;
+              details["event_seq"] = event.seq;
+              trigger.details = std::move(details);
+              if (!TriggerAlert(db, trigger, received_at_ms, &ec)) {
+                return fail(ec);
+              }
+            }
+          }
+        } else if (event.event_type == "branch_progress" &&
+                   event.payload.is_object()) {
+          const boost::json::object& payload = event.payload.as_object();
+          std::int64_t task_id = 0;
+          if (ReadJsonInt64(payload, "task_id", &task_id) && task_id > 0) {
+            TaskRecord task;
+            bool task_found = false;
+            if (!LoadTaskById(db, task_id, &task, &task_found, &ec)) {
+              return fail(ec);
+            }
+            if (task_found) {
+              const std::string dedupe_key =
+                  "task:" + std::to_string(task.id);
+              const std::string observed_branch =
+                  ReadJsonStringOrEmpty(payload, "branch");
+              const std::string observed_repo =
+                  ReadJsonStringOrEmpty(payload, "repo");
+              const bool drift =
+                  observed_branch != task.branch ||
+                  (!observed_repo.empty() && observed_repo != task.repo);
+              if (drift) {
+                AlertTrigger trigger;
+                trigger.type = "branch_drift";
+                trigger.dedupe_key = dedupe_key;
+                trigger.machine_id = machine_id;
+                trigger.session_id = event.session_id;
+                trigger.task_id = task.id;
+                trigger.branch = observed_branch;
+                trigger.message =
+                    "task branch progress differs from the assigned branch";
+                trigger.increment_existing = true;
+                boost::json::object details;
+                details["source"] = "branch_progress";
+                details["task_id"] = task.id;
+                details["expected_repo"] = task.repo;
+                details["observed_repo"] = observed_repo;
+                details["expected_branch"] = task.branch;
+                details["observed_branch"] = observed_branch;
+                const std::string head =
+                    ReadJsonStringOrEmpty(payload, "head_commit");
+                if (!head.empty()) {
+                  details["head_commit"] = head;
+                }
+                const std::string previous =
+                    ReadJsonStringOrEmpty(payload, "previous_head");
+                if (!previous.empty()) {
+                  details["previous_head"] = previous;
+                }
+                const std::string phase =
+                    ReadJsonStringOrEmpty(payload, "phase");
+                if (!phase.empty()) {
+                  details["phase"] = phase;
+                }
+                const boost::json::value* changed =
+                    payload.if_contains("changed");
+                if (changed != nullptr && changed->is_bool()) {
+                  details["changed"] = changed->get_bool();
+                }
+                trigger.details = std::move(details);
+                if (!TriggerAlert(db, trigger, received_at_ms, &ec)) {
+                  return fail(ec);
+                }
+              } else if (!ResolveAlertByKey(db, "branch_drift", dedupe_key,
+                                            received_at_ms, &ec)) {
+                return fail(ec);
+              }
+            }
+          }
+        }
         AcceptedEvent accepted;
         accepted.id = sqlite3_last_insert_rowid(db);
         accepted.session_id = event.session_id;
@@ -1084,17 +1574,24 @@ void Store::RecordEventBatch(
         SqliteStatement update_stmt = PrepareOn(
             db,
             "UPDATE sessions SET "
-            "last_event_ms = MAX(COALESCE(last_event_ms, 0), ?), "
-            "acked_seq = MAX(acked_seq, ?) "
-            "WHERE machine_id = ? AND session_id = ?;",
+            "last_event_ms = MAX(COALESCE(last_event_ms, 0), ?1), "
+            "acked_seq = MAX(acked_seq, ?2), "
+            "state = CASE "
+            "WHEN ?3 = 'session_shutdown' AND ?4 THEN 'ended' "
+            "WHEN ?3 = 'session_start' AND ?4 THEN 'active' "
+            "WHEN state = '' THEN 'active' "
+            "ELSE state END "
+            "WHERE machine_id = ?5 AND session_id = ?6;",
             &ec);
         if (!update_stmt) {
           return fail(ec);
         }
         update_stmt.BindInt64(1, received_at_ms);
         update_stmt.BindInt64(2, event.seq);
-        update_stmt.BindText(3, machine_id);
-        update_stmt.BindText(4, event.session_id);
+        update_stmt.BindText(3, event.event_type);
+        update_stmt.BindInt64(4, inserted ? 1 : 0);
+        update_stmt.BindText(5, machine_id);
+        update_stmt.BindText(6, event.session_id);
         if (!CheckStep(update_stmt.Step(), SQLITE_DONE, &ec)) {
           return fail(ec);
         }
@@ -1189,8 +1686,8 @@ bool Store::RecordGitAuditEventAsync(
           db,
           "INSERT INTO sessions (machine_id, session_id, runtime, label, "
           "working_dir, state, last_event_ms, acked_seq) VALUES (?, ?, "
-          "'git', ?, '', '', NULL, 0) ON CONFLICT(machine_id, session_id) "
-          "DO NOTHING;",
+          "'git', ?, '', 'ended', NULL, 0) ON CONFLICT(machine_id, "
+          "session_id) DO NOTHING;",
           &ec);
       if (!session_stmt) {
         return fail(ec);
@@ -1253,6 +1750,71 @@ bool Store::RecordGitAuditEventAsync(
       if (!CheckStep(update_stmt.Step(), SQLITE_DONE, &ec)) {
         return fail(ec);
       }
+      if ((event_type == "git_push_rejected" ||
+           event_type == "git_push_accepted") &&
+          result->event.payload.is_object()) {
+        const boost::json::object& hook_payload =
+            result->event.payload.as_object();
+        const std::string hook_repo =
+            ReadJsonStringOrEmpty(hook_payload, "repo");
+        const std::string hook_ref =
+            ReadJsonStringOrEmpty(hook_payload, "ref");
+        if (!hook_repo.empty() && !hook_ref.empty()) {
+          const std::string dedupe_key =
+              "ref:" + hook_repo + "|" + hook_ref;
+          if (event_type == "git_push_accepted") {
+            if (!ResolveAlertByKey(db, "branch_drift", dedupe_key,
+                                   received_at_ms, &ec)) {
+              return fail(ec);
+            }
+          } else {
+            const std::string reason =
+                ReadJsonStringOrEmpty(hook_payload, "reason");
+            if (reason == "branch_convention" ||
+                reason == "non_fast_forward") {
+              std::int64_t task_id = 0;
+              ReadJsonInt64(hook_payload, "task_id", &task_id);
+              AlertTrigger trigger;
+              trigger.type = "branch_drift";
+              trigger.dedupe_key = dedupe_key;
+              trigger.machine_id =
+                  ReadJsonStringOrEmpty(hook_payload, "machine_id");
+              trigger.session_id = session_id;
+              trigger.task_id = task_id;
+              trigger.branch =
+                  ReadJsonStringOrEmpty(hook_payload, "branch");
+              trigger.message =
+                  reason == "non_fast_forward"
+                      ? "hub git hook rejected a non-fast-forward push"
+                      : "hub git hook rejected a branch outside the "
+                        "convention";
+              trigger.increment_existing = true;
+              boost::json::object details;
+              details["source"] = "git_hook";
+              details["repo"] = hook_repo;
+              details["ref"] = hook_ref;
+              details["branch"] = trigger.branch;
+              details["outcome"] =
+                  ReadJsonStringOrEmpty(hook_payload, "outcome");
+              details["reason"] = reason;
+              const std::string old_commit =
+                  ReadJsonStringOrEmpty(hook_payload, "old_commit");
+              if (!old_commit.empty()) {
+                details["old_commit"] = old_commit;
+              }
+              const std::string new_commit =
+                  ReadJsonStringOrEmpty(hook_payload, "new_commit");
+              if (!new_commit.empty()) {
+                details["new_commit"] = new_commit;
+              }
+              trigger.details = std::move(details);
+              if (!TriggerAlert(db, trigger, received_at_ms, &ec)) {
+                return fail(ec);
+              }
+            }
+          }
+        }
+      }
     }
     ec = ExecOn(db, "COMMIT;");
     if (ec) {
@@ -1272,15 +1834,17 @@ bool Store::RecordGitAuditEventAsync(
 
 void Store::SnapshotMachinesAsync(std::int64_t now_ms,
                                   SnapshotCompletion complete) {
+  const std::int64_t online_threshold_ms = alert_config_.heartbeat_lost_ms;
   SubmitSnapshot(
-      [now_ms](SqliteConnection* db) {
+      [now_ms, online_threshold_ms](SqliteConnection* db) {
         return QueryRows(
             db,
             "SELECT machine_id, display_name, os, arch, worker_version, "
             "capabilities_json, revoked, first_seen_ms, last_seen_ms "
             "FROM machines ORDER BY machine_id;",
             [](SqliteStatement&) {},
-            [now_ms](SqliteStatement& stmt) -> boost::json::value {
+            [now_ms, online_threshold_ms](
+                SqliteStatement& stmt) -> boost::json::value {
               boost::json::object object;
               const std::int64_t last_seen_ms = stmt.ColumnInt64(8);
               object["machine_id"] = stmt.ColumnText(0);
@@ -1292,7 +1856,8 @@ void Store::SnapshotMachinesAsync(std::int64_t now_ms,
               object["revoked"] = stmt.ColumnInt64(6) != 0;
               object["first_seen_ms"] = stmt.ColumnInt64(7);
               object["last_seen_ms"] = last_seen_ms;
-              object["online"] = (now_ms - last_seen_ms) <= kOnlineThresholdMs;
+              object["online"] =
+                  (now_ms - last_seen_ms) <= online_threshold_ms;
               return boost::json::value(std::move(object));
             });
       },
@@ -1470,6 +2035,343 @@ void Store::SnapshotCheckpointsAsync(SnapshotCompletion complete) {
               return boost::json::value(
                   CheckpointToJson(ReadCheckpointRow(stmt)));
             });
+      },
+      std::move(complete));
+}
+
+void Store::SnapshotAlertsAsync(int limit, SnapshotCompletion complete) {
+  const int clamped = std::clamp(limit, 1, kMaxAlertSnapshotLimit);
+  SubmitSnapshot(
+      [clamped](SqliteConnection* db) {
+        return QueryRows(
+            db,
+            AlertSelectSql(
+                "FROM alerts ORDER BY "
+                "CASE WHEN state = 'active' THEN 0 ELSE 1 END, "
+                "last_triggered_at_ms DESC, id DESC LIMIT ?;"),
+            [clamped](SqliteStatement& stmt) { stmt.BindInt64(1, clamped); },
+            [](SqliteStatement& stmt) -> boost::json::value {
+              return boost::json::value(AlertToJson(ReadAlertRow(stmt)));
+            });
+      },
+      std::move(complete));
+}
+
+void Store::EvaluateAlertsAsync(
+    std::int64_t now_ms,
+    ResultCompletion<std::vector<AlertRecord>> complete) {
+  SubmitDb<std::vector<AlertRecord>>(
+      [this, now_ms](sqlite3* db)
+          -> common::Result<std::vector<AlertRecord>> {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<std::vector<AlertRecord>>::Failure(
+              ec.message());
+        }
+        auto fail = [&](ErrorCode error) {
+          RollbackTransaction(db);
+          return common::Result<std::vector<AlertRecord>>::Failure(
+              error.message());
+        };
+        ec = ExecOn(db,
+                    "UPDATE sessions SET state = 'ended' "
+                    "WHERE state = 'active' AND EXISTS ("
+                    "SELECT 1 FROM tasks t WHERE "
+                    "t.owner_machine = sessions.machine_id AND "
+                    "t.owner_session = sessions.session_id AND "
+                    "t.owner_session != '') AND NOT EXISTS ("
+                    "SELECT 1 FROM tasks t WHERE "
+                    "t.owner_machine = sessions.machine_id AND "
+                    "t.owner_session = sessions.session_id AND "
+                    "t.state NOT IN ('done', 'failed', 'cancelled'));");
+        if (ec) {
+          return fail(ec);
+        }
+
+        // Heartbeat-lost alerts.
+        std::vector<std::pair<std::string, std::int64_t>> lost_machines;
+        {
+          SqliteStatement stmt = PrepareOn(
+              db,
+              "SELECT machine_id, last_seen_ms FROM machines "
+              "WHERE revoked = 0 AND first_seen_ms > 0 AND "
+              "last_seen_ms > 0;",
+              &ec);
+          if (!stmt) {
+            return fail(ec);
+          }
+          int rc = SQLITE_OK;
+          while ((rc = stmt.Step()) == SQLITE_ROW) {
+            const std::string machine_id = stmt.ColumnText(0);
+            const std::int64_t last_seen_ms = stmt.ColumnInt64(1);
+            if (now_ms > last_seen_ms &&
+                now_ms - last_seen_ms >
+                    alert_config_.heartbeat_lost_ms) {
+              lost_machines.emplace_back(machine_id, last_seen_ms);
+            }
+          }
+          if (rc != SQLITE_DONE) {
+            return fail(SqlError(rc));
+          }
+        }
+        std::set<std::string> lost_machine_ids;
+        for (const auto& [machine_id, last_seen_ms] : lost_machines) {
+          lost_machine_ids.insert(machine_id);
+          AlertTrigger trigger;
+          trigger.type = "heartbeat_lost";
+          trigger.dedupe_key = "machine:" + machine_id;
+          trigger.machine_id = machine_id;
+          trigger.message = "machine heartbeat is overdue";
+          trigger.increment_existing = false;
+          boost::json::object details;
+          details["last_seen_ms"] = last_seen_ms;
+          details["threshold_ms"] = alert_config_.heartbeat_lost_ms;
+          trigger.details = std::move(details);
+          if (!TriggerAlert(db, trigger, now_ms, &ec)) {
+            return fail(ec);
+          }
+        }
+        {
+          std::vector<std::int64_t> resolve_ids;
+          {
+            SqliteStatement stmt = PrepareOn(
+                db,
+                "SELECT id, machine_id FROM alerts "
+                "WHERE type = 'heartbeat_lost' AND state = 'active';",
+                &ec);
+            if (!stmt) {
+              return fail(ec);
+            }
+            int rc = SQLITE_OK;
+            while ((rc = stmt.Step()) == SQLITE_ROW) {
+              if (lost_machine_ids.find(stmt.ColumnText(1)) ==
+                  lost_machine_ids.end()) {
+                resolve_ids.push_back(stmt.ColumnInt64(0));
+              }
+            }
+            if (rc != SQLITE_DONE) {
+              return fail(SqlError(rc));
+            }
+          }
+          for (const std::int64_t alert_id : resolve_ids) {
+            if (!ResolveAlertById(db, alert_id, now_ms, &ec)) {
+              return fail(ec);
+            }
+          }
+        }
+
+        // Stuck-session alerts.
+        struct StuckSession {
+          std::string machine_id;
+          std::string session_id;
+          std::int64_t last_event_ms = 0;
+        };
+        std::vector<StuckSession> stuck_sessions;
+        {
+          SqliteStatement stmt = PrepareOn(
+              db,
+              "SELECT machine_id, session_id, last_event_ms FROM sessions "
+              "WHERE state = 'active' AND last_event_ms IS NOT NULL;",
+              &ec);
+          if (!stmt) {
+            return fail(ec);
+          }
+          int rc = SQLITE_OK;
+          while ((rc = stmt.Step()) == SQLITE_ROW) {
+            const std::int64_t last_event_ms = stmt.ColumnInt64(2);
+            if (now_ms > last_event_ms &&
+                now_ms - last_event_ms > alert_config_.session_stuck_ms) {
+              StuckSession stuck;
+              stuck.machine_id = stmt.ColumnText(0);
+              stuck.session_id = stmt.ColumnText(1);
+              stuck.last_event_ms = last_event_ms;
+              stuck_sessions.push_back(std::move(stuck));
+            }
+          }
+          if (rc != SQLITE_DONE) {
+            return fail(SqlError(rc));
+          }
+        }
+        std::set<std::string> stuck_keys;
+        for (const StuckSession& stuck : stuck_sessions) {
+          const std::string key =
+              SessionAlertKey(stuck.machine_id, stuck.session_id);
+          stuck_keys.insert(key);
+          TaskRecord task;
+          bool task_found = false;
+          if (!LoadLatestTaskForSession(db, stuck.machine_id,
+                                        stuck.session_id, &task,
+                                        &task_found, &ec)) {
+            return fail(ec);
+          }
+          AlertTrigger trigger;
+          trigger.type = "session_stuck";
+          trigger.dedupe_key = key;
+          trigger.machine_id = stuck.machine_id;
+          trigger.session_id = stuck.session_id;
+          trigger.task_id = task_found ? task.id : 0;
+          trigger.branch = task_found ? task.branch : std::string();
+          trigger.message =
+              "active session has not emitted an event within threshold";
+          trigger.increment_existing = false;
+          boost::json::object details;
+          details["last_event_ms"] = stuck.last_event_ms;
+          details["threshold_ms"] = alert_config_.session_stuck_ms;
+          trigger.details = std::move(details);
+          if (!TriggerAlert(db, trigger, now_ms, &ec)) {
+            return fail(ec);
+          }
+        }
+        {
+          std::vector<std::int64_t> resolve_ids;
+          {
+            SqliteStatement stmt = PrepareOn(
+                db,
+                "SELECT id, machine_id, session_id FROM alerts "
+                "WHERE type = 'session_stuck' AND state = 'active';",
+                &ec);
+            if (!stmt) {
+              return fail(ec);
+            }
+            int rc = SQLITE_OK;
+            while ((rc = stmt.Step()) == SQLITE_ROW) {
+              const std::string key =
+                  SessionAlertKey(stmt.ColumnText(1), stmt.ColumnText(2));
+              if (stuck_keys.find(key) == stuck_keys.end()) {
+                resolve_ids.push_back(stmt.ColumnInt64(0));
+              }
+            }
+            if (rc != SQLITE_DONE) {
+              return fail(SqlError(rc));
+            }
+          }
+          for (const std::int64_t alert_id : resolve_ids) {
+            if (!ResolveAlertById(db, alert_id, now_ms, &ec)) {
+              return fail(ec);
+            }
+          }
+        }
+
+        // Lease-conflict alerts resolve once the conflicting lease ends.
+        std::vector<std::pair<std::int64_t, std::int64_t>> lease_alerts;
+        {
+          SqliteStatement stmt = PrepareOn(
+              db,
+              "SELECT id, details_json FROM alerts "
+              "WHERE type = 'lease_conflict' AND state = 'active';",
+              &ec);
+          if (!stmt) {
+            return fail(ec);
+          }
+          int rc = SQLITE_OK;
+          while ((rc = stmt.Step()) == SQLITE_ROW) {
+            std::int64_t lease_id = 0;
+            const boost::json::value details =
+                ParseStoredJson(stmt.ColumnText(1));
+            if (details.is_object()) {
+              const boost::json::value* value =
+                  details.as_object().if_contains("conflicting_lease_id");
+              if (value != nullptr && value->is_int64()) {
+                lease_id = value->get_int64();
+              }
+            }
+            lease_alerts.emplace_back(stmt.ColumnInt64(0), lease_id);
+          }
+          if (rc != SQLITE_DONE) {
+            return fail(SqlError(rc));
+          }
+        }
+        for (const auto& [alert_id, lease_id] : lease_alerts) {
+          bool active = false;
+          if (lease_id > 0) {
+            LeaseRecord lease;
+            bool found = false;
+            if (!LoadLeaseById(db, lease_id, &lease, &found, &ec)) {
+              return fail(ec);
+            }
+            active = found && lease.state == "active" &&
+                     lease.expires_at_ms > now_ms;
+          }
+          if (!active && !ResolveAlertById(db, alert_id, now_ms, &ec)) {
+            return fail(ec);
+          }
+        }
+
+        // Token-budget alerts clear when the session ends.
+        {
+          SqliteStatement stmt = PrepareOn(
+              db,
+              "UPDATE alerts SET state = 'resolved', resolved_at_ms = ?, "
+              "notified = 0 WHERE type = 'token_budget_exceeded' AND "
+              "state = 'active' AND NOT EXISTS (SELECT 1 FROM sessions s "
+              "WHERE s.machine_id = alerts.machine_id AND "
+              "s.session_id = alerts.session_id AND s.state = 'active');",
+              &ec);
+          if (!stmt) {
+            return fail(ec);
+          }
+          stmt.BindInt64(1, now_ms);
+          if (!CheckStep(stmt.Step(), SQLITE_DONE, &ec)) {
+            return fail(ec);
+          }
+        }
+
+        // Branch-drift alerts tied to a finished task clear on completion.
+        {
+          SqliteStatement stmt = PrepareOn(
+              db,
+              "UPDATE alerts SET state = 'resolved', resolved_at_ms = ?, "
+              "notified = 0 WHERE type = 'branch_drift' AND "
+              "state = 'active' AND task_id > 0 AND "
+              "dedupe_key LIKE 'task:%' AND EXISTS ("
+              "SELECT 1 FROM tasks t WHERE t.id = alerts.task_id AND "
+              "t.state IN ('done', 'failed', 'cancelled'));",
+              &ec);
+          if (!stmt) {
+            return fail(ec);
+          }
+          stmt.BindInt64(1, now_ms);
+          if (!CheckStep(stmt.Step(), SQLITE_DONE, &ec)) {
+            return fail(ec);
+          }
+        }
+
+        std::vector<AlertRecord> changed;
+        {
+          SqliteStatement stmt = PrepareOn(
+              db, AlertSelectSql(
+                      "FROM alerts WHERE notified = 0 ORDER BY id ASC;"),
+              &ec);
+          if (!stmt) {
+            return fail(ec);
+          }
+          int rc = SQLITE_OK;
+          while ((rc = stmt.Step()) == SQLITE_ROW) {
+            changed.push_back(ReadAlertRow(stmt));
+          }
+          if (rc != SQLITE_DONE) {
+            return fail(SqlError(rc));
+          }
+        }
+        {
+          SqliteStatement stmt = PrepareOn(
+              db,
+              "UPDATE alerts SET notified = 1 WHERE notified = 0;",
+              &ec);
+          if (!stmt) {
+            return fail(ec);
+          }
+          if (!CheckStep(stmt.Step(), SQLITE_DONE, &ec)) {
+            return fail(ec);
+          }
+        }
+        if (!CommitTransaction(db, &ec)) {
+          RollbackTransaction(db);
+          return common::Result<std::vector<AlertRecord>>::Failure(
+              ec.message());
+        }
+        return common::Result<std::vector<AlertRecord>>::Success(
+            std::move(changed));
       },
       std::move(complete));
 }
@@ -2137,6 +3039,7 @@ void Store::AcquireLeaseAsync(std::string machine_id,
           return RollbackBusinessFailure<LeaseRecord>(
               db, "invalid_lease", "lease repo does not match task repo");
         }
+        std::optional<LeaseRecord> conflicting_lease;
         {
           SqliteStatement leases_stmt = PrepareOn(
               db,
@@ -2154,16 +3057,53 @@ void Store::AcquireLeaseAsync(std::string machine_id,
             const LeaseRecord lease = ReadLeaseRow(leases_stmt);
             if (common::PathGlobsOverlap(lease.path_glob,
                                          request.path_glob)) {
-              return RollbackBusinessFailure<LeaseRecord>(
-                  db, "lease_conflict",
-                  "path glob overlaps lease " + std::to_string(lease.id) +
-                      " for " + lease.path_glob);
+              conflicting_lease = lease;
+              break;
             }
           }
-          if (rc != SQLITE_DONE) {
+          if (!conflicting_lease.has_value() && rc != SQLITE_DONE) {
             ec = SqlError(rc);
             return RollbackDbFailure<LeaseRecord>(db, ec.message());
           }
+        }
+        if (conflicting_lease.has_value()) {
+          const LeaseRecord& lease = *conflicting_lease;
+          const std::string message =
+              "path glob overlaps lease " + std::to_string(lease.id) +
+              " for " + lease.path_glob;
+          const std::string requester_session =
+              request.session_id.empty() ? task.owner_session
+                                         : request.session_id;
+          AlertTrigger trigger;
+          trigger.type = "lease_conflict";
+          trigger.dedupe_key =
+              machine_id + "|" + std::to_string(lease.id);
+          trigger.machine_id = machine_id;
+          trigger.session_id = requester_session;
+          trigger.task_id = task.id;
+          trigger.branch = task.branch;
+          trigger.message =
+              "lease attempt conflicts with an active lease";
+          trigger.increment_existing = true;
+          boost::json::object details;
+          details["operation"] = "lease_acquire";
+          details["repo"] = request.repo;
+          details["path_glob"] = request.path_glob;
+          details["requested_ttl_ms"] = request.ttl_ms;
+          details["conflicting_lease_id"] = lease.id;
+          details["conflicting_path_glob"] = lease.path_glob;
+          details["conflicting_holder_machine"] = lease.holder_machine;
+          details["conflicting_holder_session"] = lease.holder_session;
+          details["conflicting_task_id"] = lease.task_id;
+          trigger.details = std::move(details);
+          if (!TriggerAlert(db, trigger, now_ms, &ec)) {
+            return RollbackDbFailure<LeaseRecord>(db, ec.message());
+          }
+          if (!CommitTransaction(db, &ec)) {
+            return RollbackDbFailure<LeaseRecord>(db, ec.message());
+          }
+          return common::Result<LeaseRecord>::Failure("lease_conflict",
+                                                      message);
         }
         const std::string holder_session =
             request.session_id.empty() ? task.owner_session
