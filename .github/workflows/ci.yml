@@ -1,0 +1,239 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+  VCPKG_DISABLE_METRICS: "1"
+
+jobs:
+  build-test-package:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-24.04
+            preset: release
+            package_dir: dist/linux-x64
+            artifact: agent-hub-linux-x64
+            shell: bash
+            vcpkg_triplet: x64-linux
+          - name: macos
+            os: macos-latest
+            preset: release
+            package_dir: dist/macos
+            artifact: agent-hub-macos
+            shell: bash
+            vcpkg_triplet: macos
+          - name: windows-x64-mingw
+            os: windows-latest
+            preset: mingw-release
+            package_dir: dist/windows-x64
+            artifact: agent-hub-windows-x64
+            shell: msys2 {0}
+            vcpkg_triplet: x64-mingw-static
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup MSYS2 toolchain
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          path-type: inherit
+          update: true
+          install: >-
+            base-devel
+            git
+            perl
+            curl
+            unzip
+            zip
+            tar
+            mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-pkgconf
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential autoconf automake bison flex libtool \
+            ninja-build pkg-config zip unzip tar curl git perl \
+            python3 ca-certificates
+
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: brew install ninja pkg-config autoconf automake libtool
+
+      - name: Install CMake
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          version=3.31.6
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            archive="cmake-${version}-linux-x86_64.tar.gz"
+            root="cmake-${version}-linux-x86_64"
+          else
+            archive="cmake-${version}-macos-universal.tar.gz"
+            root="cmake-${version}-macos-universal/CMake.app/Contents"
+          fi
+          curl -fsSL \
+            "https://github.com/Kitware/CMake/releases/download/v${version}/${archive}" \
+            -o "$RUNNER_TEMP/$archive"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$root/bin" >> "$GITHUB_PATH"
+
+      - name: Setup vcpkg
+        shell: ${{ matrix.shell }}
+        run: |
+          vcpkg_dir="$VCPKG_ROOT"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            vcpkg_dir="$(cygpath -u "$VCPKG_ROOT")"
+          fi
+          git clone https://github.com/microsoft/vcpkg.git "$vcpkg_dir"
+          "$vcpkg_dir/bootstrap-vcpkg.sh" -disableMetrics
+
+      - name: Cache vcpkg installed packages
+        uses: actions/cache@v4
+        with:
+          path: vcpkg_installed
+          key: ${{ runner.os }}-vcpkg-${{ matrix.vcpkg_triplet }}-${{ hashFiles('vcpkg.json') }}
+
+      - name: Configure
+        shell: ${{ matrix.shell }}
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build
+        shell: ${{ matrix.shell }}
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Test
+        shell: ${{ matrix.shell }}
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+
+      - name: Install package
+        shell: ${{ matrix.shell }}
+        run: >-
+          cmake --install build/${{ matrix.preset }}
+          --prefix ${{ matrix.package_dir }}
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.package_dir }}
+          if-no-files-found: error
+
+  linux-sanitizers:
+    name: linux-x64 ASan/UBSan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential autoconf automake bison flex libtool \
+            ninja-build pkg-config zip unzip tar curl git perl \
+            python3 ca-certificates libasan8 libubsan1
+
+      - name: Install CMake
+        run: |
+          version=3.31.6
+          archive="cmake-${version}-linux-x86_64.tar.gz"
+          curl -fsSL \
+            "https://github.com/Kitware/CMake/releases/download/v${version}/${archive}" \
+            -o "$RUNNER_TEMP/$archive"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/cmake-${version}-linux-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Setup vcpkg
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
+          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+
+      - name: Cache vcpkg installed packages
+        uses: actions/cache@v4
+        with:
+          path: vcpkg_installed
+          key: ${{ runner.os }}-vcpkg-x64-linux-${{ hashFiles('vcpkg.json') }}
+
+      - name: Configure
+        run: cmake --preset asan
+
+      - name: Build
+        run: cmake --build --preset asan
+
+      - name: Test
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --preset asan --output-on-failure
+
+  linux-clang-tidy:
+    name: linux-x64 clang-tidy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential autoconf automake bison flex libtool \
+            ninja-build pkg-config zip unzip tar curl git perl \
+            python3 ca-certificates clang-tidy
+
+      - name: Install CMake
+        run: |
+          version=3.31.6
+          archive="cmake-${version}-linux-x86_64.tar.gz"
+          curl -fsSL \
+            "https://github.com/Kitware/CMake/releases/download/v${version}/${archive}" \
+            -o "$RUNNER_TEMP/$archive"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/cmake-${version}-linux-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Setup vcpkg
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
+          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+
+      - name: Cache vcpkg installed packages
+        uses: actions/cache@v4
+        with:
+          path: vcpkg_installed
+          key: ${{ runner.os }}-vcpkg-x64-linux-${{ hashFiles('vcpkg.json') }}
+
+      - name: Configure
+        run: cmake --preset debug
+
+      - name: Run clang-tidy
+        run: |
+          mapfile -t sources < <(find src -name '*.cc' -print | sort)
+          clang-tidy -p build/debug "${sources[@]}"

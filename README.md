@@ -146,10 +146,23 @@ Implemented and exercised by the black-box test suite:
   `checkpoint_import_request` / `checkpoint_imported` carry the exchange, and
   stored checkpoints emit a `checkpoint` WebUI notification in addition to
   appearing in `GET /api/checkpoints`.
+- Service packaging and CI: `cmake --install <build-dir> --prefix <dir>`
+  stages a flat per-platform directory with `agent_hubd`, `agent_worker`, the
+  shared libraries they need (adjacent, with `$ORIGIN`/`@loader_path` install
+  RPATH where applicable) and OS-specific service installers. Linux hub
+  installation renders and registers a systemd unit; the POSIX worker
+  installer selects Linux systemd (system or `--user`) or macOS launchd
+  (`LaunchDaemon` or `--user` `LaunchAgent` with `ProcessType` `Background`,
+  `RunAtLoad` and `KeepAlive`); the Windows PowerShell installer registers
+  `agent_worker run` through an NSSM service wrapper. Installers support
+  `--print` (POSIX) / `--dry-run` (Windows) previews and write credential
+  bearing service files owner-only. `.github/workflows/ci.yml` runs a Linux,
+  macOS and Windows (MinGW-w64) build/test/install matrix, with extra Linux
+  ASan/UBSan and clang-tidy jobs.
 
-Next slices (tracked in the spec): service packaging and CI matrix,
-attach mode and WebUI session browsing, and cross-platform repository
-hygiene (case-collision hook, LF/autocrlf enforcement).
+Next slices (tracked in the spec): attach mode and WebUI session browsing,
+and cross-platform repository hygiene (case-collision hook, LF/autocrlf
+enforcement).
 
 ## Build and test
 
@@ -180,6 +193,76 @@ ctest --preset mingw-debug
 Other presets: `release` / `mingw-release`, and `asan` (GCC/Clang with
 AddressSanitizer + UndefinedBehaviorSanitizer). Dependencies come from the
 vcpkg manifest (`vcpkg.json`); SQLite is vendored under `third_party/sqlite`.
+
+## Packaging and service installation
+
+`cmake --install` produces the per-platform package directory with the
+executables, required shared libraries and the service installers:
+
+```bash
+# Linux / macOS
+cmake --preset release
+cmake --build --preset release
+ctest --preset release --output-on-failure
+cmake --install build/release --prefix dist/linux-x64  # or dist/macos
+
+# Windows (MinGW-w64, static triplet)
+cmake --preset mingw-release
+cmake --build --preset mingw-release
+ctest --preset mingw-release --output-on-failure
+cmake --install build/mingw-release --prefix dist/windows-x64
+```
+
+The Linux hub installs as a systemd unit, and the worker installs with one
+command per OS (arguments after the installer options are passed to the
+binary; the worker installer adds `run`):
+
+```bash
+# Linux hub (systemd, system unit)
+sudo ./dist/linux-x64/install-hub-service.sh \
+  --bind 127.0.0.1 --port 8787 --db /var/lib/agent-hub/hub.sqlite3 \
+  --operator-token change-me --worker-token machine-a=worker-secret-a
+
+# Linux worker (systemd; add --user for a user unit)
+sudo ./dist/linux-x64/install-worker-service.sh \
+  --hub-url ws://127.0.0.1:8787/ws/worker \
+  --machine-id machine-a --token worker-secret-a \
+  --spool /var/lib/agent-hub/worker.spool \
+  --ingest-token local-hook-secret
+
+# macOS worker (launchd LaunchDaemon; add --user for a LaunchAgent)
+sudo ./dist/macos/install-worker-service.sh \
+  --hub-url ws://127.0.0.1:8787/ws/worker \
+  --machine-id machine-a --token worker-secret-a \
+  --spool /var/lib/agent-hub/worker.spool \
+  --ingest-token local-hook-secret
+
+# Windows worker (PowerShell, NSSM service wrapper)
+.\dist\windows-x64\install-worker-service.ps1 `
+  --nssm C:\tools\nssm.exe `
+  --hub-url ws://127.0.0.1:8787/ws/worker `
+  --machine-id machine-a --token worker-secret-a `
+  --spool C:\ProgramData\AgentHub\worker.spool `
+  --ingest-token local-hook-secret
+```
+
+Installer options include `--binary PATH`, `--service-name NAME` and
+`--working-dir PATH`; the POSIX worker installer also accepts `--user`
+(user systemd unit or launchd LaunchAgent for workers that need logged-in
+user session context). POSIX scripts support `--print` and the PowerShell
+script supports `--dry-run` to print the generated unit/plist or planned
+NSSM commands without touching the host. Service definitions contain worker
+tokens where the worker arguments include them and are written
+owner-readable only (`0600` for POSIX unit/plist files). The Windows
+installer requires NSSM on `PATH` or via `--nssm`; native SCM service
+support is a later phase.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs the same black-box and pi extension tests on
+Linux, macOS and Windows (MinGW-w64 via MSYS2), installs each platform
+package, and uploads it as a workflow artifact. Linux additionally runs an
+ASan/UBSan build and a clang-tidy job over `src/*.cc`.
 
 ## Running the hub
 
@@ -351,6 +434,9 @@ token is only sent in the `Authorization` header and is never logged.
 
 ## Repository layout
 
+- `.github/workflows/ci.yml` - Linux/macOS/Windows CI matrix, ASan/UBSan
+  and clang-tidy jobs.
+- `packaging/` - OS service installers for systemd, launchd and NSSM.
 - `integrations/pi/` – pi extension that forwards session lifecycle, tool
   and usage events to the worker loopback endpoint.
 - `src/common/` – logging, crypto helpers (SHA-256, RNG, constant-time

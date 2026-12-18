@@ -39,6 +39,19 @@ add_test(
 )
 set_tests_properties(hub_blackbox PROPERTIES TIMEOUT 180)
 
+find_program(AGENT_HUB_POWERSHELL_EXECUTABLE NAMES pwsh powershell)
+add_test(
+  NAME package_smoke
+  COMMAND "${CMAKE_COMMAND}"
+    "-DBUILD_DIR=${PROJECT_BINARY_DIR}"
+    "-DPACKAGE_DIR=${PROJECT_BINARY_DIR}/package-smoke"
+    "-DHUB_NAME=$<TARGET_FILE_NAME:agent_hub_hub>"
+    "-DWORKER_NAME=$<TARGET_FILE_NAME:agent_hub_worker>"
+    "-DPOWERSHELL_EXECUTABLE=${AGENT_HUB_POWERSHELL_EXECUTABLE}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/package_smoke_test.cmake"
+)
+set_tests_properties(package_smoke PROPERTIES TIMEOUT 120)
+
 # The pi extension is TypeScript loaded directly by Node's built-in type
 # stripping when available; skip the test on hosts without that toolchain.
 find_program(AGENT_HUB_NODE_EXECUTABLE NAMES node)

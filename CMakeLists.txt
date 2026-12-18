@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.29)
 
+if(POLICY CMP0207)
+  cmake_policy(SET CMP0207 NEW)
+endif()
+
 project(agent_hub VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -61,6 +65,58 @@ add_subdirectory(src/common)
 add_subdirectory(src/protocol)
 add_subdirectory(src/hub)
 add_subdirectory(src/worker)
+
+# Flat per-platform package: executables, adjacent shared libraries and the
+# OS-specific service installers. Install RPATH makes copied libraries next
+# to the binaries resolvable without relying on the host loader path.
+if(APPLE)
+  set_target_properties(agent_hub_hub agent_hub_worker PROPERTIES
+    INSTALL_RPATH "@loader_path"
+  )
+elseif(UNIX)
+  set_target_properties(agent_hub_hub agent_hub_worker PROPERTIES
+    INSTALL_RPATH "$ORIGIN"
+  )
+endif()
+
+install(TARGETS agent_hub_hub agent_hub_worker
+  RUNTIME_DEPENDENCY_SET agent_hub_runtime
+  RUNTIME DESTINATION .
+  LIBRARY DESTINATION .
+)
+set(AGENT_HUB_RUNTIME_DIRECTORIES)
+if(WIN32)
+  get_filename_component(AGENT_HUB_COMPILER_DIR "${CMAKE_CXX_COMPILER}"
+                         DIRECTORY)
+  set(AGENT_HUB_RUNTIME_DIRECTORIES
+    DIRECTORIES "${AGENT_HUB_COMPILER_DIR}")
+endif()
+install(RUNTIME_DEPENDENCY_SET agent_hub_runtime
+  DESTINATION .
+  ${AGENT_HUB_RUNTIME_DIRECTORIES}
+  PRE_EXCLUDE_REGEXES
+    "api-ms-.*"
+    "ext-ms-.*"
+  POST_EXCLUDE_REGEXES
+    ".*[Ss]ystem32.*"
+    "^/lib/.*"
+    "^/lib64/.*"
+    "^/usr/lib/.*"
+    "^/usr/lib64/.*"
+    "^/System/.*"
+)
+
+if(WIN32)
+  install(FILES packaging/install-worker-service.ps1 DESTINATION .)
+elseif(APPLE)
+  install(PROGRAMS packaging/install-worker-service.sh DESTINATION .)
+elseif(UNIX)
+  install(PROGRAMS
+    packaging/install-hub-service.sh
+    packaging/install-worker-service.sh
+    DESTINATION .
+  )
+endif()
 
 if(AGENT_HUB_BUILD_TESTS)
   enable_testing()
