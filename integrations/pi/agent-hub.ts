@@ -24,6 +24,15 @@
  * number. A short bounded flush runs during session_shutdown. The bearer token
  * is only sent in the Authorization header to a validated loopback URL and is
  * never logged.
+ *
+ * While a session is active, the extension also polls the worker loopback
+ * inbox for delivered-but-unconsumed agent messages addressed to this session.
+ * Each new message is injected as an "agent-hub-message" custom message via
+ * pi.sendMessage (displayed, participating in LLM context, delivered as steer
+ * with triggerTurn) and acknowledged through POST /inbox/ack only after
+ * injection succeeds. Acknowledges are retried for already injected messages
+ * without injecting them twice. Inbox failures are best-effort and never block
+ * the agent loop.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -34,6 +43,10 @@ const REQUEST_TIMEOUT_MS = 2000;
 const SHUTDOWN_FLUSH_MS = 1500;
 const RETRY_INITIAL_MS = 250;
 const RETRY_MAX_MS = 5000;
+const INBOX_POLL_INTERVAL_MS = 500;
+const INBOX_REQUEST_TIMEOUT_MS = 2000;
+const MAX_TRACKED_MESSAGE_IDS = 512;
+const AGENT_MESSAGE_CUSTOM_TYPE = "agent-hub-message";
 
 const MAX_ARG_STRING_CHARS = 1024;
 const MAX_ARG_DEPTH = 4;
@@ -530,11 +543,243 @@ class EventShipper {
   }
 }
 
+function formatAgentMessageContent(message: JsonRecord): string {
+  const id = typeof message.id === "number" ? message.id : "?";
+  const fromMachine =
+    typeof message.from_machine_id === "string"
+      ? message.from_machine_id
+      : "unknown";
+  const fromSession =
+    typeof message.from_session_id === "string"
+      ? message.from_session_id
+      : "unknown";
+  const body = typeof message.body === "string" ? message.body : "";
+  return `[agent-hub message #${id} from ${fromMachine}/${fromSession}]\n${body}`;
+}
+
+class InboxConsumer {
+  private readonly pi_: ExtensionAPI;
+  private readonly inboxUrl_: string;
+  private readonly ackUrl_: string;
+  private readonly token_: string;
+  private readonly sessionId_: string;
+  private timer_: ReturnType<typeof setInterval> | null = null;
+  private disposed_ = false;
+  private polling_ = false;
+  private injectedIds_ = new Set<number>();
+  private failureReported_ = false;
+  private injectionFailureReported_ = false;
+
+  constructor(
+    pi: ExtensionAPI,
+    baseUrl: string,
+    token: string,
+    sessionId: string
+  ) {
+    this.pi_ = pi;
+    this.inboxUrl_ =
+      baseUrl + "/inbox?session_id=" + encodeURIComponent(sessionId);
+    this.ackUrl_ = baseUrl + "/inbox/ack";
+    this.token_ = token;
+    this.sessionId_ = sessionId;
+  }
+
+  start(): void {
+    if (this.disposed_ || this.timer_ !== null) {
+      return;
+    }
+    void this.poll();
+    const timer = setInterval(() => {
+      void this.poll();
+    }, INBOX_POLL_INTERVAL_MS);
+    const maybeUnref = timer as unknown as { unref?: () => void };
+    if (typeof maybeUnref.unref === "function") {
+      maybeUnref.unref();
+    }
+    this.timer_ = timer;
+  }
+
+  dispose(): void {
+    this.disposed_ = true;
+    if (this.timer_ !== null) {
+      clearInterval(this.timer_);
+      this.timer_ = null;
+    }
+    this.injectedIds_.clear();
+  }
+
+  private async fetchWithTimeout(
+    url: string,
+    init: RequestInit
+  ): Promise<Response> {
+    const controller = new AbortController();
+    const timeout = setTimeout(
+      () => controller.abort(),
+      INBOX_REQUEST_TIMEOUT_MS
+    );
+    const maybeUnref = timeout as unknown as { unref?: () => void };
+    if (typeof maybeUnref.unref === "function") {
+      maybeUnref.unref();
+    }
+    try {
+      return await fetch(url, { ...init, signal: controller.signal });
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  private reportFailure(message: string): void {
+    if (this.failureReported_) {
+      return;
+    }
+    this.failureReported_ = true;
+    console.error(message);
+  }
+
+  private async poll(): Promise<void> {
+    if (this.disposed_ || this.polling_) {
+      return;
+    }
+    this.polling_ = true;
+    try {
+      const response = await this.fetchWithTimeout(this.inboxUrl_, {
+        headers: { Authorization: `Bearer ${this.token_}` },
+      });
+      const text = await response.text();
+      if (this.disposed_) {
+        return;
+      }
+      if (!response.ok) {
+        if (
+          response.status >= 400 &&
+          response.status < 500 &&
+          response.status !== 408 &&
+          response.status !== 429
+        ) {
+          this.reportFailure(
+            `agent-hub: inbox fetch rejected: HTTP ${response.status}`
+          );
+        }
+        return;
+      }
+      this.failureReported_ = false;
+      let payload: unknown;
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        return;
+      }
+      const record = asRecord(payload);
+      const messages = record?.messages;
+      if (!Array.isArray(messages)) {
+        return;
+      }
+      for (const raw of messages) {
+        if (this.disposed_) {
+          return;
+        }
+        const message = asRecord(raw);
+        if (
+          message === null ||
+          typeof message.id !== "number" ||
+          !Number.isInteger(message.id) ||
+          message.id <= 0 ||
+          typeof message.body !== "string"
+        ) {
+          continue;
+        }
+        await this.handleMessage(message, message.id);
+      }
+    } catch {
+      // Network and timeout failures retry on the next poll.
+    } finally {
+      this.polling_ = false;
+    }
+  }
+
+  private async handleMessage(
+    message: JsonRecord,
+    messageId: number
+  ): Promise<void> {
+    if (!this.injectedIds_.has(messageId)) {
+      try {
+        const details: JsonRecord = { message_id: messageId };
+        addStringField(details, "from_machine_id", message.from_machine_id);
+        addStringField(details, "from_session_id", message.from_session_id);
+        addNumberField(details, "created_at_ms", message.created_at_ms);
+        this.pi_.sendMessage(
+          {
+            customType: AGENT_MESSAGE_CUSTOM_TYPE,
+            content: formatAgentMessageContent(message),
+            display: true,
+            details,
+          },
+          { deliverAs: "steer", triggerTurn: true }
+        );
+      } catch {
+        if (!this.injectionFailureReported_) {
+          this.injectionFailureReported_ = true;
+          console.error(
+            "agent-hub: failed to inject agent message into pi session"
+          );
+        }
+        return;
+      }
+      this.injectionFailureReported_ = false;
+      this.injectedIds_.add(messageId);
+      if (this.injectedIds_.size > MAX_TRACKED_MESSAGE_IDS) {
+        const oldest = this.injectedIds_.values().next().value;
+        if (oldest !== undefined) {
+          this.injectedIds_.delete(oldest);
+        }
+      }
+    }
+    await this.ackMessage(messageId);
+  }
+
+  private async ackMessage(messageId: number): Promise<void> {
+    try {
+      const response = await this.fetchWithTimeout(this.ackUrl_, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.token_}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          session_id: this.sessionId_,
+          message_id: messageId,
+        }),
+      });
+      await response.text();
+      if (this.disposed_) {
+        return;
+      }
+      if (response.ok) {
+        this.injectedIds_.delete(messageId);
+        return;
+      }
+      if (
+        response.status >= 400 &&
+        response.status < 500 &&
+        response.status !== 408 &&
+        response.status !== 429
+      ) {
+        this.reportFailure(
+          `agent-hub: inbox ack rejected: HTTP ${response.status}`
+        );
+      }
+    } catch {
+      // Retry acknowledgement on the next poll without re-injecting.
+    }
+  }
+}
+
 export default function agentHubExtension(pi: ExtensionAPI): void {
   let initialized = false;
   let disabledNotified = false;
   let sessionId = "";
   let shipper: EventShipper | null = null;
+  let inbox: InboxConsumer | null = null;
 
   function initialize(ctx: ExtensionContext): boolean {
     if (initialized) {
@@ -573,6 +818,10 @@ export default function agentHubExtension(pi: ExtensionAPI): void {
     }
     sessionId = resolvedSessionId;
     shipper = new EventShipper(baseUrl, token);
+    if (inbox === null) {
+      inbox = new InboxConsumer(pi, baseUrl, token, resolvedSessionId);
+      inbox.start();
+    }
     return true;
   }
 
@@ -599,7 +848,15 @@ export default function agentHubExtension(pi: ExtensionAPI): void {
     }
   }
 
+  function stopInbox(): void {
+    if (inbox !== null) {
+      inbox.dispose();
+      inbox = null;
+    }
+  }
+
   function resetSession(): void {
+    stopInbox();
     initialized = false;
     sessionId = "";
   }
@@ -689,6 +946,7 @@ export default function agentHubExtension(pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
+    stopInbox();
     if (shipper === null) {
       resetSession();
       return;

@@ -67,7 +67,7 @@ http::status StatusForWorkerError(std::string_view code) {
   if (code == "store_error" || code.empty()) {
     return http::status::internal_server_error;
   }
-  if (code == "machine_not_found") {
+  if (code == "machine_not_found" || code == "message_not_found") {
     return http::status::not_found;
   }
   if (code == "capability_missing" || code == "lease_conflict" ||
@@ -75,6 +75,70 @@ http::status StatusForWorkerError(std::string_view code) {
     return http::status::conflict;
   }
   return http::status::bad_request;
+}
+
+int HexDigit(char c) {
+  if (c >= '0' && c <= '9') {
+    return c - '0';
+  }
+  if (c >= 'a' && c <= 'f') {
+    return c - 'a' + 10;
+  }
+  if (c >= 'A' && c <= 'F') {
+    return c - 'A' + 10;
+  }
+  return -1;
+}
+
+std::string DecodeQueryValue(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    const char c = text[i];
+    if (c == '+') {
+      out.push_back(' ');
+      continue;
+    }
+    if (c == '%' && i + 2 < text.size()) {
+      const int high = HexDigit(text[i + 1]);
+      const int low = HexDigit(text[i + 2]);
+      if (high >= 0 && low >= 0) {
+        out.push_back(static_cast<char>((high << 4) | low));
+        i += 2;
+        continue;
+      }
+    }
+    out.push_back(c);
+  }
+  return out;
+}
+
+bool FindQueryParam(std::string_view query, std::string_view key,
+                    std::string* out) {
+  std::size_t start = 0;
+  while (start <= query.size()) {
+    const std::size_t amp = query.find('&', start);
+    const std::string_view part =
+        query.substr(start, amp == std::string_view::npos
+                                ? std::string_view::npos
+                                : amp - start);
+    if (!part.empty()) {
+      const std::size_t equals = part.find('=');
+      const std::string name =
+          DecodeQueryValue(part.substr(0, equals));
+      if (name == key) {
+        *out = equals == std::string_view::npos
+                   ? std::string()
+                   : DecodeQueryValue(part.substr(equals + 1));
+        return true;
+      }
+    }
+    if (amp == std::string_view::npos) {
+      break;
+    }
+    start = amp + 1;
+  }
+  return false;
 }
 
 http::response<http::string_body> MakeJsonResponse(
@@ -97,7 +161,9 @@ IngestServer::IngestServer(Executor executor, std::string bind_address,
                            std::uint16_t port,
                            common::Sha256Digest token_hash,
                            AppendCallback append, AttachCallback attach,
-                           MessageCallback message)
+                           MessageCallback message,
+                           InboxFetchCallback inbox_fetch,
+                           InboxAckCallback inbox_ack)
     : executor_(std::move(executor)),
       bind_address_(std::move(bind_address)),
       port_(port),
@@ -105,6 +171,8 @@ IngestServer::IngestServer(Executor executor, std::string bind_address,
       append_(std::move(append)),
       attach_(std::move(attach)),
       message_(std::move(message)),
+      inbox_fetch_(std::move(inbox_fetch)),
+      inbox_ack_(std::move(inbox_ack)),
       acceptor_(executor_) {}
 
 IngestServer::~IngestServer() { Stop(); }
@@ -387,18 +455,180 @@ IngestServer::HandleMessageRequest(
 }
 
 asio::awaitable<http::response<http::string_body>>
+IngestServer::HandleInboxRequest(
+    const http::request<http::string_body>& request, std::string_view query) {
+  if (request.method() != http::verb::get) {
+    co_return MakeErrorResponse(http::status::method_not_allowed,
+                                "method_not_allowed", "GET required",
+                                request);
+  }
+  if (!IsAuthorized(request)) {
+    co_return MakeErrorResponse(http::status::unauthorized, "unauthorized",
+                                "valid ingest bearer token required",
+                                request);
+  }
+  std::string session_id;
+  if (!FindQueryParam(query, "session_id", &session_id) ||
+      session_id.empty()) {
+    co_return MakeErrorResponse(
+        http::status::bad_request, "invalid_request",
+        "session_id query parameter is required", request);
+  }
+  if (!inbox_fetch_) {
+    co_return MakeErrorResponse(http::status::service_unavailable,
+                                "worker_offline",
+                                "agent inbox is unavailable on this worker",
+                                request);
+  }
+  InboxFetchRequest fetch_request;
+  fetch_request.session_id = session_id;
+  auto waiter =
+      std::make_shared<RequestWaitState<protocol::AgentInbox>>(executor_);
+  inbox_fetch_(
+      std::move(fetch_request),
+      [waiter](common::Result<protocol::AgentInbox> result) {
+        if (waiter->done) {
+          return;
+        }
+        waiter->done = true;
+        waiter->result = std::move(result);
+        waiter->timer.cancel();
+      });
+  if (!waiter->done) {
+    waiter->timer.expires_after(kAttachRequestTimeout);
+    co_await waiter->timer.async_wait(asio::as_tuple(asio::use_awaitable));
+    if (!waiter->done) {
+      waiter->done = true;
+      co_return MakeErrorResponse(
+          http::status::gateway_timeout, "worker_timeout",
+          "timed out waiting for hub inbox response", request);
+    }
+  }
+  if (!waiter->result.ok()) {
+    const std::string& code = waiter->result.error_code();
+    co_return MakeErrorResponse(StatusForWorkerError(code),
+                                code.empty() ? "store_error" : code,
+                                waiter->result.error(), request);
+  }
+  const protocol::AgentInbox& inbox = waiter->result.value();
+  json::object body;
+  body["ok"] = true;
+  body["session_id"] = inbox.session_id;
+  json::array messages;
+  for (const protocol::AgentMessage& message : inbox.messages) {
+    messages.push_back(
+        json::value(protocol::AgentMessageToJson(message)));
+  }
+  body["messages"] = std::move(messages);
+  co_return MakeJsonResponse(http::status::ok, json::value(std::move(body)),
+                             request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+IngestServer::HandleInboxAckRequest(
+    const http::request<http::string_body>& request) {
+  if (request.method() != http::verb::post) {
+    co_return MakeErrorResponse(http::status::method_not_allowed,
+                                "method_not_allowed", "POST required",
+                                request);
+  }
+  if (!IsAuthorized(request)) {
+    co_return MakeErrorResponse(http::status::unauthorized, "unauthorized",
+                                "valid ingest bearer token required",
+                                request);
+  }
+  auto parsed = protocol::ParseJson(request.body());
+  if (!parsed.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                parsed.error(), request);
+  }
+  json::value value = std::move(parsed).TakeValue();
+  if (!value.is_object()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                "body must be a JSON object", request);
+  }
+  const json::object& object = value.as_object();
+  auto session_id = protocol::GetStringField(object, "session_id");
+  if (!session_id.ok() || session_id.value().empty()) {
+    co_return MakeErrorResponse(
+        http::status::bad_request, "invalid_request",
+        "session_id must be a non-empty string", request);
+  }
+  auto message_id = protocol::GetInt64Field(object, "message_id");
+  if (!message_id.ok() || message_id.value() < 1) {
+    co_return MakeErrorResponse(
+        http::status::bad_request, "invalid_request",
+        "message_id must be a positive integer", request);
+  }
+  if (!inbox_ack_) {
+    co_return MakeErrorResponse(http::status::service_unavailable,
+                                "worker_offline",
+                                "agent inbox is unavailable on this worker",
+                                request);
+  }
+  InboxAckRequest ack_request;
+  ack_request.session_id = std::move(session_id).TakeValue();
+  ack_request.message_id = message_id.value();
+  auto waiter =
+      std::make_shared<RequestWaitState<protocol::AgentMessage>>(executor_);
+  inbox_ack_(
+      std::move(ack_request),
+      [waiter](common::Result<protocol::AgentMessage> result) {
+        if (waiter->done) {
+          return;
+        }
+        waiter->done = true;
+        waiter->result = std::move(result);
+        waiter->timer.cancel();
+      });
+  if (!waiter->done) {
+    waiter->timer.expires_after(kAttachRequestTimeout);
+    co_await waiter->timer.async_wait(asio::as_tuple(asio::use_awaitable));
+    if (!waiter->done) {
+      waiter->done = true;
+      co_return MakeErrorResponse(
+          http::status::gateway_timeout, "worker_timeout",
+          "timed out waiting for hub inbox ack response", request);
+    }
+  }
+  if (!waiter->result.ok()) {
+    const std::string& code = waiter->result.error_code();
+    co_return MakeErrorResponse(StatusForWorkerError(code),
+                                code.empty() ? "store_error" : code,
+                                waiter->result.error(), request);
+  }
+  json::object body;
+  body["ok"] = true;
+  body["message"] =
+      protocol::AgentMessageToJson(waiter->result.value());
+  co_return MakeJsonResponse(http::status::ok, json::value(std::move(body)),
+                             request);
+}
+
+asio::awaitable<http::response<http::string_body>>
 IngestServer::HandleRequest(
     const http::request<http::string_body>& request) {
-  std::string_view target = request.target();
-  const std::size_t query_pos = target.find('?');
-  if (query_pos != std::string_view::npos) {
-    target = target.substr(0, query_pos);
-  }
+  const std::string_view raw_target = request.target();
+  const std::size_t query_pos = raw_target.find('?');
+  const std::string_view target =
+      query_pos == std::string_view::npos
+          ? raw_target
+          : raw_target.substr(0, query_pos);
+  const std::string_view query =
+      query_pos == std::string_view::npos
+          ? std::string_view()
+          : raw_target.substr(query_pos + 1);
   if (target == "/attach") {
     co_return co_await HandleAttachRequest(request);
   }
   if (target == "/messages") {
     co_return co_await HandleMessageRequest(request);
+  }
+  if (target == "/inbox") {
+    co_return co_await HandleInboxRequest(request, query);
+  }
+  if (target == "/inbox/ack") {
+    co_return co_await HandleInboxAckRequest(request);
   }
   if (request.method() == http::verb::get && target == "/healthz") {
     if (!IsAuthorized(request)) {

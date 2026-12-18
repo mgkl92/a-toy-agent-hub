@@ -783,6 +783,9 @@ function renderMessages(messages) {
         message.state + " · created " + formatTime(message.created_at_ms) +
           (message.delivered_at_ms
             ? " · delivered " + formatTime(message.delivered_at_ms)
+            : "") +
+          (message.consumed_at_ms
+            ? " · consumed " + formatTime(message.consumed_at_ms)
             : "")
       );
       const body = document.createElement("div");

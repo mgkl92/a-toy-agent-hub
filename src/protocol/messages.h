@@ -39,6 +39,8 @@ inline constexpr std::string_view kAttachSession = "attach_session";
 inline constexpr std::string_view kCheckpointExported = "checkpoint_exported";
 inline constexpr std::string_view kCheckpointImported = "checkpoint_imported";
 inline constexpr std::string_view kAgentMessageSend = "agent_message_send";
+inline constexpr std::string_view kAgentInboxFetch = "agent_inbox_fetch";
+inline constexpr std::string_view kAgentMessageConsume = "agent_message_consume";
 
 // Hub -> worker.
 inline constexpr std::string_view kWelcome = "welcome";
@@ -58,7 +60,10 @@ inline constexpr std::string_view kCheckpointExportRequest =
 inline constexpr std::string_view kCheckpointImportRequest =
     "checkpoint_import_request";
 inline constexpr std::string_view kAgentMessageSent = "agent_message_sent";
+inline constexpr std::string_view kAgentMessageConsumed =
+    "agent_message_consumed";
 inline constexpr std::string_view kAgentMessage = "agent_message";
+inline constexpr std::string_view kAgentInbox = "agent_inbox";
 
 // Hub -> WebUI notifications.
 inline constexpr std::string_view kMachine = "machine";
@@ -189,6 +194,21 @@ struct AgentMessage {
   std::string state;
   std::int64_t created_at_ms = 0;
   std::optional<std::int64_t> delivered_at_ms;
+  std::optional<std::int64_t> consumed_at_ms;
+};
+
+struct AgentInboxFetchRequest {
+  std::string session_id;
+};
+
+struct AgentMessageConsumeRequest {
+  std::string session_id;
+  std::int64_t message_id = 0;
+};
+
+struct AgentInbox {
+  std::string session_id;
+  std::vector<AgentMessage> messages;
 };
 
 struct CheckpointExportResult {
@@ -296,6 +316,10 @@ common::Result<CheckpointImportRequest> ParseCheckpointImportRequest(
     const boost::json::object& message);
 common::Result<AgentMessageSendRequest> ParseAgentMessageSend(
     const boost::json::object& message);
+common::Result<AgentInboxFetchRequest> ParseAgentInboxFetch(
+    const boost::json::object& message);
+common::Result<AgentMessageConsumeRequest> ParseAgentMessageConsume(
+    const boost::json::object& message);
 common::Result<TaskInfo> ParseTaskInfo(const boost::json::object& object);
 common::Result<LeaseInfo> ParseLeaseInfo(const boost::json::object& object);
 common::Result<GateInfo> ParseGateInfo(const boost::json::object& object);
@@ -325,6 +349,8 @@ common::Result<CheckpointExportResult> ParseCheckpointExported(
 common::Result<CheckpointImportResult> ParseCheckpointImported(
     const boost::json::object& message);
 common::Result<AgentMessage> ParseAgentMessageFrame(
+    const boost::json::object& message);
+common::Result<AgentInbox> ParseAgentInbox(
     const boost::json::object& message);
 
 boost::json::object AgentMessageToJson(const AgentMessage& message);
@@ -362,6 +388,11 @@ std::string BuildCheckpointImportedError(
     std::string_view correlation_id = {});
 std::string BuildAgentMessageSend(const AgentMessageSendRequest& request,
                                   std::string_view correlation_id = {});
+std::string BuildAgentInboxFetch(const AgentInboxFetchRequest& request,
+                                 std::string_view correlation_id = {});
+std::string BuildAgentMessageConsume(
+    const AgentMessageConsumeRequest& request,
+    std::string_view correlation_id = {});
 
 // Builds serialized hub -> worker frames. Responses echo the correlation id
 // of the request they answer when one was supplied.
@@ -397,7 +428,11 @@ std::string BuildCheckpointImportRequest(
     std::string_view correlation_id = {});
 std::string BuildAgentMessageSent(const boost::json::object& message,
                                   std::string_view correlation_id = {});
+std::string BuildAgentMessageConsumed(const boost::json::object& message,
+                                      std::string_view correlation_id = {});
 std::string BuildAgentMessage(const boost::json::object& message);
+std::string BuildAgentInbox(const AgentInbox& inbox,
+                            std::string_view correlation_id = {});
 
 // Builds serialized hub -> WebUI notification frames.
 std::string BuildMachineNotification(std::string_view machine_id);

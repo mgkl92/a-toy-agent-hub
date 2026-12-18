@@ -235,6 +235,16 @@ boost::json::object ObjectField(const boost::json::object& object,
   return value->as_object();
 }
 
+boost::json::array ArrayField(const boost::json::object& object,
+                              std::string_view key) {
+  const boost::json::value* value = object.if_contains(key);
+  if (value == nullptr || !value->is_array()) {
+    ADD_FAILURE() << "missing array field: " << key;
+    return {};
+  }
+  return value->get_array();
+}
+
 std::string WithCorrelation(boost::json::object object,
                             std::string_view correlation_id) {
   if (!correlation_id.empty()) {
@@ -6228,6 +6238,102 @@ TEST_F(HubBlackBoxTest, AgentMessageProtocolValidationAndOnlinePush) {
   EXPECT_EQ(parsed_message.value().id, message_id);
   EXPECT_EQ(parsed_message.value().body, "hello");
   EXPECT_EQ(parsed_message.value().state, "queued");
+
+  boost::json::object inbox_request;
+  inbox_request["type"] = protocol::message_type::kAgentInboxFetch;
+  inbox_request["session_id"] = "session-b";
+  inbox_request["correlation_id"] = "inbox-queued";
+  ASSERT_TRUE(RequestJson(&worker_b, protocol::SerializeJson(inbox_request),
+                          &response));
+  EXPECT_EQ(StringField(response, "type"), "agent_inbox");
+  EXPECT_EQ(StringField(response, "correlation_id"), "inbox-queued");
+  EXPECT_EQ(StringField(response, "session_id"), "session-b");
+  EXPECT_TRUE(ArrayField(response, "messages").empty());
+
+  boost::json::object consume_request;
+  consume_request["type"] = protocol::message_type::kAgentMessageConsume;
+  consume_request["session_id"] = "session-b";
+  consume_request["message_id"] = message_id;
+  consume_request["correlation_id"] = "consume-queued";
+  ASSERT_TRUE(RequestJson(&worker_b, protocol::SerializeJson(consume_request),
+                          &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "invalid_state");
+  EXPECT_EQ(StringField(response, "correlation_id"), "consume-queued");
+
+  boost::json::object malformed_fetch;
+  malformed_fetch["type"] = protocol::message_type::kAgentInboxFetch;
+  malformed_fetch["correlation_id"] = "inbox-malformed";
+  ASSERT_TRUE(RequestJson(&worker_b, protocol::SerializeJson(malformed_fetch),
+                          &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "invalid_message");
+
+  boost::json::object malformed_consume;
+  malformed_consume["type"] = protocol::message_type::kAgentMessageConsume;
+  malformed_consume["session_id"] = "session-b";
+  malformed_consume["message_id"] = 0;
+  ASSERT_TRUE(
+      RequestJson(&worker_b, protocol::SerializeJson(malformed_consume),
+                  &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "invalid_message");
+
+  boost::json::object delivery_payload;
+  delivery_payload["message_id"] = message_id;
+  ASSERT_TRUE(worker_b.Send(MakeEventFrame("session-b", 1,
+                                           "agent_message",
+                                           delivery_payload)));
+  ASSERT_TRUE(worker_b.Recv(&frame));
+  EXPECT_EQ(StringField(ParseObject(frame), "type"), "cursor_ack");
+
+  inbox_request["correlation_id"] = "inbox-delivered";
+  ASSERT_TRUE(RequestJson(&worker_b, protocol::SerializeJson(inbox_request),
+                          &response));
+  EXPECT_EQ(StringField(response, "type"), "agent_inbox");
+  EXPECT_EQ(StringField(response, "correlation_id"), "inbox-delivered");
+  boost::json::array inbox_messages = ArrayField(response, "messages");
+  ASSERT_EQ(inbox_messages.size(), 1u);
+  ASSERT_TRUE(inbox_messages[0].is_object());
+  const boost::json::object& inbox_message = inbox_messages[0].as_object();
+  EXPECT_EQ(IntField(inbox_message, "id"), message_id);
+  EXPECT_EQ(StringField(inbox_message, "state"), "delivered");
+  EXPECT_GT(IntField(inbox_message, "delivered_at_ms"), 0);
+  EXPECT_TRUE(inbox_message.if_contains("consumed_at_ms") != nullptr);
+  EXPECT_TRUE(inbox_message.if_contains("consumed_at_ms")->is_null());
+
+  consume_request["session_id"] = "other-session";
+  consume_request["correlation_id"] = "consume-wrong-session";
+  ASSERT_TRUE(RequestJson(&worker_b, protocol::SerializeJson(consume_request),
+                          &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "message_not_found");
+
+  consume_request["session_id"] = "session-b";
+  consume_request["correlation_id"] = "consume-1";
+  ASSERT_TRUE(RequestJson(&worker_b, protocol::SerializeJson(consume_request),
+                          &response));
+  ASSERT_EQ(StringField(response, "type"), "agent_message_consumed");
+  EXPECT_EQ(StringField(response, "correlation_id"), "consume-1");
+  const boost::json::object consumed = ObjectField(response, "message");
+  EXPECT_EQ(IntField(consumed, "id"), message_id);
+  EXPECT_EQ(StringField(consumed, "state"), "consumed");
+  const std::int64_t consumed_at_ms = IntField(consumed, "consumed_at_ms");
+  EXPECT_GT(consumed_at_ms, 0);
+
+  consume_request["correlation_id"] = "consume-2";
+  ASSERT_TRUE(RequestJson(&worker_b, protocol::SerializeJson(consume_request),
+                          &response));
+  ASSERT_EQ(StringField(response, "type"), "agent_message_consumed");
+  EXPECT_EQ(StringField(response, "correlation_id"), "consume-2");
+  EXPECT_EQ(IntField(ObjectField(response, "message"), "consumed_at_ms"),
+            consumed_at_ms);
+
+  inbox_request["correlation_id"] = "inbox-consumed";
+  ASSERT_TRUE(RequestJson(&worker_b, protocol::SerializeJson(inbox_request),
+                          &response));
+  EXPECT_EQ(StringField(response, "type"), "agent_inbox");
+  EXPECT_TRUE(ArrayField(response, "messages").empty());
 }
 
 TEST_F(HubBlackBoxTest, AgentMessageQueuesAndDeliversThroughWorkerIngest) {
@@ -6412,6 +6518,132 @@ TEST_F(HubBlackBoxTest, AgentMessageQueuesAndDeliversThroughWorkerIngest) {
   ASSERT_TRUE(worker_b.Recv(&frame));
   EXPECT_TRUE(WaitForMessageState(cookie, second_id, "delivered",
                                   std::chrono::seconds(5)));
+}
+
+TEST_F(HubBlackBoxTest, AgentInboxLoopbackFetchAndConsume) {
+  ASSERT_TRUE(StartWorker("run"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  WsClient ui;
+  ASSERT_TRUE(ConnectUi(&ui, cookie));
+
+  HttpResponse response;
+  ASSERT_TRUE(PostWorkerMessage(worker_ingest_port_, "sender-session",
+                                "machine-a", "inbox-session",
+                                "hello inbox", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const std::int64_t message_id =
+      IntField(ObjectField(ParseObject(response.body), "message"), "id");
+  ASSERT_GT(message_id, 0);
+  ASSERT_TRUE(WaitForMessageState(cookie, message_id, "delivered",
+                                  std::chrono::seconds(5)));
+
+  const auto auth = std::string("Bearer ") + kIngestToken;
+  ASSERT_TRUE(HttpRequest(worker_ingest_port_, "GET",
+                          "/inbox?session_id=inbox-session", "", {}, &response));
+  EXPECT_EQ(response.status, 401u);
+  ASSERT_TRUE(HttpRequest(worker_ingest_port_, "POST",
+                          "/inbox?session_id=inbox-session", "",
+                          {{"Authorization", auth}}, &response));
+  EXPECT_EQ(response.status, 405u);
+  ASSERT_TRUE(HttpRequest(worker_ingest_port_, "GET", "/inbox", "",
+                          {{"Authorization", auth}}, &response));
+  EXPECT_EQ(response.status, 400u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_request");
+  ASSERT_TRUE(HttpRequest(worker_ingest_port_, "GET",
+                          "/inbox?session_id=inbox-session", "",
+                          {{"Authorization", auth}}, &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const boost::json::object inbox = ParseObject(response.body);
+  EXPECT_TRUE(BoolField(inbox, "ok"));
+  EXPECT_EQ(StringField(inbox, "session_id"), "inbox-session");
+  const boost::json::array inbox_messages = ArrayField(inbox, "messages");
+  ASSERT_EQ(inbox_messages.size(), 1u);
+  ASSERT_TRUE(inbox_messages[0].is_object());
+  const boost::json::object& inbox_message = inbox_messages[0].as_object();
+  EXPECT_EQ(IntField(inbox_message, "id"), message_id);
+  EXPECT_EQ(StringField(inbox_message, "state"), "delivered");
+  EXPECT_EQ(StringField(inbox_message, "body"), "hello inbox");
+  ASSERT_TRUE(HttpRequest(worker_ingest_port_, "GET",
+                          "/inbox?session_id=other-session", "",
+                          {{"Authorization", auth}}, &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  EXPECT_TRUE(ArrayField(ParseObject(response.body), "messages").empty());
+
+  ASSERT_TRUE(HttpRequest(worker_ingest_port_, "POST", "/inbox/ack",
+                          "", {}, &response));
+  EXPECT_EQ(response.status, 401u);
+  ASSERT_TRUE(HttpRequest(worker_ingest_port_, "GET", "/inbox/ack", "",
+                          {{"Authorization", auth}}, &response));
+  EXPECT_EQ(response.status, 405u);
+  ASSERT_TRUE(HttpRequest(worker_ingest_port_, "POST", "/inbox/ack",
+                          "not json",
+                          {{"Authorization", auth},
+                           {"Content-Type", "application/json"}},
+                          &response));
+  EXPECT_EQ(response.status, 400u);
+
+  boost::json::object ack_body;
+  ack_body["session_id"] = "other-session";
+  ack_body["message_id"] = message_id;
+  ASSERT_TRUE(HttpRequest(
+      worker_ingest_port_, "POST", "/inbox/ack",
+      protocol::SerializeJson(ack_body),
+      {{"Authorization", auth}, {"Content-Type", "application/json"}},
+      &response));
+  EXPECT_EQ(response.status, 404u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "message_not_found");
+
+  ack_body["session_id"] = "inbox-session";
+  ASSERT_TRUE(HttpRequest(
+      worker_ingest_port_, "POST", "/inbox/ack",
+      protocol::SerializeJson(ack_body),
+      {{"Authorization", auth}, {"Content-Type", "application/json"}},
+      &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const boost::json::object acked = ParseObject(response.body);
+  EXPECT_TRUE(BoolField(acked, "ok"));
+  const boost::json::object consumed_message =
+      ObjectField(acked, "message");
+  EXPECT_EQ(IntField(consumed_message, "id"), message_id);
+  EXPECT_EQ(StringField(consumed_message, "state"), "consumed");
+  const std::int64_t consumed_at_ms =
+      IntField(consumed_message, "consumed_at_ms");
+  EXPECT_GT(consumed_at_ms, 0);
+
+  ASSERT_TRUE(HttpRequest(
+      worker_ingest_port_, "POST", "/inbox/ack",
+      protocol::SerializeJson(ack_body),
+      {{"Authorization", auth}, {"Content-Type", "application/json"}},
+      &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  EXPECT_EQ(IntField(ObjectField(ParseObject(response.body), "message"),
+                     "consumed_at_ms"),
+            consumed_at_ms);
+
+  ASSERT_TRUE(HttpRequest(worker_ingest_port_, "GET",
+                          "/inbox?session_id=inbox-session", "",
+                          {{"Authorization", auth}}, &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  EXPECT_TRUE(ArrayField(ParseObject(response.body), "messages").empty());
+  boost::json::object consumed_snapshot;
+  ASSERT_TRUE(WaitForMessageState(cookie, message_id, "consumed",
+                                  std::chrono::seconds(2),
+                                  &consumed_snapshot));
+  EXPECT_EQ(IntField(consumed_snapshot, "consumed_at_ms"), consumed_at_ms);
+  boost::json::object consumed_notice;
+  ASSERT_TRUE(RecvNotificationOfType(&ui, "agent_message", &consumed_notice))
+      << ReadFileOrEmpty(log_path_);
+  EXPECT_EQ(IntField(consumed_notice, "message_id"), message_id);
 }
 
 }  // namespace

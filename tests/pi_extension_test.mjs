@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -258,13 +259,18 @@ async function fetchSessions(hub) {
 
 function createFakePi() {
   const handlers = new Map();
+  const sentMessages = [];
   return {
+    sentMessages,
     api: {
       on(name, handler) {
         const list = handlers.get(name) ?? [];
         list.push(handler);
         handlers.set(name, list);
         return () => {};
+      },
+      sendMessage(message, options) {
+        sentMessages.push({ message, options });
       },
     },
     async emit(name, event, ctx) {
@@ -584,6 +590,104 @@ async function runMainScenario(hub, ingestPort, spoolPath) {
   }
 }
 
+async function runInboxScenario(hub, ingestPort, spoolPath) {
+  setEnv({
+    AGENT_HUB_INGEST_URL: `http://127.0.0.1:${ingestPort}`,
+    AGENT_HUB_INGEST_TOKEN: "test-ingest-token",
+    AGENT_HUB_SESSION_ID: "inbox-session",
+  });
+  let workerProcess = null;
+  try {
+    workerProcess = await startWorker(hub.wsUrl, ingestPort, spoolPath);
+    const fake = createFakePi();
+    factory(fake.api);
+    const { ctx } = createFakeContext({ localSessionId: "pi-local-inbox" });
+    await fake.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      ctx
+    );
+    await waitForEvents(hub, "inbox-session", 1);
+
+    const sendResponse = await fetch(
+      `http://127.0.0.1:${ingestPort}/messages`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-ingest-token",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          session_id: "sender-session",
+          target_machine_id: "machine-a",
+          target_session_id: "inbox-session",
+          body: "hello from hub",
+        }),
+      }
+    );
+    assert.equal(sendResponse.status, 200);
+    const sent = await sendResponse.json();
+    const messageId = sent.message.id;
+    assert.equal(typeof messageId, "number");
+
+    await waitFor(
+      () => fake.sentMessages.length >= 1,
+      10000,
+      "agent message injection"
+    );
+    assert.equal(fake.sentMessages.length, 1);
+    const injection = fake.sentMessages[0];
+    assert.equal(injection.message.customType, "agent-hub-message");
+    assert.equal(injection.message.display, true);
+    assert.equal(injection.options.deliverAs, "steer");
+    assert.equal(injection.options.triggerTurn, true);
+    assert.match(
+      injection.message.content,
+      new RegExp(`#${messageId}\\b`)
+    );
+    assert.match(injection.message.content, /hello from hub/);
+    assert.equal(injection.message.details.message_id, messageId);
+    assert.equal(injection.message.details.from_machine_id, "machine-a");
+    assert.equal(injection.message.details.from_session_id, "sender-session");
+    assert.equal(typeof injection.message.details.created_at_ms, "number");
+
+    await waitFor(
+      async () => {
+        const response = await fetch(`${hub.url}/api/messages`, {
+          headers: { Cookie: hub.cookie },
+        });
+        assert.equal(response.status, 200);
+        const messages = await response.json();
+        const match = messages.find((item) => item.id === messageId);
+        return match && match.state === "consumed" ? match : null;
+      },
+      10000,
+      "agent message consumption"
+    );
+    const events = await waitForEvents(hub, "inbox-session", 2);
+    assert.deepEqual(
+      events.map((event) => event.event_type),
+      ["session_start", "agent_message"]
+    );
+    assert.equal(events[1].payload.message_id, messageId);
+    assert.equal(events[1].payload.from_machine_id, "machine-a");
+    assert.equal(events[1].payload.from_session_id, "sender-session");
+    assert.equal(events[1].payload.body, "hello from hub");
+
+    await sleep(700);
+    assert.equal(fake.sentMessages.length, 1);
+
+    await fake.emit(
+      "session_shutdown",
+      { type: "session_shutdown", reason: "quit" },
+      ctx
+    );
+    await waitForEvents(hub, "inbox-session", 3);
+  } finally {
+    await stopProcess(workerProcess);
+  }
+}
+
 async function runLocalSessionScenario(hub, ingestPort, spoolPath) {
   setEnv({
     AGENT_HUB_INGEST_URL: `http://127.0.0.1:${ingestPort}`,
@@ -650,6 +754,125 @@ async function runLocalSessionScenario(hub, ingestPort, spoolPath) {
     assert.equal(session.label, "");
   } finally {
     await stopProcess(workerProcess);
+  }
+}
+
+async function runInboxAckRetryScenario() {
+  const message = {
+    id: 7,
+    from_machine_id: "machine-b",
+    from_session_id: "sender-session",
+    to_machine_id: "machine-a",
+    to_session_id: "retry-session",
+    body: "retry me",
+    state: "delivered",
+    created_at_ms: 1234,
+    delivered_at_ms: 1235,
+    consumed_at_ms: null,
+  };
+  let consumed = false;
+  let ackCalls = 0;
+  let eventCalls = 0;
+  let inboxRequests = 0;
+  const server = http.createServer((request, response) => {
+    const chunks = [];
+    request.on("data", (chunk) => chunks.push(chunk));
+    request.on("end", () => {
+      const url = new URL(request.url, "http://127.0.0.1");
+      const authorized =
+        request.headers.authorization === "Bearer test-ingest-token";
+      if (url.pathname === "/events" && request.method === "POST") {
+        eventCalls += 1;
+        response.writeHead(authorized ? 200 : 401, {
+          "Content-Type": "application/json",
+        });
+        response.end(
+          authorized
+            ? JSON.stringify({ ok: true, session_id: "retry-session", seq: 1 })
+            : JSON.stringify({ error: "unauthorized" })
+        );
+        return;
+      }
+      if (url.pathname === "/inbox" && request.method === "GET") {
+        inboxRequests += 1;
+        if (
+          !authorized ||
+          url.searchParams.get("session_id") !== "retry-session"
+        ) {
+          response.writeHead(401, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ error: "unauthorized" }));
+          return;
+        }
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(
+          JSON.stringify({
+            ok: true,
+            session_id: "retry-session",
+            messages: consumed ? [] : [message],
+          })
+        );
+        return;
+      }
+      if (url.pathname === "/inbox/ack" && request.method === "POST") {
+        ackCalls += 1;
+        if (!authorized) {
+          response.writeHead(401, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ error: "unauthorized" }));
+          return;
+        }
+        if (ackCalls === 1) {
+          response.writeHead(500, { "Content-Type": "application/json" });
+          response.end(JSON.stringify({ error: "temporary" }));
+          return;
+        }
+        consumed = true;
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(
+          JSON.stringify({
+            ok: true,
+            message: { ...message, state: "consumed", consumed_at_ms: 2000 },
+          })
+        );
+        return;
+      }
+      response.writeHead(404, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ error: "not_found" }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    setEnv({
+      AGENT_HUB_INGEST_URL: `http://127.0.0.1:${port}`,
+      AGENT_HUB_INGEST_TOKEN: "test-ingest-token",
+      AGENT_HUB_SESSION_ID: "retry-session",
+    });
+    const fake = createFakePi();
+    factory(fake.api);
+    const { ctx } = createFakeContext({ localSessionId: "pi-local-retry" });
+    await fake.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      ctx
+    );
+    await waitFor(
+      () => consumed && fake.sentMessages.length >= 1,
+      10000,
+      "inbox acknowledgement retry"
+    );
+    await sleep(700);
+    assert.equal(fake.sentMessages.length, 1);
+    assert.equal(fake.sentMessages[0].message.details.message_id, 7);
+    assert.equal(ackCalls, 2);
+    assert.ok(inboxRequests >= 2);
+    await fake.emit(
+      "session_shutdown",
+      { type: "session_shutdown", reason: "quit" },
+      ctx
+    );
+    await waitFor(() => eventCalls >= 2, 5000, "extension event delivery");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
   }
 }
 
@@ -724,11 +947,15 @@ const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-pi-"));
 let hub = null;
 try {
   await runDisabledScenarios();
+  await runInboxAckRetryScenario();
   hub = await startHub(tempDir);
   const ingestPort = await pickFreePort();
   const spoolPath = path.join(tempDir, "worker.spool");
   await runMainScenario(hub, ingestPort, spoolPath);
   await runLocalSessionScenario(hub, ingestPort, spoolPath);
+  const inboxIngestPort = await pickFreePort();
+  const inboxSpoolPath = path.join(tempDir, "worker-inbox.spool");
+  await runInboxScenario(hub, inboxIngestPort, inboxSpoolPath);
   console.log("pi extension tests passed");
 } finally {
   for (const key of envKeys) {

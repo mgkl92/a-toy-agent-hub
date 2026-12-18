@@ -30,9 +30,10 @@ namespace {
 
 using ErrorCode = boost::system::error_code;
 
-constexpr int kSchemaVersion = 5;
+constexpr int kSchemaVersion = 6;
 constexpr int kMaxEventSnapshotLimit = 500;
 constexpr int kMaxAlertSnapshotLimit = 500;
+constexpr int kMaxAgentInboxPage = 100;
 
 constexpr char kSchemaSql[] = R"SQL(
 BEGIN IMMEDIATE;
@@ -176,11 +177,12 @@ CREATE TABLE IF NOT EXISTS agent_messages (
   body TEXT NOT NULL,
   state TEXT NOT NULL DEFAULT 'queued',
   created_at_ms INTEGER NOT NULL,
-  delivered_at_ms INTEGER
+  delivered_at_ms INTEGER,
+  consumed_at_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS agent_messages_target_idx
   ON agent_messages(to_machine_id, state, id);
-PRAGMA user_version = 5;
+PRAGMA user_version = 6;
 COMMIT;
 )SQL";
 
@@ -200,6 +202,13 @@ CREATE TABLE agent_messages (
 CREATE INDEX agent_messages_target_idx
   ON agent_messages(to_machine_id, state, id);
 PRAGMA user_version = 5;
+COMMIT;
+)SQL";
+
+constexpr char kMigrationV5ToV6Sql[] = R"SQL(
+BEGIN IMMEDIATE;
+ALTER TABLE agent_messages ADD COLUMN consumed_at_ms INTEGER;
+PRAGMA user_version = 6;
 COMMIT;
 )SQL";
 
@@ -658,7 +667,7 @@ CheckpointRecord ReadCheckpointRow(SqliteStatement& stmt) {
 
 constexpr char kAgentMessageColumns[] =
     "id, from_machine_id, from_session_id, to_machine_id, to_session_id, "
-    "body, state, created_at_ms, delivered_at_ms";
+    "body, state, created_at_ms, delivered_at_ms, consumed_at_ms";
 
 std::string AgentMessageSelectSql(std::string_view tail) {
   return "SELECT " + std::string(kAgentMessageColumns) + " " +
@@ -677,6 +686,9 @@ protocol::AgentMessage ReadAgentMessageRow(SqliteStatement& stmt) {
   message.created_at_ms = stmt.ColumnInt64(7);
   if (!stmt.IsNull(8)) {
     message.delivered_at_ms = stmt.ColumnInt64(8);
+  }
+  if (!stmt.IsNull(9)) {
+    message.consumed_at_ms = stmt.ColumnInt64(9);
   }
   return message;
 }
@@ -1286,6 +1298,8 @@ bool Store::Migrate(std::string* error) {
       script = kMigrationV3ToV4Sql;
     } else if (current == 4) {
       script = kMigrationV4ToV5Sql;
+    } else if (current == 5) {
+      script = kMigrationV5ToV6Sql;
     }
     if (script == nullptr || !writer_db_.Exec(script, &exec_error)) {
       if (error != nullptr) {
@@ -2835,6 +2849,137 @@ void Store::PendingAgentMessagesForMachineAsync(
         }
         return common::Result<std::vector<protocol::AgentMessage>>::Success(
             std::move(messages));
+      },
+      std::move(complete));
+}
+
+void Store::ListAgentInboxAsync(
+    std::string machine_id, std::string session_id,
+    ResultCompletion<std::vector<protocol::AgentMessage>> complete) {
+  SubmitDb<std::vector<protocol::AgentMessage>>(
+      [machine_id = std::move(machine_id),
+       session_id = std::move(session_id)](sqlite3* db) mutable
+          -> common::Result<std::vector<protocol::AgentMessage>> {
+        ErrorCode ec;
+        SqliteStatement stmt = PrepareOn(
+            db,
+            AgentMessageSelectSql(
+                "FROM agent_messages WHERE to_machine_id = ? "
+                "AND to_session_id = ? AND state = 'delivered' "
+                "AND consumed_at_ms IS NULL ORDER BY id ASC LIMIT ?;"),
+            &ec);
+        if (!stmt) {
+          return common::Result<std::vector<protocol::AgentMessage>>::Failure(
+              ec.message());
+        }
+        stmt.BindText(1, machine_id);
+        stmt.BindText(2, session_id);
+        stmt.BindInt64(3, kMaxAgentInboxPage);
+        std::vector<protocol::AgentMessage> messages;
+        int rc = SQLITE_OK;
+        while ((rc = stmt.Step()) == SQLITE_ROW) {
+          messages.push_back(ReadAgentMessageRow(stmt));
+        }
+        if (rc != SQLITE_DONE) {
+          return common::Result<std::vector<protocol::AgentMessage>>::Failure(
+              SqlError(rc).message());
+        }
+        return common::Result<std::vector<protocol::AgentMessage>>::Success(
+            std::move(messages));
+      },
+      std::move(complete));
+}
+
+void Store::ConsumeAgentMessageAsync(
+    std::string machine_id, std::string session_id,
+    std::int64_t message_id,
+    ResultCompletion<protocol::AgentMessage> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<protocol::AgentMessage>(
+      [machine_id = std::move(machine_id),
+       session_id = std::move(session_id), message_id,
+       now_ms](sqlite3* db) mutable
+          -> common::Result<protocol::AgentMessage> {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<protocol::AgentMessage>::Failure(
+              ec.message());
+        }
+        protocol::AgentMessage existing;
+        {
+          SqliteStatement select_stmt = PrepareOn(
+              db, AgentMessageSelectSql("FROM agent_messages WHERE id = ?;"),
+              &ec);
+          if (!select_stmt) {
+            return RollbackDbFailure<protocol::AgentMessage>(db,
+                                                             ec.message());
+          }
+          select_stmt.BindInt64(1, message_id);
+          const int rc = select_stmt.Step();
+          if (rc == SQLITE_DONE) {
+            return RollbackBusinessFailure<protocol::AgentMessage>(
+                db, "message_not_found", "agent message not found");
+          }
+          if (rc != SQLITE_ROW) {
+            return RollbackDbFailure<protocol::AgentMessage>(
+                db, SqlError(rc).message());
+          }
+          existing = ReadAgentMessageRow(select_stmt);
+        }
+        if (existing.to_machine_id != machine_id ||
+            existing.to_session_id != session_id) {
+          return RollbackBusinessFailure<protocol::AgentMessage>(
+              db, "message_not_found", "agent message not found");
+        }
+        if (existing.state == "consumed") {
+          RollbackTransaction(db);
+          return common::Result<protocol::AgentMessage>::Success(
+              std::move(existing));
+        }
+        if (existing.state != "delivered") {
+          return RollbackBusinessFailure<protocol::AgentMessage>(
+              db, "invalid_state", "agent message has not been delivered");
+        }
+        {
+          SqliteStatement update_stmt = PrepareOn(
+              db,
+              "UPDATE agent_messages SET state = 'consumed', "
+              "consumed_at_ms = ? WHERE id = ? AND state = 'delivered';",
+              &ec);
+          if (!update_stmt) {
+            return RollbackDbFailure<protocol::AgentMessage>(db,
+                                                             ec.message());
+          }
+          update_stmt.BindInt64(1, now_ms);
+          update_stmt.BindInt64(2, message_id);
+          if (!CheckStep(update_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<protocol::AgentMessage>(db,
+                                                             ec.message());
+          }
+        }
+        protocol::AgentMessage consumed;
+        {
+          SqliteStatement select_stmt = PrepareOn(
+              db, AgentMessageSelectSql("FROM agent_messages WHERE id = ?;"),
+              &ec);
+          if (!select_stmt) {
+            return RollbackDbFailure<protocol::AgentMessage>(db,
+                                                             ec.message());
+          }
+          select_stmt.BindInt64(1, message_id);
+          const int rc = select_stmt.Step();
+          if (rc != SQLITE_ROW) {
+            return RollbackDbFailure<protocol::AgentMessage>(
+                db, SqlError(rc == SQLITE_DONE ? SQLITE_ERROR : rc).message());
+          }
+          consumed = ReadAgentMessageRow(select_stmt);
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<protocol::AgentMessage>(db,
+                                                           ec.message());
+        }
+        return common::Result<protocol::AgentMessage>::Success(
+            std::move(consumed));
       },
       std::move(complete));
 }

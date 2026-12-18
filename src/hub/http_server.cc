@@ -791,6 +791,10 @@ struct WorkerConnection : public WsConnectionBase {
       HandleAttachSession(object, correlation_id);
     } else if (type == protocol::message_type::kAgentMessageSend) {
       HandleAgentMessageSend(object, correlation_id);
+    } else if (type == protocol::message_type::kAgentInboxFetch) {
+      HandleAgentInboxFetch(object, correlation_id);
+    } else if (type == protocol::message_type::kAgentMessageConsume) {
+      HandleAgentMessageConsume(object, correlation_id);
     } else {
       SendError("unknown_type",
                 "unsupported message type: " + std::string(type),
@@ -1182,6 +1186,85 @@ struct WorkerConnection : public WsConnectionBase {
                 LOG(INFO) << "agent message queued: message_id=" << message.id
                           << " from_machine_id=" << message.from_machine_id
                           << " to_machine_id=" << message.to_machine_id;
+              });
+        });
+  }
+
+  void HandleAgentInboxFetch(const json::object& object,
+                             std::string_view correlation_id) {
+    if (!RequireRegistered(protocol::message_type::kAgentInboxFetch,
+                           correlation_id)) {
+      return;
+    }
+    auto parsed = protocol::ParseAgentInboxFetch(object);
+    if (!parsed.ok()) {
+      SendError("invalid_message", parsed.error(), correlation_id);
+      return;
+    }
+    auto self = std::static_pointer_cast<WorkerConnection>(shared_from_this());
+    std::string correlation(correlation_id);
+    const std::string session_id = parsed.value().session_id;
+    store->ListAgentInboxAsync(
+        machine_id, session_id,
+        [self, correlation = std::move(correlation), session_id](
+            common::Result<std::vector<protocol::AgentMessage>> result) {
+          asio::post(
+              self->executor,
+              [self, result = std::move(result), correlation, session_id]() {
+                if (!result.ok()) {
+                  self->HandleStoreError(
+                      result, "failed to load agent inbox", correlation);
+                  return;
+                }
+                protocol::AgentInbox inbox;
+                inbox.session_id = session_id;
+                inbox.messages = result.value();
+                self->PushFrame(
+                    protocol::BuildAgentInbox(inbox, correlation));
+              });
+        });
+  }
+
+  void HandleAgentMessageConsume(const json::object& object,
+                                 std::string_view correlation_id) {
+    if (!RequireRegistered(protocol::message_type::kAgentMessageConsume,
+                           correlation_id)) {
+      return;
+    }
+    auto parsed = protocol::ParseAgentMessageConsume(object);
+    if (!parsed.ok()) {
+      SendError("invalid_message", parsed.error(), correlation_id);
+      return;
+    }
+    auto self = std::static_pointer_cast<WorkerConnection>(shared_from_this());
+    std::string correlation(correlation_id);
+    const std::string session_id = parsed.value().session_id;
+    const std::int64_t message_id = parsed.value().message_id;
+    store->ConsumeAgentMessageAsync(
+        machine_id, session_id, message_id,
+        [self, correlation = std::move(correlation)](
+            common::Result<protocol::AgentMessage> result) {
+          asio::post(
+              self->executor,
+              [self, result = std::move(result), correlation]() {
+                if (!result.ok()) {
+                  self->HandleStoreError(
+                      result, "failed to consume agent message",
+                      correlation);
+                  return;
+                }
+                const protocol::AgentMessage& message = result.value();
+                const boost::json::object message_json =
+                    protocol::AgentMessageToJson(message);
+                self->PushFrame(protocol::BuildAgentMessageConsumed(
+                    message_json, correlation));
+                if (self->broadcaster != nullptr) {
+                  self->broadcaster->NotifyAgentMessage(message.id);
+                }
+                LOG(INFO) << "agent message consumed: message_id="
+                          << message.id
+                          << " to_machine_id=" << message.to_machine_id
+                          << " to_session_id=" << message.to_session_id;
               });
         });
   }

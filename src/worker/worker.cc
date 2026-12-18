@@ -101,6 +101,10 @@ class ConnectionControl {
                              IngestServer::AttachCompletion complete) = 0;
   virtual void SendAgentMessage(IngestServer::MessageRequest request,
                                 IngestServer::MessageCompletion complete) = 0;
+  virtual void FetchInbox(IngestServer::InboxFetchRequest request,
+                          IngestServer::InboxFetchCompletion complete) = 0;
+  virtual void AckInbox(IngestServer::InboxAckRequest request,
+                        IngestServer::MessageCompletion complete) = 0;
   virtual void OnLocalSessionEvent(const std::string& session_id,
                                    const std::string& event_type) = 0;
 };
@@ -171,6 +175,46 @@ class Connection : public ConnectionControl,
           }
           self->HandleAgentMessageRequest(std::move(request),
                                           std::move(complete));
+        });
+  }
+
+  void FetchInbox(IngestServer::InboxFetchRequest request,
+                  IngestServer::InboxFetchCompletion complete) override {
+    auto weak_self = this->weak_from_this();
+    asio::dispatch(
+        executor_,
+        [weak_self, request = std::move(request),
+         complete = std::move(complete)]() mutable {
+          auto self = weak_self.lock();
+          if (self == nullptr) {
+            if (complete) {
+              complete(common::Result<protocol::AgentInbox>::Failure(
+                  "connection_closed", "connection closed"));
+            }
+            return;
+          }
+          self->HandleInboxFetchRequest(std::move(request),
+                                        std::move(complete));
+        });
+  }
+
+  void AckInbox(IngestServer::InboxAckRequest request,
+                IngestServer::MessageCompletion complete) override {
+    auto weak_self = this->weak_from_this();
+    asio::dispatch(
+        executor_,
+        [weak_self, request = std::move(request),
+         complete = std::move(complete)]() mutable {
+          auto self = weak_self.lock();
+          if (self == nullptr) {
+            if (complete) {
+              complete(common::Result<protocol::AgentMessage>::Failure(
+                  "connection_closed", "connection closed"));
+            }
+            return;
+          }
+          self->HandleInboxAckRequest(std::move(request),
+                                      std::move(complete));
         });
   }
 
@@ -626,6 +670,95 @@ class Connection : public ConnectionControl,
         });
   }
 
+  void HandleInboxFetchRequest(IngestServer::InboxFetchRequest request,
+                               IngestServer::InboxFetchCompletion complete) {
+    if (closed_ || stop_requested_ || !registered_ || ws_ == nullptr) {
+      if (complete) {
+        complete(common::Result<protocol::AgentInbox>::Failure(
+            "worker_offline", "worker is not connected to hub"));
+      }
+      return;
+    }
+    protocol::AgentInboxFetchRequest wire;
+    wire.session_id = std::move(request.session_id);
+    const std::string session_id = wire.session_id;
+    const std::string correlation_id = "inbox-" + common::RandomHex(8);
+    const std::string frame =
+        protocol::BuildAgentInboxFetch(wire, correlation_id);
+    SendRequestFrame(
+        frame, correlation_id,
+        [complete = std::move(complete), session_id](
+            common::Result<json::object> response) mutable {
+          if (!complete) {
+            return;
+          }
+          if (!response.ok()) {
+            complete(common::Result<protocol::AgentInbox>::Failure(
+                response.error_code(), response.error()));
+            return;
+          }
+          auto parsed = protocol::ParseAgentInbox(response.value());
+          if (!parsed.ok()) {
+            complete(common::Result<protocol::AgentInbox>::Failure(
+                "invalid_worker_response", parsed.error()));
+            return;
+          }
+          if (parsed.value().session_id != session_id) {
+            complete(common::Result<protocol::AgentInbox>::Failure(
+                "invalid_worker_response", "agent_inbox session_id mismatch"));
+            return;
+          }
+          complete(common::Result<protocol::AgentInbox>::Success(
+              std::move(parsed).TakeValue()));
+        });
+  }
+
+  void HandleInboxAckRequest(IngestServer::InboxAckRequest request,
+                             IngestServer::MessageCompletion complete) {
+    if (closed_ || stop_requested_ || !registered_ || ws_ == nullptr) {
+      if (complete) {
+        complete(common::Result<protocol::AgentMessage>::Failure(
+            "worker_offline", "worker is not connected to hub"));
+      }
+      return;
+    }
+    protocol::AgentMessageConsumeRequest wire;
+    wire.session_id = std::move(request.session_id);
+    wire.message_id = request.message_id;
+    const std::int64_t message_id = wire.message_id;
+    const std::string correlation_id = "consume-" + common::RandomHex(8);
+    const std::string frame =
+        protocol::BuildAgentMessageConsume(wire, correlation_id);
+    SendRequestFrame(
+        frame, correlation_id,
+        [complete = std::move(complete), message_id](
+            common::Result<json::object> response) mutable {
+          if (!complete) {
+            return;
+          }
+          if (!response.ok()) {
+            complete(common::Result<protocol::AgentMessage>::Failure(
+                response.error_code(), response.error()));
+            return;
+          }
+          auto parsed = protocol::ParseAgentMessageFrame(response.value());
+          if (!parsed.ok()) {
+            complete(common::Result<protocol::AgentMessage>::Failure(
+                "invalid_worker_response", parsed.error()));
+            return;
+          }
+          if (parsed.value().id != message_id ||
+              parsed.value().state != "consumed") {
+            complete(common::Result<protocol::AgentMessage>::Failure(
+                "invalid_worker_response",
+                "agent_message_consumed response mismatch"));
+            return;
+          }
+          complete(common::Result<protocol::AgentMessage>::Success(
+              std::move(parsed).TakeValue()));
+        });
+  }
+
   void HandleCheckpointExportRequest(const json::object& object,
                                      std::string_view correlation_id) {
     auto parsed = protocol::ParseCheckpointExportRequest(object);
@@ -936,7 +1069,9 @@ class Connection : public ConnectionControl,
         type == protocol::message_type::kLeaseReleased ||
         type == protocol::message_type::kGatePending ||
         type == protocol::message_type::kSessionAttached ||
-        type == protocol::message_type::kAgentMessageSent) {
+        type == protocol::message_type::kAgentMessageSent ||
+        type == protocol::message_type::kAgentMessageConsumed ||
+        type == protocol::message_type::kAgentInbox) {
       if (correlation_id.empty()) {
         LOG(WARNING) << "worker received response without correlation_id: type="
                      << type;
@@ -1111,10 +1246,32 @@ bool WorkerRuntime::Start(std::string* error) {
             "worker_offline", "worker is not connected to hub"));
       }
     };
+    auto inbox_fetch = [this](IngestServer::InboxFetchRequest request,
+                              IngestServer::InboxFetchCompletion complete) {
+      if (auto connection = active_connection_.lock()) {
+        connection->FetchInbox(std::move(request), std::move(complete));
+        return;
+      }
+      if (complete) {
+        complete(common::Result<protocol::AgentInbox>::Failure(
+            "worker_offline", "worker is not connected to hub"));
+      }
+    };
+    auto inbox_ack = [this](IngestServer::InboxAckRequest request,
+                            IngestServer::MessageCompletion complete) {
+      if (auto connection = active_connection_.lock()) {
+        connection->AckInbox(std::move(request), std::move(complete));
+        return;
+      }
+      if (complete) {
+        complete(common::Result<protocol::AgentMessage>::Failure(
+            "worker_offline", "worker is not connected to hub"));
+      }
+    };
     ingest_ = std::make_unique<IngestServer>(
         strand_, config_.ingest_bind, config_.ingest_port,
         config_.ingest_token_hash, std::move(append), std::move(attach),
-        std::move(message));
+        std::move(message), std::move(inbox_fetch), std::move(inbox_ack));
     if (!ingest_->Start(error)) {
       ingest_.reset();
       spool_.Close();

@@ -318,6 +318,16 @@ class Store {
   void PendingAgentMessagesForMachineAsync(
       std::string machine_id,
       ResultCompletion<std::vector<protocol::AgentMessage>> complete);
+  // Returns up to 100 delivered but unconsumed messages for a local session.
+  void ListAgentInboxAsync(
+      std::string machine_id, std::string session_id,
+      ResultCompletion<std::vector<protocol::AgentMessage>> complete);
+  // Marks a delivered message consumed by the target session. Repeating the
+  // call for an already consumed message is idempotent.
+  void ConsumeAgentMessageAsync(
+      std::string machine_id, std::string session_id,
+      std::int64_t message_id,
+      ResultCompletion<protocol::AgentMessage> complete);
 
   // Asynchronous read-only snapshots. Queries run on the database worker
   // thread and complete on the io_context.

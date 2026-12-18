@@ -53,7 +53,8 @@ Implemented and exercised by the black-box test suite:
   (metadata, owning task and sequence-ordered events), pending attach tasks
   expose a rotatable attach code, checkpoints can be exported from the
   selected task/session and imported onto a chosen machine, and agent
-  messages show sender/target sessions with queued/delivered state.
+  messages show sender/target sessions with queued/delivered/consumed state
+  and delivery/consumption timestamps.
 - SQLite (vendored 3.55.0 amalgamation) in WAL mode with the full v1 schema,
   an FTS5 event index, one database worker thread behind a bounded queue,
   read-only snapshot connections and transactional startup migrations.
@@ -92,7 +93,11 @@ Implemented and exercised by the black-box test suite:
   hub, which queues it for the target machine, pushes it to an online worker
   or replays queued messages after reconnecting `hello`, and marks it
   delivered once the target worker spools and acknowledges an
-  `agent_message` event. Authenticated `GET /healthz` reports local
+  `agent_message` event. Authenticated `GET /inbox?session_id=...` returns
+  delivered but unconsumed messages for a session (proxied to the hub as
+  `agent_inbox_fetch`), and `POST /inbox/ack` with `{session_id, message_id}`
+  marks a delivered message consumed idempotently (`agent_message_consume` /
+  `agent_message_consumed`). Authenticated `GET /healthz` reports local
   readiness. Non-loopback ingest bind addresses are rejected.
 - Pi extension (`integrations/pi/agent-hub.ts`) for the worker's loopback
   endpoint: posts session lifecycle (`session_start`, `session_info_changed`,
@@ -102,7 +107,11 @@ Implemented and exercised by the black-box test suite:
   `AGENT_HUB_INGEST_TOKEN` and optional `AGENT_HUB_SESSION_ID` (set by the
   worker for launch-mode tasks); non-loopback URLs or a missing token disable
   reporting without affecting pi, and the local JSONL transcript is never
-  touched.
+  touched. While a session is active the extension also polls the worker's
+  session inbox, injects each delivered message into pi with
+  `pi.sendMessage` (`customType: "agent-hub-message"`, `display: true`,
+  `deliverAs: "steer"`, `triggerTurn: true`), and acknowledges it only after
+  injection succeeds.
 - Worker task execution loop (enabled by `--runtime-command` in `run` mode):
   polls the next eligible task with `task_claim`, advances it to `running`,
   acquires/renews/releases its path-scope leases, creates or reuses a per-task
@@ -489,6 +498,24 @@ session so normal replay and acknowledgement deliver it. The hub marks the
 message delivered only when the target session's event is accepted; queued
 messages for an offline machine are pushed after its next `hello`.
 
+Delivered messages can be fetched and explicitly consumed through the same
+loopback endpoint and bearer token:
+
+```bash
+curl 'http://127.0.0.1:8788/inbox?session_id=target-session' \
+  -H 'Authorization: Bearer local-hook-secret'
+curl -X POST http://127.0.0.1:8788/inbox/ack \
+  -H 'Authorization: Bearer local-hook-secret' \
+  -H 'Content-Type: application/json' \
+  -d '{"session_id":"target-session","message_id":1}'
+```
+
+The inbox returns up to 100 delivered unconsumed messages in id order;
+acknowledging marks the message `consumed` with a timestamp, is idempotent,
+and returns the consumed record (`{ok, message}`). Messages that are still
+queued cannot be consumed (`409 invalid_state`), and acknowledgements for
+another session or unknown id return `404 message_not_found`.
+
 ## Pi extension
 
 Copy `integrations/pi/agent-hub.ts` to `~/.pi/agent/extensions/agent-hub.ts`
@@ -535,7 +562,12 @@ size-limited, tool result text is truncated at
 pre-delivery connection failures and explicit 5xx/408/429 responses,
 drop-and-warn for permanent 4xx and ambiguous failures, and a 1.5 s flush
 during `session_shutdown`. Handlers never block the agent loop, the bearer
-token is only sent in the `Authorization` header and is never logged.
+token is only sent in the `Authorization` header and is never logged. While a
+session is active the extension polls `GET /inbox?session_id=...` every
+500 ms; each delivered message is injected once with `pi.sendMessage` as a
+displayed `agent-hub-message` custom message (steer, trigger a turn), then
+acknowledged with `POST /inbox/ack`. Failed acknowledgements retry on later
+polls without re-injecting, and inbox failures never block the agent loop.
 
 ## Repository layout
 
@@ -546,7 +578,8 @@ token is only sent in the `Authorization` header and is never logged.
 - `packaging/` - OS service installers for systemd, launchd and Windows SCM.
 - `scripts/` - repository hygiene checker and setup script.
 - `integrations/pi/` – pi extension that forwards session lifecycle, tool
-  and usage events to the worker loopback endpoint.
+  and usage events to the worker loopback endpoint and consumes the session's
+  agent message inbox.
 - `src/common/` – logging, crypto helpers (SHA-256, RNG, constant-time
   compare), clock, path-glob validation/overlap, Boost exception
   termination hooks.

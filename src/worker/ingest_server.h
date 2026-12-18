@@ -46,10 +46,25 @@ class IngestServer {
       std::function<void(common::Result<protocol::AgentMessage>)>;
   using MessageCallback =
       std::function<void(MessageRequest, MessageCompletion)>;
+  struct InboxFetchRequest {
+    std::string session_id;
+  };
+  using InboxFetchCompletion =
+      std::function<void(common::Result<protocol::AgentInbox>)>;
+  using InboxFetchCallback =
+      std::function<void(InboxFetchRequest, InboxFetchCompletion)>;
+  struct InboxAckRequest {
+    std::string session_id;
+    std::int64_t message_id = 0;
+  };
+  using InboxAckCallback =
+      std::function<void(InboxAckRequest, MessageCompletion)>;
 
   IngestServer(Executor executor, std::string bind_address, std::uint16_t port,
                common::Sha256Digest token_hash, AppendCallback append,
-               AttachCallback attach = {}, MessageCallback message = {});
+               AttachCallback attach = {}, MessageCallback message = {},
+               InboxFetchCallback inbox_fetch = {},
+               InboxAckCallback inbox_ack = {});
   ~IngestServer();
 
   IngestServer(const IngestServer&) = delete;
@@ -77,6 +92,17 @@ class IngestServer {
   HandleMessageRequest(
       const boost::beast::http::request<boost::beast::http::string_body>&
           request);
+  boost::asio::awaitable<boost::beast::http::response<
+      boost::beast::http::string_body>>
+  HandleInboxRequest(
+      const boost::beast::http::request<boost::beast::http::string_body>&
+          request,
+      std::string_view query);
+  boost::asio::awaitable<boost::beast::http::response<
+      boost::beast::http::string_body>>
+  HandleInboxAckRequest(
+      const boost::beast::http::request<boost::beast::http::string_body>&
+          request);
   bool IsAuthorized(
       const boost::beast::http::request<boost::beast::http::string_body>&
           request) const;
@@ -88,6 +114,8 @@ class IngestServer {
   AppendCallback append_;
   AttachCallback attach_;
   MessageCallback message_;
+  InboxFetchCallback inbox_fetch_;
+  InboxAckCallback inbox_ack_;
   boost::asio::ip::tcp::acceptor acceptor_;
   bool started_ = false;
 };
