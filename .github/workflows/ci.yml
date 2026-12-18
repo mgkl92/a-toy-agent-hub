@@ -308,8 +308,13 @@ jobs:
           log="clang-tidy.log"
           if ! clang-tidy -p build/debug "${sources[@]}" > "$log" 2>&1; then
             cat "$log"
-            grep -E 'error:|warning:' "$log" | head -n 12 |
-              while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
+            if grep -Eq 'error:|LLVM ERROR|PLEASE submit|treated as error' "$log"; then
+              grep -E 'error:|LLVM ERROR|PLEASE submit|treated as error' "$log" | head -n 12 |
+                while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
+            else
+              tail -n 12 "$log" |
+                while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
+            fi
             exit 1
           fi
           cat "$log"
