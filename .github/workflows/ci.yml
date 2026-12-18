@@ -85,7 +85,13 @@ jobs:
         run: cmake --preset ${{ matrix.preset }}
 
       - name: Build
-        run: cmake --build --preset ${{ matrix.preset }}
+        run: |
+          log="build.log"
+          if ! cmake --build --preset ${{ matrix.preset }} 2>&1 | tee "$log"; then
+            grep -E 'error:|fatal error:|undefined reference|FAILED:' "$log" | head -n 12 |
+              while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
+            exit 1
+          fi
 
       - name: Test
         run: ctest --preset ${{ matrix.preset }} --output-on-failure
@@ -150,7 +156,13 @@ jobs:
         run: cmake --preset mingw-release
 
       - name: Build
-        run: cmake --build --preset mingw-release
+        run: |
+          log="build.log"
+          if ! cmake --build --preset mingw-release 2>&1 | tee "$log"; then
+            grep -E 'error:|fatal error:|undefined reference|FAILED:' "$log" | head -n 12 |
+              while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
+            exit 1
+          fi
 
       - name: Test
         run: ctest --preset mingw-release --output-on-failure
@@ -208,7 +220,13 @@ jobs:
         run: cmake --preset asan
 
       - name: Build
-        run: cmake --build --preset asan
+        run: |
+          log="build.log"
+          if ! cmake --build --preset asan 2>&1 | tee "$log"; then
+            grep -E 'error:|fatal error:|undefined reference|FAILED:' "$log" | head -n 12 |
+              while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
+            exit 1
+          fi
 
       - name: Test
         env:
@@ -257,4 +275,9 @@ jobs:
       - name: Run clang-tidy
         run: |
           mapfile -t sources < <(find src -name '*.cc' -print | sort)
-          clang-tidy -p build/debug "${sources[@]}"
+          log="clang-tidy.log"
+          if ! clang-tidy -p build/debug "${sources[@]}" 2>&1 | tee "$log"; then
+            grep -E 'error:|warning:' "$log" | head -n 12 |
+              while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
+            exit 1
+          fi
