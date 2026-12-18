@@ -123,7 +123,8 @@ else()
     )
     if(NOT hub_unit_result EQUAL 0 OR
        NOT hub_unit MATCHES "\\[Unit\\]" OR
-       NOT hub_unit MATCHES "ExecStart=.*--bind \"?127\\.0\\.0\\.1\"?.*--port \"?8787\"?")
+       NOT hub_unit MATCHES "\"--bind\" \"127\\.0\\.0\\.1\"" OR
+       NOT hub_unit MATCHES "\"--port\" \"8787\"")
       message(FATAL_ERROR
         "hub systemd render failed (${hub_unit_result}):\n"
         "${hub_unit}\n${hub_unit_error}")
@@ -161,7 +162,7 @@ else()
   else()
     if(NOT worker_unit MATCHES "\\[Unit\\]" OR
        NOT worker_unit MATCHES "ExecStart=.* run .*--hub-url" OR
-       NOT worker_unit MATCHES "--machine-id \"?machine-a\"?" OR
+       NOT worker_unit MATCHES "\"--machine-id\" \"machine-a\"" OR
        NOT worker_unit MATCHES "worker-work")
       message(FATAL_ERROR
         "unexpected worker systemd unit output:\n${worker_unit}")

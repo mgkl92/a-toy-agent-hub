@@ -87,20 +87,24 @@ jobs:
       - name: Build
         run: |
           log="build.log"
-          if ! cmake --build --preset ${{ matrix.preset }} 2>&1 | tee "$log"; then
+          if ! cmake --build --preset ${{ matrix.preset }} > "$log" 2>&1; then
+            cat "$log"
             grep -E 'error:|fatal error:|undefined reference|FAILED:' "$log" | head -n 12 |
               while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
             exit 1
           fi
+          cat "$log"
 
       - name: Test
         run: |
           log="test.log"
-          if ! ctest --preset ${{ matrix.preset }} --output-on-failure 2>&1 | tee "$log"; then
+          if ! ctest --preset ${{ matrix.preset }} --output-on-failure > "$log" 2>&1; then
+            cat "$log"
             { grep -Ei 'error|failed|failure' "$log" | head -n 8; tail -n 2 "$log"; } |
               while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
             exit 1
           fi
+          cat "$log"
 
       - name: Install package
         run: >-
@@ -164,20 +168,24 @@ jobs:
       - name: Build
         run: |
           log="build.log"
-          if ! cmake --build --preset mingw-release 2>&1 | tee "$log"; then
+          if ! cmake --build --preset mingw-release > "$log" 2>&1; then
+            cat "$log"
             grep -E 'error:|fatal error:|undefined reference|FAILED:' "$log" | head -n 12 |
               while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
             exit 1
           fi
+          cat "$log"
 
       - name: Test
         run: |
           log="test.log"
-          if ! ctest --preset mingw-release --output-on-failure 2>&1 | tee "$log"; then
+          if ! ctest --preset mingw-release --output-on-failure > "$log" 2>&1; then
+            cat "$log"
             { grep -Ei 'error|failed|failure' "$log" | head -n 8; tail -n 2 "$log"; } |
               while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
             exit 1
           fi
+          cat "$log"
 
       - name: Install package
         run: cmake --install build/mingw-release --prefix dist/windows-x64
@@ -234,11 +242,13 @@ jobs:
       - name: Build
         run: |
           log="build.log"
-          if ! cmake --build --preset asan 2>&1 | tee "$log"; then
+          if ! cmake --build --preset asan > "$log" 2>&1; then
+            cat "$log"
             grep -E 'error:|fatal error:|undefined reference|FAILED:' "$log" | head -n 12 |
               while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
             exit 1
           fi
+          cat "$log"
 
       - name: Test
         env:
@@ -246,11 +256,13 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
           log="test.log"
-          if ! ctest --preset asan --output-on-failure 2>&1 | tee "$log"; then
+          if ! ctest --preset asan --output-on-failure > "$log" 2>&1; then
+            cat "$log"
             { grep -Ei 'error|failed|failure' "$log" | head -n 8; tail -n 2 "$log"; } |
               while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
             exit 1
           fi
+          cat "$log"
 
   linux-clang-tidy:
     name: linux-x64 clang-tidy
@@ -294,8 +306,10 @@ jobs:
         run: |
           mapfile -t sources < <(find src -name '*.cc' -print | sort)
           log="clang-tidy.log"
-          if ! clang-tidy -p build/debug "${sources[@]}" 2>&1 | tee "$log"; then
+          if ! clang-tidy -p build/debug "${sources[@]}" > "$log" 2>&1; then
+            cat "$log"
             grep -E 'error:|warning:' "$log" | head -n 12 |
               while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
             exit 1
           fi
+          cat "$log"
