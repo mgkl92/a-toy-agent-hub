@@ -66,6 +66,16 @@ main {
   background: rgba(248, 81, 73, 0.08);
 }
 
+.status-line {
+  margin-bottom: 16px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  background: rgba(63, 185, 80, 0.08);
+  overflow-wrap: anywhere;
+}
+
 .grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
@@ -161,7 +171,8 @@ form {
 input[type="password"],
 input[type="text"],
 input[type="search"],
-input[type="number"] {
+input[type="number"],
+select {
   background: var(--bg);
   color: var(--text);
   border: 1px solid var(--border);
@@ -185,7 +196,8 @@ input[type="number"] {
   margin-bottom: 12px;
 }
 
-.stack-form input {
+.stack-form input,
+.stack-form select {
   min-width: 0;
   width: 100%;
 }
@@ -300,6 +312,70 @@ h3 {
 .alerts {
   max-height: 200px;
   margin-bottom: 8px;
+}
+
+.selected-session td {
+  background: rgba(47, 111, 235, 0.12);
+}
+
+.session-detail {
+  margin: 12px 0 16px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.session-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+
+.session-handoff-form {
+  margin-top: 8px;
+}
+
+.checkpoint-payload {
+  margin-top: 6px;
+}
+
+.checkpoint-payload summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.checkpoint-import {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.checkpoint-import input {
+  min-width: 200px;
+  flex: 1 1 200px;
+}
+
+.attach-code-panel {
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--warn);
+  border-radius: 6px;
+  background: rgba(210, 153, 34, 0.08);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.attach-code-panel code {
+  color: var(--warn);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
 }
 
 .alerts li.alert-active {

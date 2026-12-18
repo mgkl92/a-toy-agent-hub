@@ -16,6 +16,7 @@
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
+#include <boost/asio/dispatch.hpp>
 #include <boost/asio/error.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/post.hpp>
@@ -96,6 +97,10 @@ class ConnectionControl {
   virtual void Wake() = 0;
   virtual void Stop() = 0;
   virtual asio::awaitable<ConnectionResult> Run() = 0;
+  virtual void AttachSession(IngestServer::AttachRequest request,
+                             IngestServer::AttachCompletion complete) = 0;
+  virtual void OnLocalSessionEvent(const std::string& session_id,
+                                   const std::string& event_type) = 0;
 };
 
 template <typename Layer>
@@ -125,6 +130,37 @@ class Connection : public ConnectionControl,
     stop_requested_ = true;
     wake_timer_.cancel();
     CloseSocket();
+  }
+
+  void AttachSession(IngestServer::AttachRequest request,
+                     IngestServer::AttachCompletion complete) override {
+    auto weak_self = this->weak_from_this();
+    asio::dispatch(
+        executor_,
+        [weak_self, request = std::move(request),
+         complete = std::move(complete)]() mutable {
+          auto self = weak_self.lock();
+          if (self == nullptr) {
+            if (complete) {
+              complete(common::Result<protocol::TaskInfo>::Failure(
+                  "connection_closed", "connection closed"));
+            }
+            return;
+          }
+          self->HandleAttachRequest(std::move(request),
+                                    std::move(complete));
+        });
+  }
+
+  void OnLocalSessionEvent(const std::string& session_id,
+                           const std::string& event_type) override {
+    auto weak_self = this->weak_from_this();
+    asio::dispatch(executor_, [weak_self, session_id, event_type]() {
+      auto self = weak_self.lock();
+      if (self != nullptr && self->task_runner_ != nullptr) {
+        self->task_runner_->OnSessionEvent(session_id, event_type);
+      }
+    });
   }
 
   asio::awaitable<ConnectionResult> Run() override {
@@ -335,6 +371,7 @@ class Connection : public ConnectionControl,
         co_return false;
       }
       result->registered = true;
+      registered_ = true;
       LOG(INFO) << "worker registered with hub: machine_id="
                 << config_->machine_id;
       co_return true;
@@ -388,7 +425,7 @@ class Connection : public ConnectionControl,
   }
 
   void StartTaskRunner() {
-    if (once_ || config_ == nullptr || config_->runtime_command.empty()) {
+    if (once_ || config_ == nullptr) {
       return;
     }
     auto weak_self = this->weak_from_this();
@@ -438,6 +475,92 @@ class Connection : public ConnectionControl,
   void QueueFrame(std::string frame) {
     write_queue_.push_back(std::move(frame));
     wake_timer_.cancel();
+  }
+
+  void HandleAttachRequest(IngestServer::AttachRequest request,
+                           IngestServer::AttachCompletion complete) {
+    if (closed_ || stop_requested_ || !registered_ ||
+        task_runner_ == nullptr || ws_ == nullptr) {
+      if (complete) {
+        complete(common::Result<protocol::TaskInfo>::Failure(
+            "worker_offline", "worker is not connected to hub"));
+      }
+      return;
+    }
+    if (!task_runner_->ReserveAttach(request.session_id)) {
+      if (complete) {
+        complete(common::Result<protocol::TaskInfo>::Failure(
+            "worker_busy", "worker is busy with another task"));
+      }
+      return;
+    }
+    protocol::AttachSessionRequest wire;
+    wire.attach_code = std::move(request.attach_code);
+    wire.session_id = std::move(request.session_id);
+    wire.runtime = std::move(request.runtime);
+    wire.label = std::move(request.label);
+    const std::string session_id = wire.session_id;
+    const std::string correlation_id =
+        "attach-" + common::RandomHex(8);
+    const std::string frame =
+        protocol::BuildAttachSession(wire, correlation_id);
+    auto weak_self = this->weak_from_this();
+    SendRequestFrame(
+        frame, correlation_id,
+        [weak_self, session_id, complete = std::move(complete)](
+            common::Result<json::object> response) mutable {
+          auto self = weak_self.lock();
+          if (self == nullptr) {
+            if (complete) {
+              complete(common::Result<protocol::TaskInfo>::Failure(
+                  "connection_closed", "connection closed"));
+            }
+            return;
+          }
+          if (self->task_runner_ == nullptr) {
+            if (complete) {
+              complete(common::Result<protocol::TaskInfo>::Failure(
+                  "connection_closed", "connection closed"));
+            }
+            return;
+          }
+          if (!response.ok()) {
+            self->task_runner_->ReleaseAttachReservation(session_id);
+            if (complete) {
+              complete(common::Result<protocol::TaskInfo>::Failure(
+                  response.error_code(), response.error()));
+            }
+            return;
+          }
+          auto parsed = protocol::ParseSessionAttached(response.value());
+          if (!parsed.ok() || parsed.value().session_id != session_id) {
+            self->task_runner_->ReleaseAttachReservation(session_id);
+            if (complete) {
+              complete(common::Result<protocol::TaskInfo>::Failure(
+                  "invalid_worker_response",
+                  parsed.ok() ? "session_attached session_id mismatch"
+                              : parsed.error()));
+            }
+            return;
+          }
+          protocol::AttachSessionResult attached =
+              std::move(parsed).TakeValue();
+          if (!self->task_runner_->StartAttachedTask(attached.task,
+                                                     session_id)) {
+            self->task_runner_->ReleaseAttachReservation(session_id);
+            if (complete) {
+              complete(common::Result<protocol::TaskInfo>::Failure(
+                  "worker_busy", "worker is busy with another task"));
+            }
+            return;
+          }
+          LOG(INFO) << "worker attached task: task_id=" << attached.task.id
+                    << " session_id=" << session_id;
+          if (complete) {
+            complete(common::Result<protocol::TaskInfo>::Success(
+                std::move(attached.task)));
+          }
+        });
   }
 
   void HandleCheckpointExportRequest(const json::object& object,
@@ -697,7 +820,8 @@ class Connection : public ConnectionControl,
         type == protocol::message_type::kLeaseGranted ||
         type == protocol::message_type::kLeaseRenewed ||
         type == protocol::message_type::kLeaseReleased ||
-        type == protocol::message_type::kGatePending) {
+        type == protocol::message_type::kGatePending ||
+        type == protocol::message_type::kSessionAttached) {
       if (correlation_id.empty()) {
         LOG(WARNING) << "worker received response without correlation_id: type="
                      << type;
@@ -771,6 +895,7 @@ class Connection : public ConnectionControl,
   bool stop_requested_ = false;
   bool reader_done_ = false;
   bool once_drained_ = false;
+  bool registered_ = false;
 };
 
 WorkerRuntime::WorkerRuntime(asio::io_context* io, WorkerConfig config)
@@ -830,13 +955,28 @@ bool WorkerRuntime::Start(std::string* error) {
           spool_.Append(std::move(session_id), std::move(event_type),
                         std::move(payload));
       if (appended.ok()) {
+        if (auto connection = active_connection_.lock()) {
+          connection->OnLocalSessionEvent(appended.value().session_id,
+                                          appended.value().event_type);
+        }
         WakeActiveConnection();
       }
       return appended;
     };
+    auto attach = [this](IngestServer::AttachRequest request,
+                         IngestServer::AttachCompletion complete) {
+      if (auto connection = active_connection_.lock()) {
+        connection->AttachSession(std::move(request), std::move(complete));
+        return;
+      }
+      if (complete) {
+        complete(common::Result<protocol::TaskInfo>::Failure(
+            "worker_offline", "worker is not connected to hub"));
+      }
+    };
     ingest_ = std::make_unique<IngestServer>(
         strand_, config_.ingest_bind, config_.ingest_port,
-        config_.ingest_token_hash, std::move(append));
+        config_.ingest_token_hash, std::move(append), std::move(attach));
     if (!ingest_->Start(error)) {
       ingest_.reset();
       spool_.Close();

@@ -62,6 +62,7 @@ struct TaskRecord {
   std::string branch;
   std::vector<std::string> required_capabilities;
   std::vector<std::string> path_scope;
+  std::string execution_mode = std::string(protocol::kExecutionModeLaunch);
   std::string state;
   std::string owner_machine;
   std::string owner_session;
@@ -107,6 +108,8 @@ struct NewTask {
   std::string base_ref;
   std::vector<std::string> required_capabilities;
   std::vector<std::string> path_scope;
+  std::string execution_mode = std::string(protocol::kExecutionModeLaunch);
+  std::string attach_code_hash;
 };
 
 struct TaskUpdateResult {
@@ -183,6 +186,7 @@ struct CheckpointExportSource {
 
 struct LeaseReleaseResult {
   std::vector<LeaseRecord> released_leases;
+  std::vector<std::int64_t> failed_tasks;
 };
 
 struct ExpireResult {
@@ -254,6 +258,15 @@ class Store {
   void ClaimTaskAsync(std::string machine_id,
                       protocol::TaskClaimRequest request,
                       ResultCompletion<TaskRecord> complete);
+  // Associates an already-running local session with a pending attach-mode
+  // task using its one-time attach code.
+  void AttachTaskAsync(std::string machine_id,
+                       protocol::AttachSessionRequest request,
+                       ResultCompletion<TaskRecord> complete);
+  // Replaces the attach code hash for a pending attach-mode task.
+  void RotateAttachCodeAsync(std::int64_t task_id,
+                             std::string attach_code_hash,
+                             ResultCompletion<TaskRecord> complete);
   void UpdateTaskStateAsync(std::string machine_id,
                             protocol::TaskUpdateRequest request,
                             ResultCompletion<TaskUpdateResult> complete);

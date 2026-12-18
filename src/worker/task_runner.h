@@ -50,6 +50,12 @@ class TaskRunner : public std::enable_shared_from_this<TaskRunner> {
   void Stop();
   void OnLeaseRevoked(const protocol::LeaseInfo& lease);
   void OnGateDecision(const protocol::GateInfo& gate);
+  bool ReserveAttach(const std::string& session_id);
+  void ReleaseAttachReservation(const std::string& session_id);
+  bool StartAttachedTask(protocol::TaskInfo task,
+                         const std::string& session_id);
+  void OnSessionEvent(const std::string& session_id,
+                      std::string_view event_type);
 
  private:
   struct RequestWaiter {
@@ -83,28 +89,43 @@ class TaskRunner : public std::enable_shared_from_this<TaskRunner> {
     std::shared_ptr<GateWait> gate_wait;
     boost::asio::steady_timer renew_timer;
     boost::asio::steady_timer branch_timer;
+    boost::asio::steady_timer attach_timer;
     bool worktree_prepared = false;
     bool runtime_started = false;
+    bool attached = false;
+    bool attach_finished = false;
     bool done = false;
     bool abort_requested = false;
     std::string abort_reason;
 
     explicit ActiveTask(Executor executor)
         : renew_timer(std::move(executor)),
-          branch_timer(std::move(executor)) {}
+          branch_timer(std::move(executor)),
+          attach_timer(std::move(executor)) {}
   };
 
   struct ExecutionOutcome {
-    enum class Kind { kCompleted, kFailed, kHubTerminal, kStopped };
+    enum class Kind { kProceed, kCompleted, kFailed, kHubTerminal, kStopped };
     Kind kind = Kind::kFailed;
     std::string reason;
   };
 
   boost::asio::awaitable<void> RunLoop();
+  boost::asio::awaitable<ExecutionOutcome> BeginTaskExecution(
+      std::shared_ptr<ActiveTask> active, const protocol::TaskInfo& task);
   boost::asio::awaitable<ExecutionOutcome> RunTaskStages(
       std::shared_ptr<ActiveTask> active, const protocol::TaskInfo& task);
+  boost::asio::awaitable<ExecutionOutcome> RunAttachedStages(
+      std::shared_ptr<ActiveTask> active, const protocol::TaskInfo& task);
+  ExecutionOutcome ClassifyAttachedState(const ActiveTask& active,
+                                         bool after_wait);
+  boost::asio::awaitable<void> FinishTask(
+      std::shared_ptr<ActiveTask> active, const protocol::TaskInfo& task,
+      ExecutionOutcome outcome);
   boost::asio::awaitable<void> ExecuteTask(protocol::TaskInfo task,
                                            std::string session_id);
+  boost::asio::awaitable<void> ExecuteAttachedTask(
+      std::shared_ptr<ActiveTask> active, protocol::TaskInfo task);
   boost::asio::awaitable<void> LeaseRenewLoop(
       std::shared_ptr<ActiveTask> active);
   boost::asio::awaitable<void> BranchProgressLoop(
@@ -140,6 +161,8 @@ class TaskRunner : public std::enable_shared_from_this<TaskRunner> {
   boost::asio::steady_timer sleep_timer_;
   std::shared_ptr<ActiveTask> active_task_;
   std::map<std::int64_t, protocol::GateInfo> pending_gate_decisions_;
+  std::string attach_reservation_session_;
+  bool attach_ended_before_start_ = false;
   std::uint64_t correlation_counter_ = 0;
   bool started_ = false;
   bool stopped_ = false;

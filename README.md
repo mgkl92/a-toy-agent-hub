@@ -46,7 +46,10 @@ Implemented and exercised by the black-box test suite:
   disconnects slow consumers.
 - WebUI panels surface the coordination workflow: create and cancel tasks,
   inspect and revoke leases, and inspect the exact proposed operation JSON
-  before approving or denying a gate.
+  before approving or denying a gate. Activity includes a Sessions browser
+  (metadata, owning task and sequence-ordered events), pending attach tasks
+  expose a rotatable attach code, and checkpoints can be exported from the
+  selected task/session and imported onto a chosen machine.
 - SQLite (vendored 3.55.0 amalgamation) in WAL mode with the full v1 schema,
   an FTS5 event index, one database worker thread behind a bounded queue,
   read-only snapshot connections and transactional startup migrations.
@@ -131,6 +134,18 @@ Implemented and exercised by the black-box test suite:
   Alert changes are broadcast on maintenance sweeps (coalesced per alert) as
   WebUI `alert` notifications carrying `alert_id` and refresh the Activity
   panel alerts list.
+- Attach mode: tasks created with `"execution_mode": "attach"` get a
+  one-time attach code (returned at creation, rotatable with `POST
+  /api/tasks/{task_id}/attach-code`, stored only as a hash). A worker's
+  loopback `POST /attach` (`{attach_code, session_id}` plus optional
+  `runtime`/`label`) forwards `attach_session`; the hub validates the code,
+  capabilities and active leases, creates/updates the session row, assigns
+  ownership and branch, and returns `session_attached`. The worker then
+  advances the task to `running`, acquires and renews its path leases, emits
+  `task_attached`, and completes the task with `done` when the session posts
+  `session_shutdown`. Lease revocation or a final worker disconnect fails the
+  task, and operator cancellation marks it `cancelled`. Auto-claim ignores
+  attach tasks and explicit `task_claim` rejects them with `invalid_state`.
 - Handoff checkpoints: `POST /api/tasks/{task_id}/checkpoint` (optional JSON
   `{"system_prompt": "..."}`) asks the task's owning worker to build a
   neutral checkpoint from the task session's ledger events, and `POST
@@ -160,9 +175,8 @@ Implemented and exercised by the black-box test suite:
   macOS and Windows (MinGW-w64) build/test/install matrix, with extra Linux
   ASan/UBSan and clang-tidy jobs.
 
-Next slices (tracked in the spec): attach mode and WebUI session browsing,
-and cross-platform repository hygiene (case-collision hook, LF/autocrlf
-enforcement).
+Next slices (tracked in the spec): cross-platform repository hygiene
+(case-collision hook, LF/autocrlf enforcement).
 
 ## Build and test
 

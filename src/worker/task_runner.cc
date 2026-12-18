@@ -96,7 +96,7 @@ TaskRunner::TaskRunner(Executor executor, const WorkerConfig* config,
 TaskRunner::~TaskRunner() = default;
 
 void TaskRunner::Start() {
-  if (started_ || stopped_ || config_ == nullptr || config_->runtime_command.empty()) {
+  if (started_ || stopped_ || config_ == nullptr) {
     return;
   }
   started_ = true;
@@ -117,6 +117,7 @@ void TaskRunner::Stop() {
   if (active_task_ != nullptr) {
     active_task_->renew_timer.cancel();
     active_task_->branch_timer.cancel();
+    active_task_->attach_timer.cancel();
     if (active_task_->branch_operation != nullptr) {
       active_task_->branch_operation->Cancel();
     }
@@ -141,6 +142,7 @@ void TaskRunner::AbortActive(const std::string& reason) {
     active_task_->branch_operation->Cancel();
   }
   active_task_->branch_timer.cancel();
+  active_task_->attach_timer.cancel();
   if (active_task_->gate_wait != nullptr) {
     active_task_->gate_wait->timer.cancel();
   }
@@ -171,6 +173,68 @@ void TaskRunner::OnGateDecision(const protocol::GateInfo& gate) {
   }
   if (pending_gate_decisions_.size() < 64) {
     pending_gate_decisions_[gate.id] = gate;
+  }
+}
+
+bool TaskRunner::ReserveAttach(const std::string& session_id) {
+  if (stopped_ || active_task_ != nullptr ||
+      !attach_reservation_session_.empty()) {
+    return false;
+  }
+  attach_reservation_session_ = session_id;
+  attach_ended_before_start_ = false;
+  return true;
+}
+
+void TaskRunner::ReleaseAttachReservation(const std::string& session_id) {
+  if (attach_reservation_session_ == session_id) {
+    attach_reservation_session_.clear();
+    attach_ended_before_start_ = false;
+  }
+}
+
+bool TaskRunner::StartAttachedTask(protocol::TaskInfo task,
+                                   const std::string& session_id) {
+  if (stopped_ || active_task_ != nullptr ||
+      attach_reservation_session_ != session_id) {
+    return false;
+  }
+  const bool ended_before_start = attach_ended_before_start_;
+  attach_reservation_session_.clear();
+  attach_ended_before_start_ = false;
+  auto active = std::make_shared<ActiveTask>(executor_);
+  active->task_id = task.id;
+  active->session_id = session_id;
+  active->repo = task.repo;
+  active->branch = task.branch;
+  active->attached = true;
+  active->attach_finished = ended_before_start;
+  active_task_ = active;
+  pending_gate_decisions_.clear();
+  auto self = shared_from_this();
+  asio::co_spawn(
+      executor_,
+      [self, active, task = std::move(task)]() -> asio::awaitable<void> {
+        co_await self->ExecuteAttachedTask(active, task);
+      },
+      asio::detached);
+  return true;
+}
+
+void TaskRunner::OnSessionEvent(const std::string& session_id,
+                                std::string_view event_type) {
+  if (event_type != "session_shutdown") {
+    return;
+  }
+  if (!attach_reservation_session_.empty() &&
+      attach_reservation_session_ == session_id) {
+    attach_ended_before_start_ = true;
+    return;
+  }
+  if (active_task_ != nullptr && !active_task_->done &&
+      active_task_->attached && active_task_->session_id == session_id) {
+    active_task_->attach_finished = true;
+    active_task_->attach_timer.cancel();
   }
 }
 
@@ -331,8 +395,8 @@ Operation TaskRunner::BuildRuntimeOperation(
 }
 
 boost::asio::awaitable<TaskRunner::ExecutionOutcome>
-TaskRunner::RunTaskStages(std::shared_ptr<ActiveTask> active,
-                          const protocol::TaskInfo& task) {
+TaskRunner::BeginTaskExecution(std::shared_ptr<ActiveTask> active,
+                               const protocol::TaskInfo& task) {
   const std::string& session_id = active->session_id;
 
   json::object claimed;
@@ -389,14 +453,15 @@ TaskRunner::RunTaskStages(std::shared_ptr<ActiveTask> active,
       refused["code"] = response.error_code();
       refused["message"] = response.error();
       EmitEvent(session_id, "lease_refused", std::move(refused));
-      co_return ExecutionOutcome{ExecutionOutcome::Kind::kFailed,
-                                 "lease_acquire_failed:" +
-                                     response.error_code()};
+      co_return ExecutionOutcome{
+          ExecutionOutcome::Kind::kFailed,
+          "lease_acquire_failed:" + response.error_code()};
     }
     auto granted = protocol::ParseLeaseGranted(response.value());
     if (!granted.ok()) {
-      co_return ExecutionOutcome{ExecutionOutcome::Kind::kFailed,
-                                 "lease_granted_invalid_response"};
+      co_return ExecutionOutcome{
+          ExecutionOutcome::Kind::kFailed,
+          "lease_granted_invalid_response"};
     }
     active->lease_ids.push_back(granted.value().id);
     json::object acquired;
@@ -416,6 +481,17 @@ TaskRunner::RunTaskStages(std::shared_ptr<ActiveTask> active,
         },
         asio::detached);
   }
+  co_return ExecutionOutcome{ExecutionOutcome::Kind::kProceed, ""};
+}
+
+boost::asio::awaitable<TaskRunner::ExecutionOutcome>
+TaskRunner::RunTaskStages(std::shared_ptr<ActiveTask> active,
+                          const protocol::TaskInfo& task) {
+  auto begun = co_await BeginTaskExecution(active, task);
+  if (begun.kind != ExecutionOutcome::Kind::kProceed) {
+    co_return begun;
+  }
+  const std::string& session_id = active->session_id;
 
   const auto repo_found = config_->repos.find(task.repo);
   if (repo_found == config_->repos.end()) {
@@ -918,6 +994,15 @@ boost::asio::awaitable<void> TaskRunner::ExecuteTask(
       }
     }
   }
+  co_await FinishTask(active, task, outcome);
+  active_task_.reset();
+  pending_gate_decisions_.clear();
+}
+
+boost::asio::awaitable<void> TaskRunner::FinishTask(
+    std::shared_ptr<ActiveTask> active, const protocol::TaskInfo& task,
+    ExecutionOutcome outcome) {
+  const std::string& session_id = active->session_id;
   if (!stopped_) {
     if (outcome.kind != ExecutionOutcome::Kind::kHubTerminal &&
         outcome.kind != ExecutionOutcome::Kind::kStopped) {
@@ -968,12 +1053,81 @@ boost::asio::awaitable<void> TaskRunner::ExecuteTask(
       }
     }
   }
-  active_task_.reset();
+}
+
+TaskRunner::ExecutionOutcome TaskRunner::ClassifyAttachedState(
+    const ActiveTask& active, bool after_wait) {
+  if (stopped_) {
+    return ExecutionOutcome{ExecutionOutcome::Kind::kStopped,
+                            "connection_closed"};
+  }
+  if (active.abort_requested) {
+    return ExecutionOutcome{
+        ExecutionOutcome::Kind::kFailed,
+        active.abort_reason.empty() ? "attached_task_aborted"
+                                    : active.abort_reason};
+  }
+  if (active.attach_finished) {
+    return ExecutionOutcome{ExecutionOutcome::Kind::kCompleted,
+                            "session_shutdown"};
+  }
+  if (after_wait) {
+    return ExecutionOutcome{ExecutionOutcome::Kind::kFailed,
+                            "attached_session_closed"};
+  }
+  return ExecutionOutcome{ExecutionOutcome::Kind::kProceed, ""};
+}
+
+boost::asio::awaitable<TaskRunner::ExecutionOutcome>
+TaskRunner::RunAttachedStages(std::shared_ptr<ActiveTask> active,
+                              const protocol::TaskInfo& task) {
+  const std::string& session_id = active->session_id;
+  auto begun = co_await BeginTaskExecution(active, task);
+  if (begun.kind != ExecutionOutcome::Kind::kProceed) {
+    co_return begun;
+  }
+  json::object attached;
+  attached["task_id"] = task.id;
+  attached["session_id"] = session_id;
+  attached["execution_mode"] = task.execution_mode;
+  attached["branch"] = task.branch;
+  EmitEvent(session_id, "task_attached", std::move(attached));
+  auto immediate = ClassifyAttachedState(*active, false);
+  if (immediate.kind != ExecutionOutcome::Kind::kProceed) {
+    co_return immediate;
+  }
+  active->attach_timer.expires_at(Clock::time_point::max());
+  co_await active->attach_timer.async_wait(asio::as_tuple(asio::use_awaitable));
+  co_return ClassifyAttachedState(*active, true);
+}
+
+boost::asio::awaitable<void> TaskRunner::ExecuteAttachedTask(
+    std::shared_ptr<ActiveTask> active, protocol::TaskInfo task) {
+  ExecutionOutcome outcome = co_await RunAttachedStages(active, task);
+  active->done = true;
+  active->attach_timer.cancel();
+  active->renew_timer.cancel();
+  if (active->gate_wait != nullptr) {
+    active->gate_wait->timer.cancel();
+    active->gate_wait.reset();
+  }
+  co_await FinishTask(active, task, outcome);
+  if (active_task_ == active) {
+    active_task_.reset();
+  }
   pending_gate_decisions_.clear();
 }
 
 boost::asio::awaitable<void> TaskRunner::RunLoop() {
   while (!stopped_) {
+    if (active_task_ != nullptr || !attach_reservation_session_.empty()) {
+      co_await WaitMs(config_->task_poll_ms);
+      continue;
+    }
+    if (config_->runtime_command.empty()) {
+      co_await WaitMs(config_->task_poll_ms);
+      continue;
+    }
     const std::string session_id = MakeSessionId(config_->machine_id);
     protocol::TaskClaimRequest claim;
     claim.session_id = session_id;

@@ -683,6 +683,46 @@ class HubBlackBoxTest : public ::testing::Test {
     return true;
   }
 
+  bool CreateAttachTask(const std::string& cookie,
+                        const std::string& title,
+                        const std::string& repo,
+                        const std::vector<std::string>& capabilities,
+                        const std::vector<std::string>& path_scope,
+                        std::int64_t* task_id,
+                        std::string* attach_code) {
+    boost::json::object body;
+    body["title"] = title;
+    body["goal"] = "attached session task";
+    body["repo"] = repo;
+    body["base_ref"] = "main";
+    body["execution_mode"] = "attach";
+    boost::json::array capability_array;
+    for (const std::string& capability : capabilities) {
+      capability_array.push_back(
+          boost::json::value(std::string_view(capability)));
+    }
+    body["required_capabilities"] = std::move(capability_array);
+    boost::json::array scope_array;
+    for (const std::string& glob : path_scope) {
+      scope_array.push_back(boost::json::value(std::string_view(glob)));
+    }
+    body["path_scope"] = std::move(scope_array);
+    HttpResponse response;
+    if (!PostApi(cookie, "/api/tasks", protocol::SerializeJson(body),
+                 &response) ||
+        response.status != 200) {
+      return false;
+    }
+    const boost::json::object object = ParseObject(response.body);
+    const boost::json::object task = ObjectField(object, "task");
+    if (!HasStringField(task, "execution_mode", "attach")) {
+      return false;
+    }
+    *task_id = IntField(task, "id");
+    *attach_code = StringField(object, "attach_code");
+    return *task_id > 0 && !attach_code->empty();
+  }
+
   bool ClaimAndStart(WsClient* worker, std::int64_t task_id,
                      const std::string& session_id) {
     boost::json::object response;
@@ -863,6 +903,23 @@ class HubBlackBoxTest : public ::testing::Test {
         response);
   }
 
+  bool PostWorkerAttach(std::uint16_t port, const std::string& attach_code,
+                        const std::string& session_id,
+                        const std::string& runtime,
+                        const std::string& label,
+                        HttpResponse* response) {
+    boost::json::object body;
+    body["attach_code"] = attach_code;
+    body["session_id"] = session_id;
+    body["runtime"] = runtime;
+    body["label"] = label;
+    return HttpRequest(
+        port, "POST", "/attach", protocol::SerializeJson(body),
+        {{"Authorization", std::string("Bearer ") + kIngestToken},
+         {"Content-Type", "application/json"}},
+        response);
+  }
+
   bool GetApiJson(const std::string& cookie, const std::string& target,
                   boost::json::value* out) {
     HttpResponse response;
@@ -938,6 +995,38 @@ class HubBlackBoxTest : public ::testing::Test {
               online->is_bool() && online->get_bool()) {
             if (out != nullptr) {
               *out = object;
+            }
+            return true;
+          }
+        }
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+  }
+
+  bool WaitForSessionState(const std::string& cookie,
+                           const std::string& machine_id,
+                           const std::string& session_id,
+                           const std::string& expected_state,
+                           std::chrono::milliseconds timeout,
+                           boost::json::object* out = nullptr) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      boost::json::value value;
+      if (GetApiJson(cookie, "/api/sessions", &value) && value.is_array()) {
+        for (const boost::json::value& item : value.get_array()) {
+          if (!item.is_object()) {
+            continue;
+          }
+          const boost::json::object& session = item.as_object();
+          if (StringFieldOrEmpty(session, "machine_id") == machine_id &&
+              StringFieldOrEmpty(session, "session_id") == session_id &&
+              StringFieldOrEmpty(session, "state") == expected_state) {
+            if (out != nullptr) {
+              *out = session;
             }
             return true;
           }
@@ -1119,12 +1208,22 @@ TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
   EXPECT_EQ(response.status, 200u);
   EXPECT_NE(response.body.find("Agent Hub"), std::string::npos);
   EXPECT_NE(response.body.find("alerts-list"), std::string::npos);
+  EXPECT_NE(response.body.find("sessions-panel"), std::string::npos);
+  EXPECT_NE(response.body.find("session-detail"), std::string::npos);
+  EXPECT_NE(response.body.find("checkpoints-panel"), std::string::npos);
+  EXPECT_NE(response.body.find("attach-code-panel"), std::string::npos);
 
   ASSERT_TRUE(HttpRequest(port_, "GET", "/app.js", "", {}, &response));
   EXPECT_EQ(response.status, 200u);
   EXPECT_NE(response.body.find("connectWebSocket"), std::string::npos);
   EXPECT_NE(response.body.find("/api/alerts"), std::string::npos);
   EXPECT_NE(response.body.find("refreshAlerts"), std::string::npos);
+  EXPECT_NE(response.body.find("/api/sessions"), std::string::npos);
+  EXPECT_NE(response.body.find("/api/checkpoints"), std::string::npos);
+  EXPECT_NE(response.body.find("refreshSessions"), std::string::npos);
+  EXPECT_NE(response.body.find("showAttachCode"), std::string::npos);
+  EXPECT_NE(response.body.find("exportCheckpoint"), std::string::npos);
+  EXPECT_NE(response.body.find("importCheckpoint"), std::string::npos);
 
   ASSERT_TRUE(HttpRequest(port_, "GET", "/app.css", "", {}, &response));
   EXPECT_EQ(response.status, 200u);
@@ -5378,6 +5477,269 @@ TEST_F(HubBlackBoxTest,
             "checkpoint_import_request");
   EXPECT_EQ(timeout_status, 504);
   EXPECT_EQ(StringField(ParseObject(timeout_body), "error"), "worker_timeout");
+}
+
+TEST_F(HubBlackBoxTest, AttachModeBindsSessionAndCompletesOnShutdown) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+
+  ASSERT_TRUE(StartWorker("run", {"--lease-ttl-ms", "1200"}));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::milliseconds(5000), nullptr));
+
+  WsClient holder;
+  ASSERT_TRUE(ConnectWorker(&holder, kWorkerTokenA));
+  ASSERT_TRUE(holder.Send(MakeHelloWithCapabilities(
+      "machine-a", {"lease:holder", "os:test", "shell:bash"})));
+  std::string frame;
+  ASSERT_TRUE(holder.Recv(&frame));
+  ASSERT_EQ(StringField(ParseObject(frame), "type"), "welcome");
+
+  std::int64_t lease_task = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Hold demo lease", "demo",
+                         {"lease:holder"}, {"holder/**"}, &lease_task));
+  boost::json::object holder_response;
+  ASSERT_TRUE(RequestJson(
+      &holder, ClaimTaskFrame(lease_task, "holder-session"),
+      &holder_response));
+  ASSERT_EQ(StringField(holder_response, "type"), "task_claimed");
+  ASSERT_EQ(StringField(ObjectField(holder_response, "task"), "owner_machine"),
+            "machine-a");
+  const std::int64_t held_lease = AcquireLease(
+      &holder, lease_task, "demo", "src/**", 90000, "holder-session");
+  ASSERT_GT(held_lease, 0);
+
+  std::int64_t task_id = 0;
+  std::string attach_code;
+  ASSERT_TRUE(CreateAttachTask(cookie, "Attach manual runtime", "demo",
+                               {"os:test"}, {"src/main.cc"}, &task_id,
+                               &attach_code));
+  EXPECT_EQ(attach_code.size(), 32u);
+  boost::json::value task_list;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/tasks", &task_list));
+  ASSERT_TRUE(task_list.is_array());
+  bool task_listed = false;
+  for (const boost::json::value& item : task_list.get_array()) {
+    if (!item.is_object() || IntField(item.as_object(), "id") != task_id) {
+      continue;
+    }
+    task_listed = true;
+    EXPECT_EQ(StringField(item.as_object(), "execution_mode"), "attach");
+    EXPECT_EQ(StringField(item.as_object(), "state"), "pending");
+    EXPECT_EQ(item.as_object().if_contains("attach_code_hash"), nullptr);
+  }
+  EXPECT_TRUE(task_listed);
+
+  HttpResponse response;
+  ASSERT_TRUE(PostApi(
+      cookie, "/api/tasks/" + std::to_string(task_id) + "/attach-code", "",
+      &response));
+  ASSERT_EQ(response.status, 200u);
+  const std::string rotated_code =
+      StringField(ParseObject(response.body), "attach_code");
+  ASSERT_EQ(rotated_code.size(), 32u);
+  ASSERT_NE(rotated_code, attach_code);
+
+  ASSERT_TRUE(PostWorkerAttach(worker_ingest_port_, attach_code,
+                               "attach-session-1", "pi", "manual run",
+                               &response));
+  EXPECT_EQ(response.status, 400u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_attach_code");
+
+  ASSERT_TRUE(PostWorkerAttach(worker_ingest_port_, rotated_code,
+                               "attach-session-1", "pi", "manual run",
+                               &response));
+  EXPECT_EQ(response.status, 409u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "lease_conflict");
+  EXPECT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", task_id, "pending",
+                               std::chrono::seconds(2)));
+
+  std::int64_t gpu_task = 0;
+  std::string gpu_code;
+  ASSERT_TRUE(CreateAttachTask(cookie, "Needs GPU", "demo", {"gpu:cuda"},
+                               {"gpu/**"}, &gpu_task, &gpu_code));
+  ASSERT_TRUE(PostWorkerAttach(worker_ingest_port_, gpu_code,
+                               "gpu-session", "pi", "gpu run", &response));
+  EXPECT_EQ(response.status, 409u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "capability_missing");
+  EXPECT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", gpu_task, "pending",
+                               std::chrono::seconds(2)));
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(lease_task) + "/cancel",
+                      "", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/leases", "id", held_lease,
+                               "released", std::chrono::seconds(2)));
+
+  ASSERT_TRUE(PostWorkerAttach(worker_ingest_port_, rotated_code,
+                               "attach-session-1", "pi", "manual run",
+                               &response));
+  ASSERT_EQ(response.status, 200u);
+  const boost::json::object attached = ParseObject(response.body);
+  EXPECT_EQ(IntField(attached, "task_id"), task_id);
+  EXPECT_EQ(StringField(attached, "session_id"), "attach-session-1");
+  EXPECT_EQ(StringField(attached, "machine_id"), "machine-a");
+  EXPECT_EQ(StringField(attached, "state"), "claimed");
+  EXPECT_EQ(StringField(attached, "execution_mode"), "attach");
+  EXPECT_EQ(StringField(attached, "branch"),
+            "agent/machine-a-" + std::to_string(task_id));
+
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", task_id,
+                               "running", std::chrono::seconds(5)));
+  boost::json::object session;
+  ASSERT_TRUE(WaitForSessionState(cookie, "machine-a", "attach-session-1",
+                                  "active", std::chrono::seconds(5),
+                                  &session));
+  EXPECT_EQ(StringField(session, "runtime"), "pi");
+  EXPECT_EQ(StringField(session, "label"), "manual run");
+
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [task_id](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "task_attached")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        const boost::json::value* id =
+            payload != nullptr ? payload->if_contains("task_id") : nullptr;
+        return id != nullptr && id->is_int64() && id->get_int64() == task_id;
+      },
+      std::chrono::seconds(5)));
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [](const boost::json::object& event) {
+        return HasStringField(event, "event_type", "lease_acquired");
+      },
+      std::chrono::seconds(5)));
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [task_id](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "lease_renewed")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        const boost::json::value* id =
+            payload != nullptr ? payload->if_contains("task_id") : nullptr;
+        return id != nullptr && id->is_int64() && id->get_int64() == task_id;
+      },
+      std::chrono::seconds(5)));
+
+  std::int64_t busy_task = 0;
+  std::string busy_code;
+  ASSERT_TRUE(CreateAttachTask(cookie, "Busy check", "demo", {"os:test"},
+                               {"src/other.cc"}, &busy_task, &busy_code));
+  ASSERT_TRUE(PostWorkerAttach(worker_ingest_port_, busy_code,
+                               "attach-session-2", "pi", "busy run",
+                               &response));
+  EXPECT_EQ(response.status, 503u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "worker_busy");
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(busy_task) + "/cancel",
+                      "", &response));
+  ASSERT_EQ(response.status, 200u);
+
+  boost::json::object shutdown_payload;
+  shutdown_payload["reason"] = "manual_exit";
+  ASSERT_TRUE(PostWorkerEvent("attach-session-1", "session_shutdown",
+                              shutdown_payload, &response));
+  ASSERT_EQ(response.status, 200u);
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", task_id, "done",
+                               std::chrono::seconds(5)));
+  ASSERT_TRUE(WaitForSessionState(cookie, "machine-a", "attach-session-1",
+                                  "ended", std::chrono::seconds(5)));
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [task_id](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "task_completed")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        const boost::json::value* id =
+            payload != nullptr ? payload->if_contains("task_id") : nullptr;
+        return id != nullptr && id->is_int64() && id->get_int64() == task_id;
+      },
+      std::chrono::seconds(5)));
+  ASSERT_TRUE(PostWorkerAttach(worker_ingest_port_, rotated_code,
+                               "attach-session-3", "pi", "reuse",
+                               &response));
+  EXPECT_EQ(response.status, 400u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_attach_code");
+
+  std::int64_t cancel_task = 0;
+  std::string cancel_code;
+  ASSERT_TRUE(CreateAttachTask(cookie, "Cancel attached task", "demo",
+                               {"os:test"}, {"src/cancel.cc"}, &cancel_task,
+                               &cancel_code));
+  ASSERT_TRUE(PostWorkerAttach(worker_ingest_port_, cancel_code,
+                               "cancel-session", "pi", "cancel", &response));
+  ASSERT_EQ(response.status, 200u);
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", cancel_task,
+                               "running", std::chrono::seconds(5)));
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(cancel_task) +
+                          "/cancel",
+                      "", &response));
+  ASSERT_EQ(response.status, 200u);
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", cancel_task,
+                               "cancelled", std::chrono::seconds(5)));
+  ASSERT_TRUE(WaitForSessionState(cookie, "machine-a", "cancel-session",
+                                  "ended", std::chrono::seconds(5)));
+}
+
+TEST_F(HubBlackBoxTest, AttachModeFailsTaskOnWorkerDisconnect) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartWorker("run"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::milliseconds(5000), nullptr));
+
+  std::int64_t task_id = 0;
+  std::string attach_code;
+  ASSERT_TRUE(CreateAttachTask(cookie, "Disconnect attach task", "demo",
+                               {"os:test"}, {"src/main.cc"}, &task_id,
+                               &attach_code));
+  HttpResponse response;
+  ASSERT_TRUE(PostWorkerAttach(worker_ingest_port_, attach_code,
+                               "disconnect-session", "pi", "disc", &response));
+  ASSERT_EQ(response.status, 200u);
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", task_id,
+                               "running", std::chrono::seconds(5)));
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [](const boost::json::object& event) {
+        return HasStringField(event, "event_type", "lease_acquired");
+      },
+      std::chrono::seconds(5)));
+  worker_process_.Stop(false);
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", task_id, "failed",
+                               std::chrono::seconds(5)));
+  ASSERT_TRUE(WaitForSessionState(cookie, "machine-a", "disconnect-session",
+                                  "ended", std::chrono::seconds(5)));
+  boost::json::value leases;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/leases", &leases));
+  ASSERT_TRUE(leases.is_array());
+  bool found_lease = false;
+  for (const boost::json::value& item : leases.get_array()) {
+    if (!item.is_object()) {
+      continue;
+    }
+    const boost::json::object& lease = item.as_object();
+    if (IntField(lease, "task_id") == task_id) {
+      found_lease = true;
+      EXPECT_EQ(StringField(lease, "state"), "released");
+    }
+  }
+  EXPECT_TRUE(found_lease);
 }
 
 }  // namespace

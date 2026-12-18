@@ -5,9 +5,15 @@ const state = {
   reconnectDelayMs: 1000,
   maxActivityItems: 200,
   filters: { q: "", machine_id: "", session_id: "", task_id: "" },
+  tasks: [],
+  sessions: [],
+  selectedSession: null,
   activityRefreshScheduled: false,
   ledgerRefreshScheduled: false,
   alertsRefreshScheduled: false,
+  sessionsRefreshScheduled: false,
+  sessionEventsRefreshScheduled: false,
+  checkpointsRefreshScheduled: false,
 };
 
 function el(id) {
@@ -36,6 +42,12 @@ function showActionError(message) {
   const banner = el("action-error");
   banner.textContent = message || "";
   banner.hidden = !message;
+}
+
+function showHandoffStatus(message) {
+  const line = el("handoff-status");
+  line.textContent = message || "";
+  line.hidden = !message;
 }
 
 async function api(path, options = {}) {
@@ -70,6 +82,13 @@ function formatTime(ms) {
 function renderMachines(machines) {
   const body = el("machines-body");
   body.replaceChildren();
+  const datalist = el("machine-id-list");
+  datalist.replaceChildren();
+  for (const machine of machines) {
+    const option = document.createElement("option");
+    option.value = machine.machine_id;
+    datalist.append(option);
+  }
   if (!machines.length) {
     const row = document.createElement("tr");
     const cell = textCell("No machines connected yet.");
@@ -224,11 +243,11 @@ async function postJson(path, body) {
     response = await api(path, options);
   } catch (error) {
     showActionError("Request failed: " + error.message);
-    return false;
+    return null;
   }
   if (response.status === 401) {
     showLogin("Session expired; sign in again.");
-    return false;
+    return null;
   }
   if (!response.ok) {
     let message = "request failed (" + response.status + ")";
@@ -244,10 +263,53 @@ async function postJson(path, body) {
     }
     showActionError(message);
     console.error("action failed: " + path + ": " + message);
-    return false;
+    return null;
   }
   showActionError("");
-  return true;
+  const text = await response.text();
+  if (!text) {
+    return {};
+  }
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    console.error(error);
+    return {};
+  }
+}
+
+function showAttachCode(taskId, code) {
+  el("attach-code-label").textContent =
+    "One-time attach code for task #" + taskId + ":";
+  el("attach-code-value").textContent = code;
+  el("attach-code-panel").hidden = false;
+}
+
+async function requestAttachCode(taskId) {
+  const result = await postJson("/api/tasks/" + taskId + "/attach-code");
+  if (!result) {
+    return null;
+  }
+  showAttachCode(taskId, result.attach_code);
+  showHandoffStatus("Rotated attach code for task #" + taskId + ".");
+  return result.attach_code;
+}
+
+async function exportCheckpoint(taskId, systemPrompt) {
+  const body = {};
+  if (systemPrompt) {
+    body.system_prompt = systemPrompt;
+  }
+  const result = await postJson("/api/tasks/" + taskId + "/checkpoint", body);
+  if (!result) {
+    return null;
+  }
+  const checkpointId = result.checkpoint ? result.checkpoint.id : "?";
+  showHandoffStatus(
+    "Exported checkpoint #" + checkpointId + " from task #" + taskId + "."
+  );
+  await refreshCheckpoints();
+  return result;
 }
 
 function renderTasks(tasks) {
@@ -264,6 +326,7 @@ function renderTasks(tasks) {
     appendMeta(
       entry,
       "repo " + task.repo + " @ " + task.base_ref +
+        " · mode " + (task.execution_mode || "launch") +
         " · owner " + owner + " · branch " + (task.branch || "-")
     );
     appendMeta(
@@ -272,6 +335,16 @@ function renderTasks(tasks) {
         ((task.required_capabilities || []).join(", ") || "-") +
         " · scope: " + ((task.path_scope || []).join(", ") || "-")
     );
+    if (task.execution_mode === "attach" && task.state === "pending") {
+      addAction(entry, "New attach code", "secondary", async () => {
+        await requestAttachCode(task.id);
+      });
+    }
+    if (task.owner_session) {
+      addAction(entry, "Export checkpoint", "secondary", async () => {
+        await exportCheckpoint(task.id, "");
+      });
+    }
     if (!["done", "failed", "cancelled"].includes(task.state)) {
       addAction(entry, "Cancel", "secondary", async () => {
         if (await postJson("/api/tasks/" + task.id + "/cancel")) {
@@ -416,6 +489,309 @@ async function refreshMachines() {
   }
 }
 
+function taskForSession(session) {
+  return (
+    state.tasks.find(
+      (task) =>
+        task.owner_machine === session.machine_id &&
+        task.owner_session === session.session_id
+    ) || null
+  );
+}
+
+function renderSessions() {
+  const panel = el("sessions-panel");
+  panel.replaceChildren();
+  if (!state.sessions.length) {
+    panel.textContent = "No sessions yet.";
+    panel.className = "placeholder";
+    return;
+  }
+  panel.className = "";
+  const table = document.createElement("table");
+  const head = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  for (const label of [
+    "Session",
+    "Machine",
+    "Runtime / label",
+    "State",
+    "Last event",
+    "Task",
+    "",
+  ]) {
+    const th = document.createElement("th");
+    th.textContent = label;
+    headRow.append(th);
+  }
+  head.append(headRow);
+  table.append(head);
+  const body = document.createElement("tbody");
+  for (const session of state.sessions) {
+    const task = taskForSession(session);
+    const selected =
+      state.selectedSession !== null &&
+      state.selectedSession.machine_id === session.machine_id &&
+      state.selectedSession.session_id === session.session_id;
+    const row = document.createElement("tr");
+    if (selected) {
+      row.className = "selected-session";
+    }
+    const runtimeLabel = [session.runtime, session.label]
+      .filter(Boolean)
+      .join(" / ");
+    const actionCell = document.createElement("td");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary";
+    button.textContent = selected ? "Viewing" : "Browse";
+    button.addEventListener("click", () => {
+      selectSession(session.machine_id, session.session_id);
+    });
+    actionCell.append(button);
+    row.append(
+      textCell(session.session_id),
+      textCell(session.machine_id),
+      textCell(runtimeLabel || "-"),
+      textCell(session.state || "active"),
+      textCell(formatTime(session.last_event_ms)),
+      textCell(task ? "#" + task.id + " [" + task.state + "]" : "-"),
+      actionCell
+    );
+    body.append(row);
+  }
+  table.append(body);
+  panel.append(table);
+}
+
+function renderSessionEvents(events) {
+  const list = el("session-events-list");
+  list.replaceChildren();
+  if (!events.length) {
+    const item = document.createElement("li");
+    item.className = "placeholder";
+    item.textContent = "No events for this session.";
+    list.append(item);
+    return;
+  }
+  const ordered = events.slice().sort((left, right) => {
+    const leftSeq = Number(left && left.seq) || 0;
+    const rightSeq = Number(right && right.seq) || 0;
+    return leftSeq - rightSeq;
+  });
+  for (const event of ordered) {
+    list.append(makeActivityItem(event));
+  }
+}
+
+function renderSessionDetail() {
+  const detail = el("session-detail");
+  const selected = state.selectedSession;
+  if (!selected) {
+    detail.hidden = true;
+    el("session-events-list").replaceChildren();
+    return;
+  }
+  detail.hidden = false;
+  const session = state.sessions.find(
+    (item) =>
+      item.machine_id === selected.machine_id &&
+      item.session_id === selected.session_id
+  );
+  el("session-detail-title").textContent =
+    selected.machine_id + "/" + selected.session_id;
+  const metaParts = [];
+  if (session) {
+    metaParts.push("state " + (session.state || "active"));
+    if (session.runtime) {
+      metaParts.push("runtime " + session.runtime);
+    }
+    if (session.label) {
+      metaParts.push("label " + session.label);
+    }
+    if (session.working_dir) {
+      metaParts.push("working dir " + session.working_dir);
+    }
+    metaParts.push("last event " + formatTime(session.last_event_ms));
+    metaParts.push("acked seq " + session.acked_seq);
+  } else {
+    metaParts.push("not present in the current session snapshot");
+  }
+  el("session-detail-meta").textContent = metaParts.join(" · ");
+  const controls = el("session-task-controls");
+  controls.replaceChildren();
+  const task = session ? taskForSession(session) : null;
+  if (!task) {
+    const message = document.createElement("div");
+    message.className = "card-meta";
+    message.textContent = "No task is bound to this session.";
+    controls.append(message);
+    return;
+  }
+  const taskInfo = document.createElement("div");
+  taskInfo.className = "card-meta";
+  taskInfo.textContent =
+    "Task #" + task.id + " " + task.title + " [" + task.state + "]" +
+    " · mode " + (task.execution_mode || "launch") +
+    " · branch " + (task.branch || "-");
+  controls.append(taskInfo);
+  const form = document.createElement("form");
+  form.className = "filters session-handoff-form";
+  const promptInput = document.createElement("input");
+  promptInput.type = "text";
+  promptInput.placeholder = "Optional system prompt for checkpoint";
+  promptInput.setAttribute("aria-label", "Checkpoint system prompt");
+  const button = document.createElement("button");
+  button.type = "submit";
+  button.textContent = "Export checkpoint";
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    exportCheckpoint(task.id, promptInput.value.trim()).catch((error) =>
+      console.error(error)
+    );
+  });
+  form.append(promptInput, button);
+  controls.append(form);
+}
+
+async function refreshSessions() {
+  const sessions = await fetchJson("/api/sessions");
+  if (sessions) {
+    state.sessions = sessions;
+    renderSessions();
+    renderSessionDetail();
+  }
+  return sessions;
+}
+
+async function refreshSessionEvents() {
+  const selected = state.selectedSession;
+  if (!selected) {
+    renderSessionEvents([]);
+    return;
+  }
+  const params = new URLSearchParams();
+  params.set("limit", String(state.maxActivityItems));
+  params.set("machine_id", selected.machine_id);
+  params.set("session_id", selected.session_id);
+  if (state.filters.q) {
+    params.set("q", state.filters.q);
+  }
+  const events = await fetchJson("/api/events?" + params.toString());
+  if (
+    events &&
+    state.selectedSession !== null &&
+    state.selectedSession.machine_id === selected.machine_id &&
+    state.selectedSession.session_id === selected.session_id
+  ) {
+    renderSessionEvents(events);
+  }
+}
+
+function selectSession(machineId, sessionId) {
+  state.selectedSession = { machine_id: machineId, session_id: sessionId };
+  el("session-events-list").replaceChildren();
+  renderSessions();
+  renderSessionDetail();
+  refreshSessionEvents().catch((error) => console.error(error));
+}
+
+function renderCheckpoints(checkpoints) {
+  const panel = el("checkpoints-panel");
+  panel.replaceChildren();
+  if (!checkpoints.length) {
+    panel.textContent = "No checkpoints yet.";
+    panel.className = "placeholder";
+    return;
+  }
+  panel.className = "";
+  const list = document.createElement("ul");
+  list.className = "card-list";
+  for (const checkpoint of checkpoints) {
+    const entry = document.createElement("li");
+    entry.dataset.checkpointId = String(checkpoint.id);
+    const title = document.createElement("div");
+    title.className = "card-title";
+    title.textContent =
+      "#" + checkpoint.id + " task #" + checkpoint.task_id +
+      " from " + checkpoint.source_machine;
+    entry.append(title);
+    appendMeta(
+      entry,
+      "created " + formatTime(checkpoint.created_at_ms) +
+        " · dropped fields: " +
+        (checkpoint.dropped_fields_note || "none")
+    );
+    const details = document.createElement("details");
+    details.className = "checkpoint-payload";
+    const summary = document.createElement("summary");
+    summary.textContent = "Neutral payload";
+    const payload = document.createElement("pre");
+    payload.className = "code";
+    payload.textContent = JSON.stringify(checkpoint.payload, null, 2);
+    details.append(summary, payload);
+    entry.append(details);
+    const importRow = document.createElement("div");
+    importRow.className = "checkpoint-import";
+    const target = document.createElement("input");
+    target.type = "text";
+    target.placeholder = "Destination machine id";
+    target.setAttribute("list", "machine-id-list");
+    target.setAttribute(
+      "aria-label",
+      "Destination machine id for checkpoint " + checkpoint.id
+    );
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "Import";
+    button.addEventListener("click", () => {
+      importCheckpoint(checkpoint.id, target.value.trim()).catch((error) =>
+        console.error(error)
+      );
+    });
+    importRow.append(target, button);
+    entry.append(importRow);
+    list.append(entry);
+  }
+  panel.append(list);
+}
+
+async function refreshCheckpoints() {
+  const checkpoints = await fetchJson("/api/checkpoints");
+  if (checkpoints) {
+    renderCheckpoints(checkpoints);
+  }
+  return checkpoints;
+}
+
+async function importCheckpoint(checkpointId, machineId) {
+  if (!machineId) {
+    showActionError("Destination machine id is required");
+    return;
+  }
+  const result = await postJson(
+    "/api/checkpoints/" + checkpointId + "/import",
+    { machine_id: machineId }
+  );
+  if (!result) {
+    return;
+  }
+  showHandoffStatus(
+    "Imported checkpoint #" + checkpointId + " on " + machineId +
+      " as session " + result.session_id + "."
+  );
+  state.selectedSession = {
+    machine_id: machineId,
+    session_id: result.session_id,
+  };
+  await Promise.all([
+    refreshCheckpoints(),
+    refreshSessions(),
+    refreshActivity(),
+  ]);
+  await refreshSessionEvents();
+}
+
 async function refreshLedgerPanels() {
   const [tasks, leases, gates] = await Promise.all([
     fetchJson("/api/tasks"),
@@ -423,6 +799,7 @@ async function refreshLedgerPanels() {
     fetchJson("/api/gates"),
   ]);
   if (tasks) {
+    state.tasks = tasks;
     renderTasks(tasks);
   }
   if (leases) {
@@ -431,11 +808,14 @@ async function refreshLedgerPanels() {
   if (gates) {
     renderGates(gates);
   }
+  renderSessions();
+  renderSessionDetail();
 }
 
 async function refreshAll() {
-  const [machines, events, alerts] = await Promise.all([
+  const [machines, sessions, events, alerts] = await Promise.all([
     fetchJson("/api/machines"),
+    fetchJson("/api/sessions"),
     fetchJson(activityUrl()),
     fetchJson("/api/alerts"),
   ]);
@@ -443,9 +823,14 @@ async function refreshAll() {
     return;
   }
   renderMachines(machines);
+  if (sessions) {
+    state.sessions = sessions;
+  }
   renderActivity(events || []);
   renderAlerts(alerts || []);
   await refreshLedgerPanels();
+  await refreshCheckpoints();
+  await refreshSessionEvents();
 }
 
 function scheduleAlertsRefresh() {
@@ -481,24 +866,67 @@ function scheduleLedgerRefresh() {
   }, 100);
 }
 
+function scheduleSessionsRefresh() {
+  if (state.sessionsRefreshScheduled) {
+    return;
+  }
+  state.sessionsRefreshScheduled = true;
+  window.setTimeout(() => {
+    state.sessionsRefreshScheduled = false;
+    refreshSessions().catch((error) => console.error(error));
+  }, 100);
+}
+
+function scheduleSessionEventsRefresh() {
+  if (state.sessionEventsRefreshScheduled) {
+    return;
+  }
+  state.sessionEventsRefreshScheduled = true;
+  window.setTimeout(() => {
+    state.sessionEventsRefreshScheduled = false;
+    refreshSessionEvents().catch((error) => console.error(error));
+  }, 100);
+}
+
+function scheduleCheckpointsRefresh() {
+  if (state.checkpointsRefreshScheduled) {
+    return;
+  }
+  state.checkpointsRefreshScheduled = true;
+  window.setTimeout(() => {
+    state.checkpointsRefreshScheduled = false;
+    refreshCheckpoints().catch((error) => console.error(error));
+  }, 100);
+}
+
 function handleNotification(message) {
   if (!message || typeof message !== "object") {
     return;
   }
   if (message.type === "machine") {
-    refreshMachines();
+    refreshMachines().catch((error) => console.error(error));
   } else if (message.type === "event") {
+    scheduleSessionsRefresh();
+    const selected = state.selectedSession;
+    if (
+      selected !== null &&
+      message.machine_id === selected.machine_id &&
+      message.session_id === selected.session_id
+    ) {
+      scheduleSessionEventsRefresh();
+    }
     if (hasActiveFilters()) {
       scheduleActivityRefresh();
     } else {
       prependActivityEvent(message);
     }
-  } else if (
-    message.type === "task" ||
-    message.type === "lease" ||
-    message.type === "gate"
-  ) {
+  } else if (message.type === "task") {
     scheduleLedgerRefresh();
+    scheduleSessionsRefresh();
+  } else if (message.type === "lease" || message.type === "gate") {
+    scheduleLedgerRefresh();
+  } else if (message.type === "checkpoint") {
+    scheduleCheckpointsRefresh();
   } else if (message.type === "alert") {
     scheduleAlertsRefresh();
   }
@@ -573,6 +1001,9 @@ function handleActivityFilterSubmit(event) {
     task_id: el("filter-task").value.trim(),
   };
   refreshActivity().catch((error) => console.error(error));
+  if (state.selectedSession !== null) {
+    refreshSessionEvents().catch((error) => console.error(error));
+  }
 }
 
 function parseCommaList(text) {
@@ -591,9 +1022,18 @@ async function handleCreateTask(event) {
     base_ref: el("task-base-ref").value.trim(),
     required_capabilities: parseCommaList(el("task-capabilities").value),
     path_scope: parseCommaList(el("task-scope").value),
+    execution_mode: el("task-mode").value,
   };
-  if (await postJson("/api/tasks", task)) {
+  const result = await postJson("/api/tasks", task);
+  if (result) {
     el("create-task-form").reset();
+    if (result.attach_code) {
+      showAttachCode(result.task.id, result.attach_code);
+      showHandoffStatus(
+        "Created attach task #" + result.task.id +
+          ". Give the one-time attach code to the local runtime."
+      );
+    }
     await refreshLedgerPanels();
   }
 }
@@ -605,6 +1045,11 @@ async function boot() {
     handleActivityFilterSubmit
   );
   el("create-task-form").addEventListener("submit", handleCreateTask);
+  el("session-detail-close").addEventListener("click", () => {
+    state.selectedSession = null;
+    renderSessions();
+    renderSessionDetail();
+  });
   try {
     const machines = await fetchJson("/api/machines");
     if (!machines) {

@@ -25,6 +25,8 @@
 
     <div id="dashboard" hidden>
       <div id="action-error" class="action-error" role="alert" hidden></div>
+      <div id="handoff-status" class="status-line" role="status" hidden></div>
+      <datalist id="machine-id-list"></datalist>
       <section class="panel">
         <h2>Machines</h2>
         <table>
@@ -45,10 +47,27 @@
           <input id="filter-task" type="number" min="1" placeholder="Task id">
           <button type="submit">Filter</button>
         </form>
+        <h3>Sessions</h3>
+        <div id="sessions-panel" class="placeholder">No sessions yet.</div>
+        <div id="session-detail" class="session-detail" hidden>
+          <div class="session-detail-head">
+            <span id="session-detail-title" class="card-title"></span>
+            <button id="session-detail-close" type="button"
+                    class="secondary">Close</button>
+          </div>
+          <div id="session-detail-meta" class="card-meta"></div>
+          <div id="session-task-controls"></div>
+          <h3>Session events</h3>
+          <ul id="session-events-list" class="feed"></ul>
+        </div>
         <h3>Alerts</h3>
         <ul id="alerts-list" class="feed alerts"></ul>
         <h3>Events</h3>
         <ul id="activity-list" class="feed"></ul>
+        <h3>Checkpoints</h3>
+        <div id="checkpoints-panel" class="placeholder">
+          No checkpoints yet.
+        </div>
       </section>
 
       <div class="grid">
@@ -70,8 +89,16 @@
             <input id="task-scope" type="text"
                    placeholder="Path scope globs (comma-separated)"
                    aria-label="Task path scope" required>
+            <select id="task-mode" aria-label="Task execution mode">
+              <option value="launch">Launch runtime</option>
+              <option value="attach">Attach existing session</option>
+            </select>
             <button type="submit">Create task</button>
           </form>
+          <div id="attach-code-panel" class="attach-code-panel" hidden>
+            <span id="attach-code-label" class="card-meta"></span>
+            <code id="attach-code-value"></code>
+          </div>
           <div id="tasks-panel" class="placeholder">No tasks yet.</div>
         </section>
         <section class="panel">

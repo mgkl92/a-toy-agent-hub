@@ -18,6 +18,8 @@ namespace agent_hub::protocol {
 inline constexpr int kProtocolVersion = 1;
 inline constexpr std::size_t kMaxEventsPerBatch = 256;
 inline constexpr std::string_view kCorrelationIdField = "correlation_id";
+inline constexpr std::string_view kExecutionModeLaunch = "launch";
+inline constexpr std::string_view kExecutionModeAttach = "attach";
 
 // Message type discriminators shared by hub, workers, the WebUI and tests.
 namespace message_type {
@@ -32,6 +34,7 @@ inline constexpr std::string_view kLeaseAcquire = "lease_acquire";
 inline constexpr std::string_view kLeaseRenew = "lease_renew";
 inline constexpr std::string_view kLeaseRelease = "lease_release";
 inline constexpr std::string_view kGateRequest = "gate_request";
+inline constexpr std::string_view kAttachSession = "attach_session";
 inline constexpr std::string_view kCheckpointExported = "checkpoint_exported";
 inline constexpr std::string_view kCheckpointImported = "checkpoint_imported";
 
@@ -47,6 +50,7 @@ inline constexpr std::string_view kLeaseReleased = "lease_released";
 inline constexpr std::string_view kLeaseRevoked = "lease_revoked";
 inline constexpr std::string_view kGatePending = "gate_pending";
 inline constexpr std::string_view kGateDecision = "gate_decision";
+inline constexpr std::string_view kSessionAttached = "session_attached";
 inline constexpr std::string_view kCheckpointExportRequest =
     "checkpoint_export_request";
 inline constexpr std::string_view kCheckpointImportRequest =
@@ -135,6 +139,13 @@ struct GateRequest {
   std::string risk_reason;
 };
 
+struct AttachSessionRequest {
+  std::string attach_code;
+  std::string session_id;
+  std::string runtime;
+  std::string label;
+};
+
 struct CheckpointEvent {
   std::int64_t seq = 0;
   std::string event_type;
@@ -180,11 +191,17 @@ struct TaskInfo {
   std::string branch;
   std::vector<std::string> required_capabilities;
   std::vector<std::string> path_scope;
+  std::string execution_mode = std::string(kExecutionModeLaunch);
   std::string state;
   std::string owner_machine;
   std::string owner_session;
   std::int64_t created_at_ms = 0;
   std::int64_t updated_at_ms = 0;
+};
+
+struct AttachSessionResult {
+  TaskInfo task;
+  std::string session_id;
 };
 
 struct LeaseInfo {
@@ -246,6 +263,8 @@ common::Result<LeaseReleaseRequest> ParseLeaseRelease(
     const boost::json::object& message);
 common::Result<GateRequest> ParseGateRequest(
     const boost::json::object& message);
+common::Result<AttachSessionRequest> ParseAttachSession(
+    const boost::json::object& message);
 common::Result<CheckpointExportRequest> ParseCheckpointExportRequest(
     const boost::json::object& message);
 common::Result<CheckpointImportRequest> ParseCheckpointImportRequest(
@@ -272,6 +291,8 @@ common::Result<LeaseInfo> ParseLeaseRevoked(
 common::Result<GateInfo> ParseGatePending(const boost::json::object& message);
 common::Result<GateInfo> ParseGateDecision(
     const boost::json::object& message);
+common::Result<AttachSessionResult> ParseSessionAttached(
+    const boost::json::object& message);
 common::Result<CheckpointExportResult> ParseCheckpointExported(
     const boost::json::object& message);
 common::Result<CheckpointImportResult> ParseCheckpointImported(
@@ -294,6 +315,8 @@ std::string BuildLeaseRelease(const LeaseReleaseRequest& request,
                               std::string_view correlation_id = {});
 std::string BuildGateRequestFrame(const GateRequest& request,
                                   std::string_view correlation_id = {});
+std::string BuildAttachSession(const AttachSessionRequest& request,
+                               std::string_view correlation_id = {});
 std::string BuildCheckpointExported(const boost::json::object& checkpoint,
                                     std::string_view dropped_fields_note,
                                     std::string_view correlation_id = {});
@@ -330,6 +353,9 @@ std::string BuildLeaseRevoked(const boost::json::object& lease);
 std::string BuildGatePending(const boost::json::object& gate,
                              std::string_view correlation_id = {});
 std::string BuildGateDecision(const boost::json::object& gate);
+std::string BuildSessionAttached(const boost::json::object& task,
+                                 std::string_view session_id,
+                                 std::string_view correlation_id = {});
 std::string BuildCheckpointExportRequest(
     const CheckpointExportRequest& request,
     std::string_view correlation_id = {});

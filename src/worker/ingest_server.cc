@@ -12,6 +12,7 @@
 #include <boost/asio/detached.hpp>
 #include <boost/asio/error.hpp>
 #include <boost/asio/ip/address.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/beast/core.hpp>
@@ -38,6 +39,16 @@ using tcp = asio::ip::tcp;
 constexpr std::uint64_t kMaxHeaderBytes = 8 * 1024;
 constexpr std::uint64_t kMaxBodyBytes = 1024 * 1024;
 constexpr auto kRequestTimeout = std::chrono::seconds(5);
+constexpr auto kAttachRequestTimeout = std::chrono::seconds(10);
+
+struct AttachWaitState {
+  bool done = false;
+  common::Result<protocol::TaskInfo> result;
+  asio::steady_timer timer;
+
+  explicit AttachWaitState(asio::any_io_executor executor)
+      : timer(std::move(executor)) {}
+};
 
 http::response<http::string_body> MakeJsonResponse(
     http::status status, const json::value& body,
@@ -58,12 +69,13 @@ http::response<http::string_body> MakeErrorResponse(
 IngestServer::IngestServer(Executor executor, std::string bind_address,
                            std::uint16_t port,
                            common::Sha256Digest token_hash,
-                           AppendCallback append)
+                           AppendCallback append, AttachCallback attach)
     : executor_(std::move(executor)),
       bind_address_(std::move(bind_address)),
       port_(port),
       token_hash_(std::move(token_hash)),
       append_(std::move(append)),
+      attach_(std::move(attach)),
       acceptor_(executor_) {}
 
 IngestServer::~IngestServer() { Stop(); }
@@ -149,7 +161,7 @@ asio::awaitable<void> IngestServer::HandleConnection(tcp::socket socket) {
     co_return;
   }
   http::request<http::string_body> request = parser.release();
-  http::response<http::string_body> response = HandleRequest(request);
+  http::response<http::string_body> response = co_await HandleRequest(request);
   stream.expires_after(kRequestTimeout);
   auto [write_ec, written] = co_await http::async_write(
       stream, response, asio::as_tuple(asio::use_awaitable));
@@ -166,44 +178,167 @@ bool IngestServer::IsAuthorized(
          common::Sha256Digest::Compute(token).ConstantTimeEquals(token_hash_);
 }
 
-http::response<http::string_body> IngestServer::HandleRequest(
+asio::awaitable<http::response<http::string_body>>
+IngestServer::HandleAttachRequest(
+    const http::request<http::string_body>& request) {
+  if (request.method() != http::verb::post) {
+    co_return MakeErrorResponse(http::status::method_not_allowed,
+                                "method_not_allowed", "POST required",
+                                request);
+  }
+  if (!IsAuthorized(request)) {
+    co_return MakeErrorResponse(http::status::unauthorized, "unauthorized",
+                                "valid ingest bearer token required",
+                                request);
+  }
+  auto parsed = protocol::ParseJson(request.body());
+  if (!parsed.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                parsed.error(), request);
+  }
+  json::value value = std::move(parsed).TakeValue();
+  if (!value.is_object()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                "body must be a JSON object", request);
+  }
+  const json::object& object = value.as_object();
+  auto attach_code = protocol::GetStringField(object, "attach_code");
+  if (!attach_code.ok() || attach_code.value().empty()) {
+    co_return MakeErrorResponse(
+        http::status::bad_request, "invalid_request",
+        "attach_code must be a non-empty string", request);
+  }
+  auto session_id = protocol::GetStringField(object, "session_id");
+  if (!session_id.ok() || session_id.value().empty()) {
+    co_return MakeErrorResponse(
+        http::status::bad_request, "invalid_request",
+        "session_id must be a non-empty string", request);
+  }
+  AttachRequest attach_request;
+  attach_request.attach_code = std::move(attach_code).TakeValue();
+  attach_request.session_id = std::move(session_id).TakeValue();
+  const auto read_optional = [&](std::string_view key,
+                                 std::string* out) -> bool {
+    const json::value* field = object.if_contains(key);
+    if (field == nullptr) {
+      return true;
+    }
+    if (!field->is_string()) {
+      return false;
+    }
+    *out = std::string(field->as_string());
+    return true;
+  };
+  if (!read_optional("runtime", &attach_request.runtime) ||
+      !read_optional("label", &attach_request.label)) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                "runtime and label must be strings",
+                                request);
+  }
+  if (!attach_) {
+    co_return MakeErrorResponse(http::status::service_unavailable,
+                                "worker_offline",
+                                "attach is unavailable on this worker",
+                                request);
+  }
+  auto waiter = std::make_shared<AttachWaitState>(executor_);
+  attach_(std::move(attach_request),
+          [waiter](common::Result<protocol::TaskInfo> result) {
+            if (waiter->done) {
+              return;
+            }
+            waiter->done = true;
+            waiter->result = std::move(result);
+            waiter->timer.cancel();
+          });
+  if (!waiter->done) {
+    waiter->timer.expires_after(kAttachRequestTimeout);
+    co_await waiter->timer.async_wait(asio::as_tuple(asio::use_awaitable));
+    if (!waiter->done) {
+      waiter->done = true;
+      co_return MakeErrorResponse(
+          http::status::gateway_timeout, "worker_timeout",
+          "timed out waiting for hub attach response", request);
+    }
+  }
+  if (!waiter->result.ok()) {
+    const std::string& code = waiter->result.error_code();
+    http::status status = http::status::bad_request;
+    if (code == "worker_offline" || code == "connection_closed" ||
+        code == "worker_busy" || code == "too_many_requests") {
+      status = http::status::service_unavailable;
+    } else if (code == "worker_timeout") {
+      status = http::status::gateway_timeout;
+    } else if (code == "invalid_worker_response") {
+      status = http::status::bad_gateway;
+    } else if (code == "store_error" || code.empty()) {
+      status = http::status::internal_server_error;
+    } else if (code == "capability_missing" ||
+               code == "lease_conflict" || code == "task_conflict" ||
+               code == "invalid_state") {
+      status = http::status::conflict;
+    }
+    co_return MakeErrorResponse(status, code.empty() ? "store_error" : code,
+                                waiter->result.error(), request);
+  }
+  const protocol::TaskInfo& task = waiter->result.value();
+  json::object body;
+  body["ok"] = true;
+  body["task_id"] = task.id;
+  body["session_id"] = task.owner_session;
+  body["machine_id"] = task.owner_machine;
+  body["branch"] = task.branch;
+  body["state"] = task.state;
+  body["execution_mode"] = task.execution_mode;
+  co_return MakeJsonResponse(http::status::ok, json::value(std::move(body)),
+                             request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+IngestServer::HandleRequest(
     const http::request<http::string_body>& request) {
   std::string_view target = request.target();
   const std::size_t query_pos = target.find('?');
   if (query_pos != std::string_view::npos) {
     target = target.substr(0, query_pos);
   }
+  if (target == "/attach") {
+    co_return co_await HandleAttachRequest(request);
+  }
   if (request.method() == http::verb::get && target == "/healthz") {
     if (!IsAuthorized(request)) {
-      return MakeErrorResponse(http::status::unauthorized, "unauthorized",
-                               "valid ingest bearer token required", request);
+      co_return MakeErrorResponse(http::status::unauthorized, "unauthorized",
+                                  "valid ingest bearer token required",
+                                  request);
     }
     json::object body;
     body["status"] = "ok";
-    return MakeJsonResponse(http::status::ok, json::value(std::move(body)),
-                            request);
+    co_return MakeJsonResponse(http::status::ok,
+                               json::value(std::move(body)), request);
   }
   if (target != "/events") {
-    return MakeErrorResponse(http::status::not_found, "not_found",
-                             "unknown endpoint", request);
+    co_return MakeErrorResponse(http::status::not_found, "not_found",
+                                "unknown endpoint", request);
   }
   if (request.method() != http::verb::post) {
-    return MakeErrorResponse(http::status::method_not_allowed,
-                             "method_not_allowed", "POST required", request);
+    co_return MakeErrorResponse(http::status::method_not_allowed,
+                                "method_not_allowed", "POST required",
+                                request);
   }
   if (!IsAuthorized(request)) {
-    return MakeErrorResponse(http::status::unauthorized, "unauthorized",
-                             "valid ingest bearer token required", request);
+    co_return MakeErrorResponse(http::status::unauthorized, "unauthorized",
+                                "valid ingest bearer token required",
+                                request);
   }
   auto parsed = protocol::ParseJson(request.body());
   if (!parsed.ok()) {
-    return MakeErrorResponse(http::status::bad_request, "invalid_request",
-                             parsed.error(), request);
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                parsed.error(), request);
   }
   json::value value = std::move(parsed).TakeValue();
   if (!value.is_object()) {
-    return MakeErrorResponse(http::status::bad_request, "invalid_request",
-                             "body must be a JSON object", request);
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                "body must be a JSON object", request);
   }
   const json::object& object = value.as_object();
   const json::value* session_value = object.if_contains("session_id");
@@ -211,7 +346,7 @@ http::response<http::string_body> IngestServer::HandleRequest(
   if (session_value == nullptr || !session_value->is_string() ||
       session_value->as_string().empty() || type_value == nullptr ||
       !type_value->is_string() || type_value->as_string().empty()) {
-    return MakeErrorResponse(
+    co_return MakeErrorResponse(
         http::status::bad_request, "invalid_request",
         "session_id and event_type must be non-empty strings", request);
   }
@@ -225,7 +360,7 @@ http::response<http::string_body> IngestServer::HandleRequest(
                           std::move(payload));
   if (!appended.ok()) {
     const bool full = appended.error() == kSpoolFullError;
-    return MakeErrorResponse(
+    co_return MakeErrorResponse(
         full ? http::status::insufficient_storage
              : http::status::internal_server_error,
         full ? "spool_full" : "spool_error", appended.error(), request);
@@ -235,8 +370,8 @@ http::response<http::string_body> IngestServer::HandleRequest(
   body["ok"] = true;
   body["session_id"] = event.session_id;
   body["seq"] = event.seq;
-  return MakeJsonResponse(http::status::ok, json::value(std::move(body)),
-                          request);
+  co_return MakeJsonResponse(http::status::ok, json::value(std::move(body)),
+                             request);
 }
 
 }  // namespace agent_hub::worker

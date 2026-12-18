@@ -779,6 +779,8 @@ struct WorkerConnection : public WsConnectionBase {
       HandleLeaseRelease(object, correlation_id);
     } else if (type == protocol::message_type::kGateRequest) {
       HandleGateRequest(object, correlation_id);
+    } else if (type == protocol::message_type::kAttachSession) {
+      HandleAttachSession(object, correlation_id);
     } else {
       SendError("unknown_type",
                 "unsupported message type: " + std::string(type),
@@ -1060,6 +1062,48 @@ struct WorkerConnection : public WsConnectionBase {
                 }
                 LOG(INFO) << "lease released: lease_id=" << lease_id
                           << " task_id=" << lease.task_id;
+              });
+        });
+  }
+
+  void HandleAttachSession(const json::object& object,
+                           std::string_view correlation_id) {
+    if (!RequireRegistered(protocol::message_type::kAttachSession,
+                           correlation_id)) {
+      return;
+    }
+    auto parsed = protocol::ParseAttachSession(object);
+    if (!parsed.ok()) {
+      SendError("invalid_request", parsed.error(), correlation_id);
+      return;
+    }
+    protocol::AttachSessionRequest request = std::move(parsed).TakeValue();
+    const std::string session_id = request.session_id;
+    auto self = std::static_pointer_cast<WorkerConnection>(shared_from_this());
+    std::string correlation(correlation_id);
+    store->AttachTaskAsync(
+        machine_id, std::move(request),
+        [self, correlation = std::move(correlation), session_id](
+            common::Result<TaskRecord> result) {
+          asio::post(
+              self->executor,
+              [self, result = std::move(result), correlation,
+               session_id]() {
+                if (!result.ok()) {
+                  self->HandleStoreError(result,
+                                         "failed to attach session",
+                                         correlation);
+                  return;
+                }
+                const TaskRecord& task = result.value();
+                self->PushFrame(protocol::BuildSessionAttached(
+                    TaskToJson(task), session_id, correlation));
+                if (self->broadcaster != nullptr) {
+                  self->broadcaster->NotifyTask(task.id);
+                }
+                LOG(INFO) << "session attached: task_id=" << task.id
+                          << " machine_id=" << self->machine_id
+                          << " session_id=" << session_id;
               });
         });
   }
@@ -1463,6 +1507,9 @@ class HttpServer::Impl {
       const http::request<http::string_body>& request);
   asio::awaitable<http::response<http::string_body>> HandleCreateTask(
       const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>> HandleRotateAttachCode(
+      std::int64_t task_id,
+      const http::request<http::string_body>& request);
   asio::awaitable<http::response<http::string_body>> HandleCancelTask(
       std::int64_t task_id,
       const http::request<http::string_body>& request);
@@ -1803,6 +1850,11 @@ asio::awaitable<void> HttpServer::Impl::HandleUpgrade(
           broadcaster_->NotifyLease(lease.id);
           LOG(INFO) << "lease released on disconnect: lease_id=" << lease.id
                     << " machine_id=" << lease.holder_machine;
+        }
+        for (const std::int64_t task_id : release.value().failed_tasks) {
+          broadcaster_->NotifyTask(task_id);
+          LOG(INFO) << "attach task failed on disconnect: task_id=" << task_id
+                    << " machine_id=" << credential.machine_id;
         }
       }
     }
@@ -2207,6 +2259,28 @@ HttpServer::Impl::HandleCreateTask(
     }
   }
   task.path_scope = std::move(path_scope).TakeValue();
+  std::string execution_mode = std::string(protocol::kExecutionModeLaunch);
+  const json::value* mode_value = object.if_contains("execution_mode");
+  if (mode_value != nullptr) {
+    if (!mode_value->is_string()) {
+      co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                  "execution_mode must be a string", request);
+    }
+    execution_mode = std::string(mode_value->as_string());
+    if (execution_mode != protocol::kExecutionModeLaunch &&
+        execution_mode != protocol::kExecutionModeAttach) {
+      co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                  "execution_mode must be launch or attach",
+                                  request);
+    }
+  }
+  task.execution_mode = execution_mode;
+  std::string attach_code;
+  if (execution_mode == protocol::kExecutionModeAttach) {
+    attach_code = common::RandomHex(16);
+    task.attach_code_hash =
+        common::Sha256Digest::Compute(attach_code).ToHex();
+  }
   const Executor executor = co_await asio::this_coro::executor;
   auto result = co_await RunAsync<TaskRecord>(
       executor,
@@ -2225,6 +2299,40 @@ HttpServer::Impl::HandleCreateTask(
   json::object body;
   body["ok"] = true;
   body["task"] = TaskToJson(created);
+  if (!attach_code.empty()) {
+    body["attach_code"] = attach_code;
+  }
+  co_return MakeJsonResponse(http::status::ok,
+                             json::value(std::move(body)), request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleRotateAttachCode(
+    std::int64_t task_id,
+    const http::request<http::string_body>& request) {
+  const std::string attach_code = common::RandomHex(16);
+  const std::string attach_code_hash =
+      common::Sha256Digest::Compute(attach_code).ToHex();
+  const Executor executor = co_await asio::this_coro::executor;
+  auto result = co_await RunAsync<TaskRecord>(
+      executor,
+      [this, task_id, attach_code_hash](
+          Store::ResultCompletion<TaskRecord> complete) {
+        store_->RotateAttachCodeAsync(task_id, attach_code_hash,
+                                      std::move(complete));
+      });
+  if (!result.ok()) {
+    co_return MakeMutationFailureResponse(
+        result.error_code(), result.error(), request,
+        "attach code rotation failed");
+  }
+  const TaskRecord& task = result.value();
+  broadcaster_->NotifyTask(task.id);
+  LOG(INFO) << "rotated attach code: task_id=" << task.id;
+  json::object body;
+  body["ok"] = true;
+  body["task"] = TaskToJson(task);
+  body["attach_code"] = attach_code;
   co_return MakeJsonResponse(http::status::ok,
                              json::value(std::move(body)), request);
 }
@@ -2661,6 +2769,16 @@ HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
       if (ParsePositiveId(MatchIdPath(path, "/api/tasks/", "/cancel"),
                           &task_id)) {
         co_return co_await HandleCancelTask(task_id, request);
+      }
+      co_return MakeErrorResponse(http::status::not_found, "not_found",
+                                  "task not found", request);
+    }
+    if (is_post && path.starts_with("/api/tasks/") &&
+        path.ends_with("/attach-code")) {
+      std::int64_t task_id = 0;
+      if (ParsePositiveId(MatchIdPath(path, "/api/tasks/", "/attach-code"),
+                          &task_id)) {
+        co_return co_await HandleRotateAttachCode(task_id, request);
       }
       co_return MakeErrorResponse(http::status::not_found, "not_found",
                                   "task not found", request);

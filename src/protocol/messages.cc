@@ -489,6 +489,41 @@ common::Result<GateRequest> ParseGateRequest(
   return common::Result<GateRequest>::Success(std::move(request));
 }
 
+common::Result<AttachSessionRequest> ParseAttachSession(
+    const boost::json::object& message) {
+  AttachSessionRequest request;
+  auto attach_code = GetStringField(message, "attach_code");
+  if (!attach_code.ok()) {
+    return common::Result<AttachSessionRequest>::Failure(
+        attach_code.error());
+  }
+  if (attach_code.value().empty()) {
+    return common::Result<AttachSessionRequest>::Failure(
+        "attach_code must not be empty");
+  }
+  request.attach_code = std::move(attach_code).TakeValue();
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok()) {
+    return common::Result<AttachSessionRequest>::Failure(session_id.error());
+  }
+  if (session_id.value().empty()) {
+    return common::Result<AttachSessionRequest>::Failure(
+        "session_id must not be empty");
+  }
+  request.session_id = std::move(session_id).TakeValue();
+  auto runtime = GetOptionalStringField(message, "runtime");
+  if (!runtime.ok()) {
+    return common::Result<AttachSessionRequest>::Failure(runtime.error());
+  }
+  request.runtime = std::move(runtime).TakeValue();
+  auto label = GetOptionalStringField(message, "label");
+  if (!label.ok()) {
+    return common::Result<AttachSessionRequest>::Failure(label.error());
+  }
+  request.label = std::move(label).TakeValue();
+  return common::Result<AttachSessionRequest>::Success(std::move(request));
+}
+
 common::Result<CheckpointExportRequest> ParseCheckpointExportRequest(
     const boost::json::object& message) {
   CheckpointExportRequest request;
@@ -707,6 +742,22 @@ std::string BuildGateRequestFrame(const GateRequest& request,
   return SerializeJson(object);
 }
 
+std::string BuildAttachSession(const AttachSessionRequest& request,
+                               std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kAttachSession;
+  object["attach_code"] = request.attach_code;
+  object["session_id"] = request.session_id;
+  if (!request.runtime.empty()) {
+    object["runtime"] = request.runtime;
+  }
+  if (!request.label.empty()) {
+    object["label"] = request.label;
+  }
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
 namespace {
 std::string BuildCheckpointErrorFrame(std::string_view type,
                                       std::string_view code,
@@ -868,6 +919,18 @@ common::Result<TaskInfo> ParseTaskInfo(const boost::json::object& object) {
     return common::Result<TaskInfo>::Failure(path_scope.error());
   }
   task.path_scope = std::move(path_scope).TakeValue();
+  auto execution_mode = GetOptionalStringField(object, "execution_mode");
+  if (!execution_mode.ok()) {
+    return common::Result<TaskInfo>::Failure(execution_mode.error());
+  }
+  task.execution_mode = execution_mode.value().empty()
+                            ? std::string(kExecutionModeLaunch)
+                            : std::move(execution_mode).TakeValue();
+  if (task.execution_mode != kExecutionModeLaunch &&
+      task.execution_mode != kExecutionModeAttach) {
+    return common::Result<TaskInfo>::Failure(
+        "execution_mode must be launch or attach");
+  }
   auto state = GetStringField(object, "state");
   if (!state.ok()) {
     return common::Result<TaskInfo>::Failure(state.error());
@@ -1083,6 +1146,30 @@ common::Result<GateInfo> ParseGateDecision(
   return ParseGateInfo(gate.value());
 }
 
+common::Result<AttachSessionResult> ParseSessionAttached(
+    const boost::json::object& message) {
+  AttachSessionResult result;
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok()) {
+    return common::Result<AttachSessionResult>::Failure(session_id.error());
+  }
+  if (session_id.value().empty()) {
+    return common::Result<AttachSessionResult>::Failure(
+        "session_id must not be empty");
+  }
+  result.session_id = std::move(session_id).TakeValue();
+  auto task = GetObjectField(message, "task");
+  if (!task.ok()) {
+    return common::Result<AttachSessionResult>::Failure(task.error());
+  }
+  auto parsed_task = ParseTaskInfo(task.value());
+  if (!parsed_task.ok()) {
+    return common::Result<AttachSessionResult>::Failure(parsed_task.error());
+  }
+  result.task = std::move(parsed_task).TakeValue();
+  return common::Result<AttachSessionResult>::Success(std::move(result));
+}
+
 namespace {
 struct CheckpointStatusFields {
   bool ok = false;
@@ -1249,6 +1336,17 @@ std::string BuildGatePending(const boost::json::object& gate,
 
 std::string BuildGateDecision(const boost::json::object& gate) {
   return BuildRecordFrame(message_type::kGateDecision, "gate", gate, {});
+}
+
+std::string BuildSessionAttached(const boost::json::object& task,
+                                 std::string_view session_id,
+                                 std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kSessionAttached;
+  object["task"] = task;
+  object["session_id"] = session_id;
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
 }
 
 std::string BuildCheckpointExportRequest(

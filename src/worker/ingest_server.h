@@ -14,6 +14,7 @@
 
 #include "common/crypto.h"
 #include "common/result.h"
+#include "protocol/messages.h"
 #include "worker/spool.h"
 
 namespace agent_hub::worker {
@@ -25,9 +26,20 @@ class IngestServer {
   using Executor = boost::asio::any_io_executor;
   using AppendCallback = std::function<common::Result<SpoolEvent>(
       std::string, std::string, boost::json::value)>;
+  struct AttachRequest {
+    std::string attach_code;
+    std::string session_id;
+    std::string runtime;
+    std::string label;
+  };
+  using AttachCompletion =
+      std::function<void(common::Result<protocol::TaskInfo>)>;
+  using AttachCallback =
+      std::function<void(AttachRequest, AttachCompletion)>;
 
   IngestServer(Executor executor, std::string bind_address, std::uint16_t port,
-               common::Sha256Digest token_hash, AppendCallback append);
+               common::Sha256Digest token_hash, AppendCallback append,
+               AttachCallback attach = {});
   ~IngestServer();
 
   IngestServer(const IngestServer&) = delete;
@@ -40,7 +52,14 @@ class IngestServer {
   boost::asio::awaitable<void> AcceptLoop();
   boost::asio::awaitable<void> HandleConnection(
       boost::asio::ip::tcp::socket socket);
-  boost::beast::http::response<boost::beast::http::string_body> HandleRequest(
+  boost::asio::awaitable<boost::beast::http::response<
+      boost::beast::http::string_body>>
+  HandleRequest(
+      const boost::beast::http::request<boost::beast::http::string_body>&
+          request);
+  boost::asio::awaitable<boost::beast::http::response<
+      boost::beast::http::string_body>>
+  HandleAttachRequest(
       const boost::beast::http::request<boost::beast::http::string_body>&
           request);
   bool IsAuthorized(
@@ -52,6 +71,7 @@ class IngestServer {
   std::uint16_t port_ = 0;
   common::Sha256Digest token_hash_;
   AppendCallback append_;
+  AttachCallback attach_;
   boost::asio::ip::tcp::acceptor acceptor_;
   bool started_ = false;
 };
