@@ -94,7 +94,13 @@ jobs:
           fi
 
       - name: Test
-        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+        run: |
+          log="test.log"
+          if ! ctest --preset ${{ matrix.preset }} --output-on-failure 2>&1 | tee "$log"; then
+            { grep -Ei 'error|failed|failure' "$log" | head -n 8; tail -n 2 "$log"; } |
+              while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
+            exit 1
+          fi
 
       - name: Install package
         run: >-
@@ -165,7 +171,13 @@ jobs:
           fi
 
       - name: Test
-        run: ctest --preset mingw-release --output-on-failure
+        run: |
+          log="test.log"
+          if ! ctest --preset mingw-release --output-on-failure 2>&1 | tee "$log"; then
+            { grep -Ei 'error|failed|failure' "$log" | head -n 8; tail -n 2 "$log"; } |
+              while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
+            exit 1
+          fi
 
       - name: Install package
         run: cmake --install build/mingw-release --prefix dist/windows-x64
@@ -232,7 +244,13 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=0
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: ctest --preset asan --output-on-failure
+        run: |
+          log="test.log"
+          if ! ctest --preset asan --output-on-failure 2>&1 | tee "$log"; then
+            { grep -Ei 'error|failed|failure' "$log" | head -n 8; tail -n 2 "$log"; } |
+              while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
+            exit 1
+          fi
 
   linux-clang-tidy:
     name: linux-x64 clang-tidy
