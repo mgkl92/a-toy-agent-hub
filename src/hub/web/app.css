@@ -386,6 +386,12 @@ h3 {
   color: var(--muted);
 }
 
+.message-body {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 [hidden] {
   display: none !important;
 }

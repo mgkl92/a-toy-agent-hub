@@ -10,6 +10,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/strings.h"
+
 namespace agent_hub::protocol {
 namespace {
 
@@ -524,6 +526,56 @@ common::Result<AttachSessionRequest> ParseAttachSession(
   return common::Result<AttachSessionRequest>::Success(std::move(request));
 }
 
+common::Result<AgentMessageSendRequest> ParseAgentMessageSend(
+    const boost::json::object& message) {
+  AgentMessageSendRequest request;
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok()) {
+    return common::Result<AgentMessageSendRequest>::Failure(
+        session_id.error());
+  }
+  if (session_id.value().empty()) {
+    return common::Result<AgentMessageSendRequest>::Failure(
+        "session_id must not be empty");
+  }
+  request.session_id = std::move(session_id).TakeValue();
+  auto target_machine_id = GetStringField(message, "target_machine_id");
+  if (!target_machine_id.ok()) {
+    return common::Result<AgentMessageSendRequest>::Failure(
+        target_machine_id.error());
+  }
+  if (!common::IsValidMachineId(target_machine_id.value())) {
+    return common::Result<AgentMessageSendRequest>::Failure(
+        "target_machine_id is invalid");
+  }
+  request.target_machine_id = std::move(target_machine_id).TakeValue();
+  auto target_session_id = GetStringField(message, "target_session_id");
+  if (!target_session_id.ok()) {
+    return common::Result<AgentMessageSendRequest>::Failure(
+        target_session_id.error());
+  }
+  if (target_session_id.value().empty()) {
+    return common::Result<AgentMessageSendRequest>::Failure(
+        "target_session_id must not be empty");
+  }
+  request.target_session_id = std::move(target_session_id).TakeValue();
+  auto body = GetStringField(message, "body");
+  if (!body.ok()) {
+    return common::Result<AgentMessageSendRequest>::Failure(body.error());
+  }
+  if (body.value().empty()) {
+    return common::Result<AgentMessageSendRequest>::Failure(
+        "body must not be empty");
+  }
+  if (body.value().size() > kMaxAgentMessageBodyBytes) {
+    return common::Result<AgentMessageSendRequest>::Failure(
+        "body exceeds maximum size");
+  }
+  request.body = std::move(body).TakeValue();
+  return common::Result<AgentMessageSendRequest>::Success(
+      std::move(request));
+}
+
 common::Result<CheckpointExportRequest> ParseCheckpointExportRequest(
     const boost::json::object& message) {
   CheckpointExportRequest request;
@@ -809,6 +861,18 @@ std::string BuildCheckpointImportedError(
     std::string_view correlation_id) {
   return BuildCheckpointErrorFrame(message_type::kCheckpointImported, code,
                                    message, correlation_id);
+}
+
+std::string BuildAgentMessageSend(const AgentMessageSendRequest& request,
+                                  std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kAgentMessageSend;
+  object["session_id"] = request.session_id;
+  object["target_machine_id"] = request.target_machine_id;
+  object["target_session_id"] = request.target_session_id;
+  object["body"] = request.body;
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
 }
 
 common::Result<Welcome> ParseWelcome(const boost::json::object& message) {
@@ -1146,6 +1210,127 @@ common::Result<GateInfo> ParseGateDecision(
   return ParseGateInfo(gate.value());
 }
 
+namespace {
+
+common::Result<AgentMessage> ParseAgentMessageRecord(
+    const boost::json::object& object) {
+  AgentMessage parsed;
+  auto id = GetPositiveInt64Field(object, "id");
+  if (!id.ok()) {
+    return common::Result<AgentMessage>::Failure(id.error());
+  }
+  parsed.id = id.value();
+  auto from_machine_id = GetStringField(object, "from_machine_id");
+  if (!from_machine_id.ok()) {
+    return common::Result<AgentMessage>::Failure(from_machine_id.error());
+  }
+  if (from_machine_id.value().empty()) {
+    return common::Result<AgentMessage>::Failure(
+        "from_machine_id must not be empty");
+  }
+  parsed.from_machine_id = std::move(from_machine_id).TakeValue();
+  auto from_session_id = GetStringField(object, "from_session_id");
+  if (!from_session_id.ok()) {
+    return common::Result<AgentMessage>::Failure(from_session_id.error());
+  }
+  if (from_session_id.value().empty()) {
+    return common::Result<AgentMessage>::Failure(
+        "from_session_id must not be empty");
+  }
+  parsed.from_session_id = std::move(from_session_id).TakeValue();
+  auto to_machine_id = GetStringField(object, "to_machine_id");
+  if (!to_machine_id.ok()) {
+    return common::Result<AgentMessage>::Failure(to_machine_id.error());
+  }
+  if (to_machine_id.value().empty()) {
+    return common::Result<AgentMessage>::Failure(
+        "to_machine_id must not be empty");
+  }
+  parsed.to_machine_id = std::move(to_machine_id).TakeValue();
+  auto to_session_id = GetStringField(object, "to_session_id");
+  if (!to_session_id.ok()) {
+    return common::Result<AgentMessage>::Failure(to_session_id.error());
+  }
+  if (to_session_id.value().empty()) {
+    return common::Result<AgentMessage>::Failure(
+        "to_session_id must not be empty");
+  }
+  parsed.to_session_id = std::move(to_session_id).TakeValue();
+  auto body = GetStringField(object, "body");
+  if (!body.ok()) {
+    return common::Result<AgentMessage>::Failure(body.error());
+  }
+  if (body.value().empty()) {
+    return common::Result<AgentMessage>::Failure("body must not be empty");
+  }
+  if (body.value().size() > kMaxAgentMessageBodyBytes) {
+    return common::Result<AgentMessage>::Failure(
+        "body exceeds maximum size");
+  }
+  parsed.body = std::move(body).TakeValue();
+  auto state = GetStringField(object, "state");
+  if (!state.ok()) {
+    return common::Result<AgentMessage>::Failure(state.error());
+  }
+  if (state.value() != "queued" && state.value() != "delivered") {
+    return common::Result<AgentMessage>::Failure(
+        "invalid agent message state");
+  }
+  parsed.state = std::move(state).TakeValue();
+  auto created_at_ms = GetInt64Field(object, "created_at_ms");
+  if (!created_at_ms.ok()) {
+    return common::Result<AgentMessage>::Failure(created_at_ms.error());
+  }
+  if (created_at_ms.value() < 0) {
+    return common::Result<AgentMessage>::Failure(
+        "created_at_ms must not be negative");
+  }
+  parsed.created_at_ms = created_at_ms.value();
+  const boost::json::value* delivered_at_ms =
+      object.if_contains("delivered_at_ms");
+  if (delivered_at_ms != nullptr && !delivered_at_ms->is_null()) {
+    auto delivered = GetInt64Field(object, "delivered_at_ms");
+    if (!delivered.ok()) {
+      return common::Result<AgentMessage>::Failure(delivered.error());
+    }
+    if (delivered.value() < 0) {
+      return common::Result<AgentMessage>::Failure(
+          "delivered_at_ms must not be negative");
+    }
+    parsed.delivered_at_ms = delivered.value();
+  }
+  return common::Result<AgentMessage>::Success(std::move(parsed));
+}
+
+}  // namespace
+
+common::Result<AgentMessage> ParseAgentMessageFrame(
+    const boost::json::object& message) {
+  auto object = GetObjectField(message, "message");
+  if (!object.ok()) {
+    return common::Result<AgentMessage>::Failure(object.error());
+  }
+  return ParseAgentMessageRecord(object.value());
+}
+
+boost::json::object AgentMessageToJson(const AgentMessage& message) {
+  boost::json::object object;
+  object["id"] = message.id;
+  object["from_machine_id"] = message.from_machine_id;
+  object["from_session_id"] = message.from_session_id;
+  object["to_machine_id"] = message.to_machine_id;
+  object["to_session_id"] = message.to_session_id;
+  object["body"] = message.body;
+  object["state"] = message.state;
+  object["created_at_ms"] = message.created_at_ms;
+  if (message.delivered_at_ms.has_value()) {
+    object["delivered_at_ms"] = message.delivered_at_ms.value();
+  } else {
+    object["delivered_at_ms"] = nullptr;
+  }
+  return object;
+}
+
 common::Result<AttachSessionResult> ParseSessionAttached(
     const boost::json::object& message) {
   AttachSessionResult result;
@@ -1385,6 +1570,17 @@ std::string BuildCheckpointImportRequest(
   return SerializeJson(object);
 }
 
+std::string BuildAgentMessageSent(const boost::json::object& message,
+                                  std::string_view correlation_id) {
+  return BuildRecordFrame(message_type::kAgentMessageSent, "message", message,
+                          correlation_id);
+}
+
+std::string BuildAgentMessage(const boost::json::object& message) {
+  return BuildRecordFrame(message_type::kAgentMessage, "message", message,
+                          {});
+}
+
 std::string BuildMachineNotification(std::string_view machine_id) {
   boost::json::object object;
   object["type"] = message_type::kMachine;
@@ -1428,6 +1624,11 @@ std::string BuildCheckpointNotification(std::int64_t checkpoint_id) {
 
 std::string BuildAlertNotification(std::int64_t alert_id) {
   return BuildIdNotification(message_type::kAlert, "alert_id", alert_id);
+}
+
+std::string BuildAgentMessageNotification(std::int64_t message_id) {
+  return BuildIdNotification(message_type::kAgentMessageNotification,
+                             "message_id", message_id);
 }
 
 }  // namespace agent_hub::protocol

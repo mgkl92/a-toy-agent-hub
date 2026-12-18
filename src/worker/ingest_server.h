@@ -36,10 +36,20 @@ class IngestServer {
       std::function<void(common::Result<protocol::TaskInfo>)>;
   using AttachCallback =
       std::function<void(AttachRequest, AttachCompletion)>;
+  struct MessageRequest {
+    std::string session_id;
+    std::string target_machine_id;
+    std::string target_session_id;
+    std::string body;
+  };
+  using MessageCompletion =
+      std::function<void(common::Result<protocol::AgentMessage>)>;
+  using MessageCallback =
+      std::function<void(MessageRequest, MessageCompletion)>;
 
   IngestServer(Executor executor, std::string bind_address, std::uint16_t port,
                common::Sha256Digest token_hash, AppendCallback append,
-               AttachCallback attach = {});
+               AttachCallback attach = {}, MessageCallback message = {});
   ~IngestServer();
 
   IngestServer(const IngestServer&) = delete;
@@ -62,6 +72,11 @@ class IngestServer {
   HandleAttachRequest(
       const boost::beast::http::request<boost::beast::http::string_body>&
           request);
+  boost::asio::awaitable<boost::beast::http::response<
+      boost::beast::http::string_body>>
+  HandleMessageRequest(
+      const boost::beast::http::request<boost::beast::http::string_body>&
+          request);
   bool IsAuthorized(
       const boost::beast::http::request<boost::beast::http::string_body>&
           request) const;
@@ -72,6 +87,7 @@ class IngestServer {
   common::Sha256Digest token_hash_;
   AppendCallback append_;
   AttachCallback attach_;
+  MessageCallback message_;
   boost::asio::ip::tcp::acceptor acceptor_;
   bool started_ = false;
 };

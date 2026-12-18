@@ -41,14 +41,41 @@ constexpr std::uint64_t kMaxBodyBytes = 1024 * 1024;
 constexpr auto kRequestTimeout = std::chrono::seconds(5);
 constexpr auto kAttachRequestTimeout = std::chrono::seconds(10);
 
-struct AttachWaitState {
+template <typename T>
+struct RequestWaitState {
   bool done = false;
-  common::Result<protocol::TaskInfo> result;
+  common::Result<T> result;
   asio::steady_timer timer;
 
-  explicit AttachWaitState(asio::any_io_executor executor)
+  explicit RequestWaitState(asio::any_io_executor executor)
       : timer(std::move(executor)) {}
 };
+
+using AttachWaitState = RequestWaitState<protocol::TaskInfo>;
+
+http::status StatusForWorkerError(std::string_view code) {
+  if (code == "worker_offline" || code == "connection_closed" ||
+      code == "worker_busy" || code == "too_many_requests") {
+    return http::status::service_unavailable;
+  }
+  if (code == "worker_timeout") {
+    return http::status::gateway_timeout;
+  }
+  if (code == "invalid_worker_response") {
+    return http::status::bad_gateway;
+  }
+  if (code == "store_error" || code.empty()) {
+    return http::status::internal_server_error;
+  }
+  if (code == "machine_not_found") {
+    return http::status::not_found;
+  }
+  if (code == "capability_missing" || code == "lease_conflict" ||
+      code == "task_conflict" || code == "invalid_state") {
+    return http::status::conflict;
+  }
+  return http::status::bad_request;
+}
 
 http::response<http::string_body> MakeJsonResponse(
     http::status status, const json::value& body,
@@ -69,13 +96,15 @@ http::response<http::string_body> MakeErrorResponse(
 IngestServer::IngestServer(Executor executor, std::string bind_address,
                            std::uint16_t port,
                            common::Sha256Digest token_hash,
-                           AppendCallback append, AttachCallback attach)
+                           AppendCallback append, AttachCallback attach,
+                           MessageCallback message)
     : executor_(std::move(executor)),
       bind_address_(std::move(bind_address)),
       port_(port),
       token_hash_(std::move(token_hash)),
       append_(std::move(append)),
       attach_(std::move(attach)),
+      message_(std::move(message)),
       acceptor_(executor_) {}
 
 IngestServer::~IngestServer() { Stop(); }
@@ -263,22 +292,8 @@ IngestServer::HandleAttachRequest(
   }
   if (!waiter->result.ok()) {
     const std::string& code = waiter->result.error_code();
-    http::status status = http::status::bad_request;
-    if (code == "worker_offline" || code == "connection_closed" ||
-        code == "worker_busy" || code == "too_many_requests") {
-      status = http::status::service_unavailable;
-    } else if (code == "worker_timeout") {
-      status = http::status::gateway_timeout;
-    } else if (code == "invalid_worker_response") {
-      status = http::status::bad_gateway;
-    } else if (code == "store_error" || code.empty()) {
-      status = http::status::internal_server_error;
-    } else if (code == "capability_missing" ||
-               code == "lease_conflict" || code == "task_conflict" ||
-               code == "invalid_state") {
-      status = http::status::conflict;
-    }
-    co_return MakeErrorResponse(status, code.empty() ? "store_error" : code,
+    co_return MakeErrorResponse(StatusForWorkerError(code),
+                                code.empty() ? "store_error" : code,
                                 waiter->result.error(), request);
   }
   const protocol::TaskInfo& task = waiter->result.value();
@@ -295,6 +310,83 @@ IngestServer::HandleAttachRequest(
 }
 
 asio::awaitable<http::response<http::string_body>>
+IngestServer::HandleMessageRequest(
+    const http::request<http::string_body>& request) {
+  if (request.method() != http::verb::post) {
+    co_return MakeErrorResponse(http::status::method_not_allowed,
+                                "method_not_allowed", "POST required",
+                                request);
+  }
+  if (!IsAuthorized(request)) {
+    co_return MakeErrorResponse(http::status::unauthorized, "unauthorized",
+                                "valid ingest bearer token required",
+                                request);
+  }
+  auto parsed = protocol::ParseJson(request.body());
+  if (!parsed.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                parsed.error(), request);
+  }
+  json::value value = std::move(parsed).TakeValue();
+  if (!value.is_object()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                "body must be a JSON object", request);
+  }
+  auto parsed_request =
+      protocol::ParseAgentMessageSend(value.as_object());
+  if (!parsed_request.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                parsed_request.error(), request);
+  }
+  if (!message_) {
+    co_return MakeErrorResponse(http::status::service_unavailable,
+                                "worker_offline",
+                                "agent messaging is unavailable on this worker",
+                                request);
+  }
+  protocol::AgentMessageSendRequest wire =
+      std::move(parsed_request).TakeValue();
+  MessageRequest message_request;
+  message_request.session_id = std::move(wire.session_id);
+  message_request.target_machine_id = std::move(wire.target_machine_id);
+  message_request.target_session_id = std::move(wire.target_session_id);
+  message_request.body = std::move(wire.body);
+  auto waiter =
+      std::make_shared<RequestWaitState<protocol::AgentMessage>>(executor_);
+  message_(std::move(message_request),
+           [waiter](common::Result<protocol::AgentMessage> result) {
+             if (waiter->done) {
+               return;
+             }
+             waiter->done = true;
+             waiter->result = std::move(result);
+             waiter->timer.cancel();
+           });
+  if (!waiter->done) {
+    waiter->timer.expires_after(kAttachRequestTimeout);
+    co_await waiter->timer.async_wait(asio::as_tuple(asio::use_awaitable));
+    if (!waiter->done) {
+      waiter->done = true;
+      co_return MakeErrorResponse(
+          http::status::gateway_timeout, "worker_timeout",
+          "timed out waiting for hub agent message response", request);
+    }
+  }
+  if (!waiter->result.ok()) {
+    const std::string& code = waiter->result.error_code();
+    co_return MakeErrorResponse(StatusForWorkerError(code),
+                                code.empty() ? "store_error" : code,
+                                waiter->result.error(), request);
+  }
+  json::object body;
+  body["ok"] = true;
+  body["message"] =
+      protocol::AgentMessageToJson(waiter->result.value());
+  co_return MakeJsonResponse(http::status::ok, json::value(std::move(body)),
+                             request);
+}
+
+asio::awaitable<http::response<http::string_body>>
 IngestServer::HandleRequest(
     const http::request<http::string_body>& request) {
   std::string_view target = request.target();
@@ -304,6 +396,9 @@ IngestServer::HandleRequest(
   }
   if (target == "/attach") {
     co_return co_await HandleAttachRequest(request);
+  }
+  if (target == "/messages") {
+    co_return co_await HandleMessageRequest(request);
   }
   if (request.method() == http::verb::get && target == "/healthz") {
     if (!IsAuthorized(request)) {

@@ -920,6 +920,54 @@ class HubBlackBoxTest : public ::testing::Test {
         response);
   }
 
+  bool PostWorkerMessage(std::uint16_t port, const std::string& session_id,
+                         const std::string& target_machine_id,
+                         const std::string& target_session_id,
+                         const std::string& body, HttpResponse* response) {
+    boost::json::object object;
+    object["session_id"] = session_id;
+    object["target_machine_id"] = target_machine_id;
+    object["target_session_id"] = target_session_id;
+    object["body"] = body;
+    return HttpRequest(
+        port, "POST", "/messages", protocol::SerializeJson(object),
+        {{"Authorization", std::string("Bearer ") + kIngestToken},
+         {"Content-Type", "application/json"}},
+        response);
+  }
+
+  bool WaitForMessageState(const std::string& cookie,
+                           std::int64_t message_id,
+                           const std::string& expected_state,
+                           std::chrono::milliseconds timeout,
+                           boost::json::object* out = nullptr) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      boost::json::value value;
+      if (GetApiJson(cookie, "/api/messages", &value) && value.is_array()) {
+        for (const boost::json::value& item : value.get_array()) {
+          if (!item.is_object()) {
+            continue;
+          }
+          const boost::json::object& object = item.as_object();
+          const boost::json::value* id = object.if_contains("id");
+          if (id != nullptr && id->is_int64() &&
+              id->get_int64() == message_id &&
+              HasStringField(object, "state", expected_state)) {
+            if (out != nullptr) {
+              *out = object;
+            }
+            return true;
+          }
+        }
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+
   bool GetApiJson(const std::string& cookie, const std::string& target,
                   boost::json::value* out) {
     HttpResponse response;
@@ -6103,6 +6151,267 @@ TEST_F(HubBlackBoxTest, AttachModeFailsTaskOnWorkerDisconnect) {
     }
   }
   EXPECT_TRUE(found_lease);
+}
+
+TEST_F(HubBlackBoxTest, AgentMessageProtocolValidationAndOnlinePush) {
+  WsClient worker_a;
+  ASSERT_TRUE(ConnectWorker(&worker_a, kWorkerTokenA));
+  boost::json::object request;
+  request["type"] = protocol::message_type::kAgentMessageSend;
+  request["session_id"] = "session-a";
+  request["target_machine_id"] = "machine-b";
+  request["target_session_id"] = "session-b";
+  request["body"] = "before hello";
+  request["correlation_id"] = "before-hello";
+  boost::json::object response;
+  ASSERT_TRUE(
+      RequestJson(&worker_a, protocol::SerializeJson(request), &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "not_registered");
+  EXPECT_EQ(StringField(response, "correlation_id"), "before-hello");
+
+  ASSERT_TRUE(worker_a.Send(MakeHello("machine-a")));
+  std::string frame;
+  ASSERT_TRUE(worker_a.Recv(&frame));
+  ASSERT_EQ(StringField(ParseObject(frame), "type"), "welcome");
+
+  request["correlation_id"] = "invalid-empty";
+  request["body"] = "";
+  ASSERT_TRUE(
+      RequestJson(&worker_a, protocol::SerializeJson(request), &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "invalid_message");
+  EXPECT_EQ(StringField(response, "correlation_id"), "invalid-empty");
+
+  request["correlation_id"] = "invalid-target";
+  request["body"] = "hello";
+  request["target_machine_id"] = "../machine-b";
+  ASSERT_TRUE(
+      RequestJson(&worker_a, protocol::SerializeJson(request), &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "invalid_message");
+
+  request["correlation_id"] = "unknown-target";
+  request["target_machine_id"] = "machine-zzz";
+  ASSERT_TRUE(
+      RequestJson(&worker_a, protocol::SerializeJson(request), &response));
+  EXPECT_EQ(StringField(response, "type"), "error");
+  EXPECT_EQ(StringField(response, "code"), "machine_not_found");
+  EXPECT_EQ(StringField(response, "correlation_id"), "unknown-target");
+
+  WsClient worker_b;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_b, kWorkerTokenB,
+                                       "machine-b"));
+  request["target_machine_id"] = "machine-b";
+  request["correlation_id"] = "online-1";
+  ASSERT_TRUE(
+      RequestJson(&worker_a, protocol::SerializeJson(request), &response));
+  ASSERT_EQ(StringField(response, "type"), "agent_message_sent");
+  EXPECT_EQ(StringField(response, "correlation_id"), "online-1");
+  const boost::json::object sent = ObjectField(response, "message");
+  const std::int64_t message_id = IntField(sent, "id");
+  EXPECT_GT(message_id, 0);
+  EXPECT_EQ(StringField(sent, "from_machine_id"), "machine-a");
+  EXPECT_EQ(StringField(sent, "from_session_id"), "session-a");
+  EXPECT_EQ(StringField(sent, "to_machine_id"), "machine-b");
+  EXPECT_EQ(StringField(sent, "to_session_id"), "session-b");
+  EXPECT_EQ(StringField(sent, "body"), "hello");
+  EXPECT_EQ(StringField(sent, "state"), "queued");
+  EXPECT_TRUE(sent.if_contains("delivered_at_ms") != nullptr);
+  EXPECT_TRUE(sent.if_contains("delivered_at_ms")->is_null());
+
+  ASSERT_TRUE(worker_b.Recv(&frame));
+  const boost::json::object pushed = ParseObject(frame);
+  EXPECT_EQ(StringField(pushed, "type"), "agent_message");
+  auto parsed_message = protocol::ParseAgentMessageFrame(pushed);
+  ASSERT_TRUE(parsed_message.ok()) << parsed_message.error();
+  EXPECT_EQ(parsed_message.value().id, message_id);
+  EXPECT_EQ(parsed_message.value().body, "hello");
+  EXPECT_EQ(parsed_message.value().state, "queued");
+}
+
+TEST_F(HubBlackBoxTest, AgentMessageQueuesAndDeliversThroughWorkerIngest) {
+  ASSERT_TRUE(StartWorker("run"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  // Register machine-b once so the target machine exists, then disconnect so
+  // the message is queued for reconnect delivery.
+  {
+    WsClient worker_b;
+    ASSERT_TRUE(ConnectAndRegisterWorker(&worker_b, kWorkerTokenB,
+                                         "machine-b"));
+    worker_b.Close();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+  HttpResponse response;
+  ASSERT_TRUE(HttpRequest(
+      worker_ingest_port_, "POST", "/messages", "{}",
+      {{"Content-Type", "application/json"}}, &response));
+  EXPECT_EQ(response.status, 401u);
+  ASSERT_TRUE(HttpRequest(
+      worker_ingest_port_, "GET", "/messages", "",
+      {{"Authorization", std::string("Bearer ") + kIngestToken}},
+      &response));
+  EXPECT_EQ(response.status, 405u);
+  ASSERT_TRUE(HttpRequest(
+      worker_ingest_port_, "POST", "/messages", "not json",
+      {{"Authorization", std::string("Bearer ") + kIngestToken},
+       {"Content-Type", "application/json"}},
+      &response));
+  EXPECT_EQ(response.status, 400u);
+  ASSERT_TRUE(PostWorkerMessage(worker_ingest_port_, "sender-session",
+                                "machine-b", "target-session", "",
+                                &response));
+  EXPECT_EQ(response.status, 400u);
+  ASSERT_TRUE(PostWorkerMessage(
+      worker_ingest_port_, "sender-session", "machine-b", "target-session",
+      std::string(protocol::kMaxAgentMessageBodyBytes + 1, 'x'), &response));
+  EXPECT_EQ(response.status, 400u);
+  ASSERT_TRUE(PostWorkerMessage(worker_ingest_port_, "sender-session",
+                                "machine-zzz", "target-session", "hello",
+                                &response));
+  EXPECT_EQ(response.status, 404u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "machine_not_found");
+
+  WsClient ui;
+  ASSERT_TRUE(ConnectUi(&ui, cookie));
+  ASSERT_TRUE(PostWorkerMessage(worker_ingest_port_, "sender-session",
+                                "machine-b", "target-session",
+                                "hello target", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const boost::json::object sent_envelope = ParseObject(response.body);
+  EXPECT_TRUE(BoolField(sent_envelope, "ok"));
+  const boost::json::object sent = ObjectField(sent_envelope, "message");
+  const std::int64_t message_id = IntField(sent, "id");
+  ASSERT_GT(message_id, 0);
+  EXPECT_EQ(StringField(sent, "from_machine_id"), "machine-a");
+  EXPECT_EQ(StringField(sent, "from_session_id"), "sender-session");
+  EXPECT_EQ(StringField(sent, "to_machine_id"), "machine-b");
+  EXPECT_EQ(StringField(sent, "to_session_id"), "target-session");
+  EXPECT_EQ(StringField(sent, "body"), "hello target");
+  EXPECT_EQ(StringField(sent, "state"), "queued");
+  EXPECT_GT(IntField(sent, "created_at_ms"), 0);
+  EXPECT_TRUE(sent.if_contains("delivered_at_ms") != nullptr);
+  EXPECT_TRUE(sent.if_contains("delivered_at_ms")->is_null());
+  boost::json::object queued_message;
+  ASSERT_TRUE(WaitForMessageState(cookie, message_id, "queued",
+                                  std::chrono::seconds(2),
+                                  &queued_message));
+  EXPECT_EQ(StringField(queued_message, "body"), "hello target");
+
+  boost::json::object queued_notice;
+  ASSERT_TRUE(RecvNotificationOfType(&ui, "agent_message", &queued_notice))
+      << ReadFileOrEmpty(log_path_);
+  EXPECT_EQ(IntField(queued_notice, "message_id"), message_id);
+
+  WsClient worker_b;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_b, kWorkerTokenB,
+                                       "machine-b"));
+  std::string frame;
+  bool received_pending = false;
+  boost::json::object pushed;
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    ASSERT_TRUE(worker_b.Recv(&frame));
+    boost::json::object object = ParseObject(frame);
+    if (StringField(object, "type") == "agent_message") {
+      pushed = std::move(object);
+      received_pending = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(received_pending);
+  auto pending_message = protocol::ParseAgentMessageFrame(pushed);
+  ASSERT_TRUE(pending_message.ok()) << pending_message.error();
+  EXPECT_EQ(pending_message.value().id, message_id);
+  EXPECT_EQ(pending_message.value().from_session_id, "sender-session");
+  EXPECT_EQ(pending_message.value().to_session_id, "target-session");
+  EXPECT_EQ(pending_message.value().body, "hello target");
+
+  boost::json::object event_payload;
+  event_payload["message_id"] = message_id;
+  event_payload["from_machine_id"] = "machine-a";
+  event_payload["from_session_id"] = "sender-session";
+  event_payload["body"] = "hello target";
+  event_payload["created_at_ms"] = pending_message.value().created_at_ms;
+  ASSERT_TRUE(worker_b.Send(MakeEventFrame("target-session", 1,
+                                           "agent_message",
+                                           event_payload)));
+  ASSERT_TRUE(worker_b.Recv(&frame));
+  EXPECT_EQ(StringField(ParseObject(frame), "type"), "cursor_ack");
+
+  boost::json::object delivered_message;
+  ASSERT_TRUE(WaitForMessageState(cookie, message_id, "delivered",
+                                  std::chrono::seconds(5),
+                                  &delivered_message));
+  EXPECT_GT(IntField(delivered_message, "delivered_at_ms"), 0);
+  EXPECT_EQ(StringField(delivered_message, "body"), "hello target");
+  boost::json::object delivered_notice;
+  ASSERT_TRUE(RecvNotificationOfType(&ui, "agent_message", &delivered_notice))
+      << ReadFileOrEmpty(log_path_);
+  EXPECT_EQ(IntField(delivered_notice, "message_id"), message_id);
+
+  boost::json::array events;
+  ASSERT_TRUE(WaitForEvents(cookie, "machine-b", "target-session", 1,
+                            std::chrono::seconds(2), &events));
+  ASSERT_EQ(events.size(), 1u);
+  ASSERT_TRUE(events[0].is_object());
+  const boost::json::object& delivered_event = events[0].as_object();
+  EXPECT_EQ(StringField(delivered_event, "event_type"), "agent_message");
+  EXPECT_EQ(IntField(ObjectField(delivered_event, "payload"), "message_id"),
+            message_id);
+
+  boost::json::value sessions_value;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/sessions", &sessions_value));
+  ASSERT_TRUE(sessions_value.is_array());
+  bool found_sender_session = false;
+  bool found_target_session = false;
+  for (const boost::json::value& item : sessions_value.get_array()) {
+    if (!item.is_object()) {
+      continue;
+    }
+    const boost::json::object& session = item.as_object();
+    if (StringFieldOrEmpty(session, "machine_id") == "machine-a" &&
+        StringFieldOrEmpty(session, "session_id") == "sender-session") {
+      found_sender_session = true;
+    }
+    if (StringFieldOrEmpty(session, "machine_id") == "machine-b" &&
+        StringFieldOrEmpty(session, "session_id") == "target-session") {
+      found_target_session = true;
+    }
+  }
+  EXPECT_TRUE(found_sender_session);
+  EXPECT_TRUE(found_target_session);
+
+  // While machine-b stays online, a second message is pushed immediately.
+  ASSERT_TRUE(PostWorkerMessage(worker_ingest_port_, "sender-session",
+                                "machine-b", "target-session",
+                                "second message", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const std::int64_t second_id =
+      IntField(ObjectField(ParseObject(response.body), "message"), "id");
+  ASSERT_GT(second_id, message_id);
+  ASSERT_TRUE(worker_b.Recv(&frame));
+  auto second_pushed = protocol::ParseAgentMessageFrame(ParseObject(frame));
+  ASSERT_TRUE(second_pushed.ok()) << second_pushed.error();
+  EXPECT_EQ(second_pushed.value().id, second_id);
+  EXPECT_EQ(second_pushed.value().body, "second message");
+  boost::json::object second_payload;
+  second_payload["message_id"] = second_id;
+  ASSERT_TRUE(worker_b.Send(MakeEventFrame("target-session", 2,
+                                           "agent_message",
+                                           second_payload)));
+  ASSERT_TRUE(worker_b.Recv(&frame));
+  EXPECT_TRUE(WaitForMessageState(cookie, second_id, "delivered",
+                                  std::chrono::seconds(5)));
 }
 
 }  // namespace

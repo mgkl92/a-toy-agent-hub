@@ -12,8 +12,9 @@ Implemented and exercised by the black-box test suite:
 
 - Hub HTTP API on Boost.Asio/Beast: `GET /healthz`, embedded WebUI
   (`/`, `/app.js`, `/app.css`), cookie login `POST /api/login`, and JSON
-  snapshots for machines, sessions, events, tasks, leases, gates and
-  checkpoints. Event snapshots support `limit`, `machine_id`, `session_id`,
+  snapshots for machines, sessions, events, tasks, leases, gates,
+  checkpoints, alerts and agent messages (`GET /api/messages`). Event
+  snapshots support `limit`, `machine_id`, `session_id`,
   `task_id` and FTS5 full-text `q` filters; `POST
   /api/machines/{machine_id}/revoke` revokes a worker token.
 - Coordination API and state machines on the single-writer ledger:
@@ -44,14 +45,15 @@ Implemented and exercised by the black-box test suite:
   `(machine_id, session_id, seq)` constraint, `cursor_ack` replies and
   echoed `correlation_id` values.
 - WebUI WebSocket `/ws/ui`: HttpOnly-cookie auth, live `machine`, `event`,
-  `task`, `lease` and `gate` notifications, bounded per-client queue that
-  disconnects slow consumers.
+  `task`, `lease`, `gate`, `checkpoint`, `alert` and `agent_message`
+  notifications, bounded per-client queue that disconnects slow consumers.
 - WebUI panels surface the coordination workflow: create and cancel tasks,
   inspect and revoke leases, and inspect the exact proposed operation JSON
   before approving or denying a gate. Activity includes a Sessions browser
   (metadata, owning task and sequence-ordered events), pending attach tasks
-  expose a rotatable attach code, and checkpoints can be exported from the
-  selected task/session and imported onto a chosen machine.
+  expose a rotatable attach code, checkpoints can be exported from the
+  selected task/session and imported onto a chosen machine, and agent
+  messages show sender/target sessions with queued/delivered state.
 - SQLite (vendored 3.55.0 amalgamation) in WAL mode with the full v1 schema,
   an FTS5 event index, one database worker thread behind a bounded queue,
   read-only snapshot connections and transactional startup migrations.
@@ -85,8 +87,13 @@ Implemented and exercised by the black-box test suite:
   `POST /events` (`Authorization: Bearer <ingest token>`) accepts
   `{session_id, event_type, payload}`, assigns the next sequence number,
   spools the event and returns `{ok, session_id, seq}`; authenticated
-  `GET /healthz` reports local readiness. Non-loopback ingest bind addresses
-  are rejected.
+  `POST /messages` accepts `{session_id, target_machine_id,
+  target_session_id, body}` and forwards an agent-to-agent message to the
+  hub, which queues it for the target machine, pushes it to an online worker
+  or replays queued messages after reconnecting `hello`, and marks it
+  delivered once the target worker spools and acknowledges an
+  `agent_message` event. Authenticated `GET /healthz` reports local
+  readiness. Non-loopback ingest bind addresses are rejected.
 - Pi extension (`integrations/pi/agent-hub.ts`) for the worker's loopback
   endpoint: posts session lifecycle (`session_start`, `session_info_changed`,
   `session_compact`, `agent_start`, `agent_settled`, `session_shutdown`), tool
@@ -365,10 +372,11 @@ repository whose managed `pre-receive` hook enforces push policy; repeatable),
 WSS; without them it serves plain HTTP/WS for local development.
 
 The WebUI Activity panel accepts free-text search and machine/session/task
-filters backed by the hub's FTS index, and lists alerts from
+filters backed by the hub's FTS index, lists alerts from
 `GET /api/alerts` (active first, then resolved history) with type, target,
-message, trigger count and details; live alert changes arrive over `/ws/ui`
-as `alert` notifications. The Machines panel can revoke a
+message, trigger count and details, and lists agent messages from
+`GET /api/messages`; live alert and message changes arrive over `/ws/ui` as
+`alert` and `agent_message` notifications. The Machines panel can revoke a
 worker token; the Tasks panel can create and cancel tasks; the Leases panel
 can revoke active leases; the Gates panel shows the proposed operation JSON
 with approve/deny controls. `GET /api/events` accepts `limit`, `machine_id`,
@@ -462,6 +470,24 @@ curl -X POST http://127.0.0.1:8788/events \
   -H "Content-Type: application/json" \
   -d '{"session_id":"session-1","event_type":"tool_call","payload":{"tool":"read"}}'
 ```
+
+Agent-to-agent messages use the same loopback ingestion endpoint and bearer
+token. The source session and target session are addressed explicitly; the
+body is limited to 65536 bytes, and the target machine must have registered
+with the hub at least once:
+
+```bash
+curl -X POST http://127.0.0.1:8788/messages \
+  -H 'Authorization: Bearer local-hook-secret' \
+  -H 'Content-Type: application/json' \
+  -d '{"session_id":"source-session","target_machine_id":"machine-b","target_session_id":"target-session","body":"please review branch agent/machine-a-7"}'
+```
+
+The response contains the queued record (`{ok, message}`); the hub pushes it
+to the target worker, which spools an `agent_message` event under the target
+session so normal replay and acknowledgement deliver it. The hub marks the
+message delivered only when the target session's event is accepted; queued
+messages for an offline machine are pushed after its next `hello`.
 
 ## Pi extension
 

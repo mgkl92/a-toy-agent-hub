@@ -99,6 +99,8 @@ class ConnectionControl {
   virtual asio::awaitable<ConnectionResult> Run() = 0;
   virtual void AttachSession(IngestServer::AttachRequest request,
                              IngestServer::AttachCompletion complete) = 0;
+  virtual void SendAgentMessage(IngestServer::MessageRequest request,
+                                IngestServer::MessageCompletion complete) = 0;
   virtual void OnLocalSessionEvent(const std::string& session_id,
                                    const std::string& event_type) = 0;
 };
@@ -149,6 +151,26 @@ class Connection : public ConnectionControl,
           }
           self->HandleAttachRequest(std::move(request),
                                     std::move(complete));
+        });
+  }
+
+  void SendAgentMessage(IngestServer::MessageRequest request,
+                        IngestServer::MessageCompletion complete) override {
+    auto weak_self = this->weak_from_this();
+    asio::dispatch(
+        executor_,
+        [weak_self, request = std::move(request),
+         complete = std::move(complete)]() mutable {
+          auto self = weak_self.lock();
+          if (self == nullptr) {
+            if (complete) {
+              complete(common::Result<protocol::AgentMessage>::Failure(
+                  "connection_closed", "connection closed"));
+            }
+            return;
+          }
+          self->HandleAgentMessageRequest(std::move(request),
+                                          std::move(complete));
         });
   }
 
@@ -563,6 +585,47 @@ class Connection : public ConnectionControl,
         });
   }
 
+  void HandleAgentMessageRequest(IngestServer::MessageRequest request,
+                                 IngestServer::MessageCompletion complete) {
+    if (closed_ || stop_requested_ || !registered_ || ws_ == nullptr) {
+      if (complete) {
+        complete(common::Result<protocol::AgentMessage>::Failure(
+            "worker_offline", "worker is not connected to hub"));
+      }
+      return;
+    }
+    protocol::AgentMessageSendRequest wire;
+    wire.session_id = std::move(request.session_id);
+    wire.target_machine_id = std::move(request.target_machine_id);
+    wire.target_session_id = std::move(request.target_session_id);
+    wire.body = std::move(request.body);
+    const std::string correlation_id =
+        "message-" + common::RandomHex(8);
+    const std::string frame =
+        protocol::BuildAgentMessageSend(wire, correlation_id);
+    SendRequestFrame(
+        frame, correlation_id,
+        [complete = std::move(complete)](
+            common::Result<json::object> response) mutable {
+          if (!complete) {
+            return;
+          }
+          if (!response.ok()) {
+            complete(common::Result<protocol::AgentMessage>::Failure(
+                response.error_code(), response.error()));
+            return;
+          }
+          auto parsed = protocol::ParseAgentMessageFrame(response.value());
+          if (!parsed.ok()) {
+            complete(common::Result<protocol::AgentMessage>::Failure(
+                "invalid_worker_response", parsed.error()));
+            return;
+          }
+          complete(common::Result<protocol::AgentMessage>::Success(
+              std::move(parsed).TakeValue()));
+        });
+  }
+
   void HandleCheckpointExportRequest(const json::object& object,
                                      std::string_view correlation_id) {
     auto parsed = protocol::ParseCheckpointExportRequest(object);
@@ -632,6 +695,57 @@ class Connection : public ConnectionControl,
               << " seq=" << appended.value().seq;
     QueueFrame(protocol::BuildCheckpointImported(
         session_id, validated.value().dropped_fields_note, correlation_id));
+  }
+
+  void HandleIncomingAgentMessage(const protocol::AgentMessage& message) {
+    if (config_ == nullptr ||
+        message.to_machine_id != config_->machine_id) {
+      LOG(WARNING) << "worker ignored agent message for another machine: "
+                   << "message_id=" << message.id
+                   << " to_machine_id=" << message.to_machine_id;
+      return;
+    }
+    for (const SpoolEvent& event : spool_->Pending()) {
+      if (event.session_id != message.to_session_id ||
+          event.event_type != "agent_message" ||
+          !event.payload.is_object()) {
+        continue;
+      }
+      const json::value* message_id =
+          event.payload.as_object().if_contains("message_id");
+      if (message_id == nullptr) {
+        continue;
+      }
+      bool same = false;
+      if (message_id->is_int64()) {
+        same = message_id->get_int64() == message.id;
+      } else if (message_id->is_uint64()) {
+        same = message_id->get_uint64() ==
+               static_cast<std::uint64_t>(message.id);
+      }
+      if (same) {
+        LOG(INFO) << "worker skipped duplicate agent message: message_id="
+                  << message.id;
+        return;
+      }
+    }
+    json::object payload;
+    payload["message_id"] = message.id;
+    payload["from_machine_id"] = message.from_machine_id;
+    payload["from_session_id"] = message.from_session_id;
+    payload["body"] = message.body;
+    payload["created_at_ms"] = message.created_at_ms;
+    auto appended = spool_->Append(message.to_session_id, "agent_message",
+                                   json::value(std::move(payload)));
+    if (!appended.ok()) {
+      LOG(WARNING) << "worker failed to spool agent message: message_id="
+                   << message.id << " error=" << appended.error();
+      return;
+    }
+    LOG(INFO) << "worker spooled agent message: message_id=" << message.id
+              << " session_id=" << message.to_session_id
+              << " seq=" << appended.value().seq;
+    Wake();
   }
 
   void SendRequestFrame(std::string frame, std::string correlation_id,
@@ -821,7 +935,8 @@ class Connection : public ConnectionControl,
         type == protocol::message_type::kLeaseRenewed ||
         type == protocol::message_type::kLeaseReleased ||
         type == protocol::message_type::kGatePending ||
-        type == protocol::message_type::kSessionAttached) {
+        type == protocol::message_type::kSessionAttached ||
+        type == protocol::message_type::kAgentMessageSent) {
       if (correlation_id.empty()) {
         LOG(WARNING) << "worker received response without correlation_id: type="
                      << type;
@@ -846,6 +961,16 @@ class Connection : public ConnectionControl,
     }
     if (type == protocol::message_type::kCheckpointImportRequest) {
       HandleCheckpointImportRequest(object, correlation_id);
+      return;
+    }
+    if (type == protocol::message_type::kAgentMessage) {
+      auto message = protocol::ParseAgentMessageFrame(object);
+      if (!message.ok()) {
+        LOG(WARNING) << "worker received invalid agent_message: "
+                     << message.error();
+        return;
+      }
+      HandleIncomingAgentMessage(message.value());
       return;
     }
     if (type == protocol::message_type::kLeaseRevoked) {
@@ -974,9 +1099,22 @@ bool WorkerRuntime::Start(std::string* error) {
             "worker_offline", "worker is not connected to hub"));
       }
     };
+    auto message = [this](IngestServer::MessageRequest request,
+                          IngestServer::MessageCompletion complete) {
+      if (auto connection = active_connection_.lock()) {
+        connection->SendAgentMessage(std::move(request),
+                                     std::move(complete));
+        return;
+      }
+      if (complete) {
+        complete(common::Result<protocol::AgentMessage>::Failure(
+            "worker_offline", "worker is not connected to hub"));
+      }
+    };
     ingest_ = std::make_unique<IngestServer>(
         strand_, config_.ingest_bind, config_.ingest_port,
-        config_.ingest_token_hash, std::move(append), std::move(attach));
+        config_.ingest_token_hash, std::move(append), std::move(attach),
+        std::move(message));
     if (!ingest_->Start(error)) {
       ingest_.reset();
       spool_.Close();

@@ -46,6 +46,7 @@ struct AcceptedEvent {
 struct EventBatchResult {
   std::vector<CursorAck> acks;
   std::vector<AcceptedEvent> accepted;
+  std::vector<std::int64_t> delivered_agent_messages;
 };
 
 struct GitAuditEventResult {
@@ -307,6 +308,17 @@ class Store {
   void GetCheckpointAsync(std::int64_t checkpoint_id,
                           ResultCompletion<CheckpointRecord> complete);
 
+  // Persists an agent-to-agent message from machine_id's session to a
+  // target machine session. The target machine must be registered; both
+  // session rows are created on demand.
+  void SendAgentMessageAsync(
+      std::string machine_id, protocol::AgentMessageSendRequest request,
+      ResultCompletion<protocol::AgentMessage> complete);
+  // Returns queued messages addressed to a machine for push on reconnect.
+  void PendingAgentMessagesForMachineAsync(
+      std::string machine_id,
+      ResultCompletion<std::vector<protocol::AgentMessage>> complete);
+
   // Asynchronous read-only snapshots. Queries run on the database worker
   // thread and complete on the io_context.
   void SnapshotMachinesAsync(std::int64_t now_ms,
@@ -318,6 +330,7 @@ class Store {
   void SnapshotGatesAsync(SnapshotCompletion complete);
   void SnapshotCheckpointsAsync(SnapshotCompletion complete);
   void SnapshotAlertsAsync(int limit, SnapshotCompletion complete);
+  void SnapshotAgentMessagesAsync(SnapshotCompletion complete);
 
   // Re-evaluates clock-driven alerts, resolves cleared alerts and returns
   // alerts created/updated/resolved since the previous sweep (for UI delta

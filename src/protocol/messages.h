@@ -17,6 +17,7 @@ namespace agent_hub::protocol {
 
 inline constexpr int kProtocolVersion = 1;
 inline constexpr std::size_t kMaxEventsPerBatch = 256;
+inline constexpr std::size_t kMaxAgentMessageBodyBytes = 64 * 1024;
 inline constexpr std::string_view kCorrelationIdField = "correlation_id";
 inline constexpr std::string_view kExecutionModeLaunch = "launch";
 inline constexpr std::string_view kExecutionModeAttach = "attach";
@@ -37,6 +38,7 @@ inline constexpr std::string_view kGateRequest = "gate_request";
 inline constexpr std::string_view kAttachSession = "attach_session";
 inline constexpr std::string_view kCheckpointExported = "checkpoint_exported";
 inline constexpr std::string_view kCheckpointImported = "checkpoint_imported";
+inline constexpr std::string_view kAgentMessageSend = "agent_message_send";
 
 // Hub -> worker.
 inline constexpr std::string_view kWelcome = "welcome";
@@ -55,6 +57,8 @@ inline constexpr std::string_view kCheckpointExportRequest =
     "checkpoint_export_request";
 inline constexpr std::string_view kCheckpointImportRequest =
     "checkpoint_import_request";
+inline constexpr std::string_view kAgentMessageSent = "agent_message_sent";
+inline constexpr std::string_view kAgentMessage = "agent_message";
 
 // Hub -> WebUI notifications.
 inline constexpr std::string_view kMachine = "machine";
@@ -64,6 +68,8 @@ inline constexpr std::string_view kLease = "lease";
 inline constexpr std::string_view kGate = "gate";
 inline constexpr std::string_view kCheckpoint = "checkpoint";
 inline constexpr std::string_view kAlert = "alert";
+inline constexpr std::string_view kAgentMessageNotification =
+    "agent_message";
 
 }  // namespace message_type
 
@@ -164,6 +170,25 @@ struct CheckpointImportRequest {
   std::int64_t task_id = 0;
   std::string source_machine;
   boost::json::value checkpoint;
+};
+
+struct AgentMessageSendRequest {
+  std::string session_id;
+  std::string target_machine_id;
+  std::string target_session_id;
+  std::string body;
+};
+
+struct AgentMessage {
+  std::int64_t id = 0;
+  std::string from_machine_id;
+  std::string from_session_id;
+  std::string to_machine_id;
+  std::string to_session_id;
+  std::string body;
+  std::string state;
+  std::int64_t created_at_ms = 0;
+  std::optional<std::int64_t> delivered_at_ms;
 };
 
 struct CheckpointExportResult {
@@ -269,6 +294,8 @@ common::Result<CheckpointExportRequest> ParseCheckpointExportRequest(
     const boost::json::object& message);
 common::Result<CheckpointImportRequest> ParseCheckpointImportRequest(
     const boost::json::object& message);
+common::Result<AgentMessageSendRequest> ParseAgentMessageSend(
+    const boost::json::object& message);
 common::Result<TaskInfo> ParseTaskInfo(const boost::json::object& object);
 common::Result<LeaseInfo> ParseLeaseInfo(const boost::json::object& object);
 common::Result<GateInfo> ParseGateInfo(const boost::json::object& object);
@@ -297,6 +324,10 @@ common::Result<CheckpointExportResult> ParseCheckpointExported(
     const boost::json::object& message);
 common::Result<CheckpointImportResult> ParseCheckpointImported(
     const boost::json::object& message);
+common::Result<AgentMessage> ParseAgentMessageFrame(
+    const boost::json::object& message);
+
+boost::json::object AgentMessageToJson(const AgentMessage& message);
 
 // Builds serialized worker -> hub frames.
 std::string BuildHello(const Hello& hello);
@@ -329,6 +360,8 @@ std::string BuildCheckpointImported(std::string_view session_id,
 std::string BuildCheckpointImportedError(
     std::string_view code, std::string_view message,
     std::string_view correlation_id = {});
+std::string BuildAgentMessageSend(const AgentMessageSendRequest& request,
+                                  std::string_view correlation_id = {});
 
 // Builds serialized hub -> worker frames. Responses echo the correlation id
 // of the request they answer when one was supplied.
@@ -362,6 +395,9 @@ std::string BuildCheckpointExportRequest(
 std::string BuildCheckpointImportRequest(
     const CheckpointImportRequest& request,
     std::string_view correlation_id = {});
+std::string BuildAgentMessageSent(const boost::json::object& message,
+                                  std::string_view correlation_id = {});
+std::string BuildAgentMessage(const boost::json::object& message);
 
 // Builds serialized hub -> WebUI notification frames.
 std::string BuildMachineNotification(std::string_view machine_id);
@@ -375,6 +411,7 @@ std::string BuildLeaseNotification(std::int64_t lease_id);
 std::string BuildGateNotification(std::int64_t gate_id);
 std::string BuildCheckpointNotification(std::int64_t checkpoint_id);
 std::string BuildAlertNotification(std::int64_t alert_id);
+std::string BuildAgentMessageNotification(std::int64_t message_id);
 
 }  // namespace agent_hub::protocol
 

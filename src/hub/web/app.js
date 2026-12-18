@@ -14,6 +14,7 @@ const state = {
   sessionsRefreshScheduled: false,
   sessionEventsRefreshScheduled: false,
   checkpointsRefreshScheduled: false,
+  messagesRefreshScheduled: false,
 };
 
 function el(id) {
@@ -764,6 +765,42 @@ async function refreshCheckpoints() {
   return checkpoints;
 }
 
+function renderMessages(messages) {
+  renderLedgerList(
+    "messages-panel",
+    messages,
+    "No agent messages yet.",
+    (entry, message) => {
+      const title = document.createElement("div");
+      title.className = "card-title";
+      title.textContent =
+        "#" + message.id + " " + message.from_machine_id + "/" +
+        message.from_session_id + " -> " + message.to_machine_id + "/" +
+        message.to_session_id;
+      entry.append(title);
+      appendMeta(
+        entry,
+        message.state + " · created " + formatTime(message.created_at_ms) +
+          (message.delivered_at_ms
+            ? " · delivered " + formatTime(message.delivered_at_ms)
+            : "")
+      );
+      const body = document.createElement("div");
+      body.className = "message-body";
+      body.textContent = message.body;
+      entry.append(body);
+    }
+  );
+}
+
+async function refreshMessages() {
+  const messages = await fetchJson("/api/messages");
+  if (messages) {
+    renderMessages(messages);
+  }
+  return messages;
+}
+
 async function importCheckpoint(checkpointId, machineId) {
   if (!machineId) {
     showActionError("Destination machine id is required");
@@ -813,11 +850,12 @@ async function refreshLedgerPanels() {
 }
 
 async function refreshAll() {
-  const [machines, sessions, events, alerts] = await Promise.all([
+  const [machines, sessions, events, alerts, messages] = await Promise.all([
     fetchJson("/api/machines"),
     fetchJson("/api/sessions"),
     fetchJson(activityUrl()),
     fetchJson("/api/alerts"),
+    fetchJson("/api/messages"),
   ]);
   if (!machines) {
     return;
@@ -828,6 +866,7 @@ async function refreshAll() {
   }
   renderActivity(events || []);
   renderAlerts(alerts || []);
+  renderMessages(messages || []);
   await refreshLedgerPanels();
   await refreshCheckpoints();
   await refreshSessionEvents();
@@ -899,6 +938,17 @@ function scheduleCheckpointsRefresh() {
   }, 100);
 }
 
+function scheduleMessagesRefresh() {
+  if (state.messagesRefreshScheduled) {
+    return;
+  }
+  state.messagesRefreshScheduled = true;
+  window.setTimeout(() => {
+    state.messagesRefreshScheduled = false;
+    refreshMessages().catch((error) => console.error(error));
+  }, 100);
+}
+
 function handleNotification(message) {
   if (!message || typeof message !== "object") {
     return;
@@ -929,6 +979,8 @@ function handleNotification(message) {
     scheduleCheckpointsRefresh();
   } else if (message.type === "alert") {
     scheduleAlertsRefresh();
+  } else if (message.type === "agent_message") {
+    scheduleMessagesRefresh();
   }
 }
 

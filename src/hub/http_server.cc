@@ -470,6 +470,10 @@ class Broadcaster {
     Broadcast(protocol::BuildAlertNotification(alert_id));
   }
 
+  void NotifyAgentMessage(std::int64_t message_id) {
+    Broadcast(protocol::BuildAgentMessageNotification(message_id));
+  }
+
  private:
   std::mutex mutex_;
   std::vector<std::weak_ptr<Subscriber>> subscribers_;
@@ -653,17 +657,21 @@ struct WorkerConnection : public WsConnectionBase {
   bool registered = false;
   std::atomic<bool> ready_for_pushes{false};
   std::map<std::string, WorkerRequestCompletion> pending_requests;
+  std::function<void(const std::string&, const std::string&)>
+      push_to_machine;
 
-  WorkerConnection(std::shared_ptr<WsStream> ws_in, Executor ex,
-                   Store* store_in,
-                   std::shared_ptr<Broadcaster> broadcaster_in,
-                   std::string machine_id_in,
-                   common::Sha256Digest token_hash_in)
+  WorkerConnection(
+      std::shared_ptr<WsStream> ws_in, Executor ex, Store* store_in,
+      std::shared_ptr<Broadcaster> broadcaster_in, std::string machine_id_in,
+      common::Sha256Digest token_hash_in,
+      std::function<void(const std::string&, const std::string&)>
+          push_to_machine_in = {})
       : WsConnectionBase(std::move(ws_in), std::move(ex)),
         store(store_in),
         broadcaster(std::move(broadcaster_in)),
         machine_id(std::move(machine_id_in)),
-        token_hash(std::move(token_hash_in)) {}
+        token_hash(std::move(token_hash_in)),
+        push_to_machine(std::move(push_to_machine_in)) {}
 
   void SendError(std::string_view code, std::string_view message,
                  std::string_view correlation_id = {}) {
@@ -781,6 +789,8 @@ struct WorkerConnection : public WsConnectionBase {
       HandleGateRequest(object, correlation_id);
     } else if (type == protocol::message_type::kAttachSession) {
       HandleAttachSession(object, correlation_id);
+    } else if (type == protocol::message_type::kAgentMessageSend) {
+      HandleAgentMessageSend(object, correlation_id);
     } else {
       SendError("unknown_type",
                 "unsupported message type: " + std::string(type),
@@ -843,6 +853,29 @@ struct WorkerConnection : public WsConnectionBase {
               self->broadcaster->Broadcast(
                   protocol::BuildMachineNotification(self->machine_id));
             }
+            self->store->PendingAgentMessagesForMachineAsync(
+                self->machine_id,
+                [self](common::Result<std::vector<protocol::AgentMessage>>
+                           result) {
+                  if (!result.ok()) {
+                    LOG(WARNING)
+                        << "failed to load pending agent messages: "
+                        << result.error();
+                    return;
+                  }
+                  asio::post(
+                      self->executor,
+                      [self, result = std::move(result)]() {
+                        if (!result.ok()) {
+                          return;
+                        }
+                        for (const protocol::AgentMessage& message :
+                             result.value()) {
+                          self->PushFrame(protocol::BuildAgentMessage(
+                              protocol::AgentMessageToJson(message)));
+                        }
+                      });
+                });
           });
         });
   }
@@ -1108,6 +1141,51 @@ struct WorkerConnection : public WsConnectionBase {
         });
   }
 
+  void HandleAgentMessageSend(const json::object& object,
+                              std::string_view correlation_id) {
+    if (!RequireRegistered(protocol::message_type::kAgentMessageSend,
+                           correlation_id)) {
+      return;
+    }
+    auto parsed = protocol::ParseAgentMessageSend(object);
+    if (!parsed.ok()) {
+      SendError("invalid_message", parsed.error(), correlation_id);
+      return;
+    }
+    auto self = std::static_pointer_cast<WorkerConnection>(shared_from_this());
+    std::string correlation(correlation_id);
+    store->SendAgentMessageAsync(
+        machine_id, std::move(parsed).TakeValue(),
+        [self, correlation = std::move(correlation)](
+            common::Result<protocol::AgentMessage> result) {
+          asio::post(
+              self->executor,
+              [self, result = std::move(result), correlation]() {
+                if (!result.ok()) {
+                  self->HandleStoreError(
+                      result, "failed to send agent message", correlation);
+                  return;
+                }
+                const protocol::AgentMessage& message = result.value();
+                const boost::json::object message_json =
+                    protocol::AgentMessageToJson(message);
+                self->PushFrame(protocol::BuildAgentMessageSent(
+                    message_json, correlation));
+                if (self->broadcaster != nullptr) {
+                  self->broadcaster->NotifyAgentMessage(message.id);
+                }
+                if (self->push_to_machine) {
+                  self->push_to_machine(
+                      message.to_machine_id,
+                      protocol::BuildAgentMessage(message_json));
+                }
+                LOG(INFO) << "agent message queued: message_id=" << message.id
+                          << " from_machine_id=" << message.from_machine_id
+                          << " to_machine_id=" << message.to_machine_id;
+              });
+        });
+  }
+
   void HandleGateRequest(const json::object& object,
                          std::string_view correlation_id) {
     if (!RequireRegistered(protocol::message_type::kGateRequest,
@@ -1227,6 +1305,10 @@ struct WorkerConnection : public WsConnectionBase {
                             self->machine_id, accepted.id, accepted.session_id,
                             accepted.seq, accepted.event_type,
                             accepted.payload, accepted.received_at_ms));
+                  }
+                  for (const std::int64_t message_id :
+                       result.delivered_agent_messages) {
+                    self->broadcaster->NotifyAgentMessage(message_id);
                   }
                 }
               });
@@ -1430,6 +1512,12 @@ void StartSnapshotAlerts(Store* store, std::int64_t /*now_ms*/,
   store->SnapshotAlertsAsync(params.limit, std::move(complete));
 }
 
+void StartSnapshotMessages(Store* store, std::int64_t /*now_ms*/,
+                           const QueryParams& /*params*/,
+                           Store::SnapshotCompletion complete) {
+  store->SnapshotAgentMessagesAsync(std::move(complete));
+}
+
 constexpr SnapshotRoute kSnapshotRoutes[] = {
     {"/api/machines", &StartSnapshotMachines},
     {"/api/sessions", &StartSnapshotSessions},
@@ -1439,6 +1527,7 @@ constexpr SnapshotRoute kSnapshotRoutes[] = {
     {"/api/gates", &StartSnapshotGates},
     {"/api/checkpoints", &StartSnapshotCheckpoints},
     {"/api/alerts", &StartSnapshotAlerts},
+    {"/api/messages", &StartSnapshotMessages},
 };
 
 const SnapshotRoute* FindSnapshotRoute(std::string_view path) {
@@ -1814,7 +1903,10 @@ asio::awaitable<void> HttpServer::Impl::HandleUpgrade(
     }
     auto connection = std::make_shared<WorkerConnection>(
         std::move(ws), executor, store_, broadcaster_, credential.machine_id,
-        credential.token_hash);
+        credential.token_hash,
+        [this](const std::string& machine_id, const std::string& frame) {
+          PushFrameToMachine(machine_id, frame);
+        });
     auto registration = connections_.Add(
         executor,
         [weak = std::weak_ptr<WsConnectionBase>(connection)]() {
