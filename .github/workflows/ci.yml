@@ -302,6 +302,9 @@ jobs:
       - name: Configure
         run: cmake --preset debug
 
+      - name: Generate WebUI asset headers
+        run: cmake --build build/debug --target agent_hub_web_assets
+
       - name: Run clang-tidy
         run: |
           mapfile -t sources < <(find src -name '*.cc' -print | sort)

@@ -23,6 +23,13 @@ agent_hub_embed_asset(
 agent_hub_embed_asset(
   "${HUB_WEB_DIR}/app.css" kAppCss "${HUB_GEN_DIR}/app_css.h")
 
+add_custom_target(agent_hub_web_assets
+  DEPENDS
+    "${HUB_GEN_DIR}/index_html.h"
+    "${HUB_GEN_DIR}/app_js.h"
+    "${HUB_GEN_DIR}/app_css.h"
+)
+
 add_executable(agent_hub_hub
   git_hooks.cc
   main.cc
