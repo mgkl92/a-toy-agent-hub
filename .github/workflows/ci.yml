@@ -25,22 +25,89 @@ jobs:
             preset: release
             package_dir: dist/linux-x64
             artifact: agent-hub-linux-x64
-            shell: bash
             vcpkg_triplet: x64-linux
           - name: macos
             os: macos-latest
             preset: release
             package_dir: dist/macos
             artifact: agent-hub-macos
-            shell: bash
             vcpkg_triplet: macos
-          - name: windows-x64-mingw
-            os: windows-latest
-            preset: mingw-release
-            package_dir: dist/windows-x64
-            artifact: agent-hub-windows-x64
-            shell: msys2 {0}
-            vcpkg_triplet: x64-mingw-static
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential autoconf automake bison flex libtool \
+            ninja-build pkg-config zip unzip tar curl git perl \
+            python3 ca-certificates
+
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: brew install ninja pkg-config autoconf automake libtool
+
+      - name: Install CMake
+        run: |
+          version=3.31.6
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            archive="cmake-${version}-linux-x86_64.tar.gz"
+            root="cmake-${version}-linux-x86_64"
+          else
+            archive="cmake-${version}-macos-universal.tar.gz"
+            root="cmake-${version}-macos-universal/CMake.app/Contents"
+          fi
+          curl -fsSL \
+            "https://github.com/Kitware/CMake/releases/download/v${version}/${archive}" \
+            -o "$RUNNER_TEMP/$archive"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$root/bin" >> "$GITHUB_PATH"
+
+      - name: Setup vcpkg
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
+          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+
+      - name: Cache vcpkg installed packages
+        uses: actions/cache@v4
+        with:
+          path: vcpkg_installed
+          key: ${{ runner.os }}-vcpkg-${{ matrix.vcpkg_triplet }}-${{ hashFiles('vcpkg.json') }}
+
+      - name: Configure
+        run: cmake --preset ${{ matrix.preset }}
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Test
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+
+      - name: Install package
+        run: >-
+          cmake --install build/${{ matrix.preset }}
+          --prefix ${{ matrix.package_dir }}
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.package_dir }}
+          if-no-files-found: error
+
+  windows-x64-mingw:
+    name: windows-x64-mingw
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
     steps:
       - uses: actions/checkout@v4
 
@@ -49,7 +116,6 @@ jobs:
           node-version: 22
 
       - name: Setup MSYS2 toolchain
-        if: runner.os == 'Windows'
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -68,48 +134,9 @@ jobs:
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-pkgconf
 
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential autoconf automake bison flex libtool \
-            ninja-build pkg-config zip unzip tar curl git perl \
-            python3 ca-certificates
-
-      - name: Install macOS dependencies
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-        run: brew install ninja pkg-config autoconf automake libtool
-
-      - name: Install CMake
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          version=3.31.6
-          if [[ "$RUNNER_OS" == "Linux" ]]; then
-            archive="cmake-${version}-linux-x86_64.tar.gz"
-            root="cmake-${version}-linux-x86_64"
-          else
-            archive="cmake-${version}-macos-universal.tar.gz"
-            root="cmake-${version}-macos-universal/CMake.app/Contents"
-          fi
-          curl -fsSL \
-            "https://github.com/Kitware/CMake/releases/download/v${version}/${archive}" \
-            -o "$RUNNER_TEMP/$archive"
-          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/$root/bin" >> "$GITHUB_PATH"
-
       - name: Setup vcpkg
-        shell: ${{ matrix.shell }}
         run: |
-          vcpkg_dir="$VCPKG_ROOT"
-          if [[ "$RUNNER_OS" == "Windows" ]]; then
-            vcpkg_dir="$(cygpath -u "$VCPKG_ROOT")"
-          fi
+          vcpkg_dir="$(cygpath -u "$VCPKG_ROOT")"
           git clone https://github.com/microsoft/vcpkg.git "$vcpkg_dir"
           "$vcpkg_dir/bootstrap-vcpkg.sh" -disableMetrics
 
@@ -117,31 +144,25 @@ jobs:
         uses: actions/cache@v4
         with:
           path: vcpkg_installed
-          key: ${{ runner.os }}-vcpkg-${{ matrix.vcpkg_triplet }}-${{ hashFiles('vcpkg.json') }}
+          key: ${{ runner.os }}-vcpkg-x64-mingw-static-${{ hashFiles('vcpkg.json') }}
 
       - name: Configure
-        shell: ${{ matrix.shell }}
-        run: cmake --preset ${{ matrix.preset }}
+        run: cmake --preset mingw-release
 
       - name: Build
-        shell: ${{ matrix.shell }}
-        run: cmake --build --preset ${{ matrix.preset }}
+        run: cmake --build --preset mingw-release
 
       - name: Test
-        shell: ${{ matrix.shell }}
-        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+        run: ctest --preset mingw-release --output-on-failure
 
       - name: Install package
-        shell: ${{ matrix.shell }}
-        run: >-
-          cmake --install build/${{ matrix.preset }}
-          --prefix ${{ matrix.package_dir }}
+        run: cmake --install build/mingw-release --prefix dist/windows-x64
 
       - name: Upload package
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.package_dir }}
+          name: agent-hub-windows-x64
+          path: dist/windows-x64
           if-no-files-found: error
 
   linux-sanitizers:
