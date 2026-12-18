@@ -37,6 +37,7 @@
 #include "common/crypto.h"
 #include "common/result.h"
 #include "common/version.h"
+#include "protocol/checkpoint.h"
 #include "protocol/messages.h"
 #include "worker/task_runner.h"
 
@@ -434,6 +435,82 @@ class Connection : public ConnectionControl,
     }
   }
 
+  void QueueFrame(std::string frame) {
+    write_queue_.push_back(std::move(frame));
+    wake_timer_.cancel();
+  }
+
+  void HandleCheckpointExportRequest(const json::object& object,
+                                     std::string_view correlation_id) {
+    auto parsed = protocol::ParseCheckpointExportRequest(object);
+    if (!parsed.ok()) {
+      QueueFrame(protocol::BuildCheckpointExportedError(
+          "invalid_checkpoint_export", parsed.error(), correlation_id));
+      return;
+    }
+    auto built =
+        protocol::BuildNeutralCheckpoint(parsed.value(), config_->machine_id);
+    if (!built.ok()) {
+      QueueFrame(protocol::BuildCheckpointExportedError(
+          "invalid_checkpoint_export", built.error(), correlation_id));
+      return;
+    }
+    LOG(INFO) << "worker exported checkpoint: task_id="
+              << parsed.value().task_id
+              << " session_id=" << parsed.value().session_id
+              << " events=" << parsed.value().events.size();
+    QueueFrame(protocol::BuildCheckpointExported(
+        built.value().checkpoint, built.value().dropped_fields_note,
+        correlation_id));
+  }
+
+  void HandleCheckpointImportRequest(const json::object& object,
+                                     std::string_view correlation_id) {
+    auto parsed = protocol::ParseCheckpointImportRequest(object);
+    if (!parsed.ok()) {
+      QueueFrame(protocol::BuildCheckpointImportedError(
+          "invalid_checkpoint_import", parsed.error(), correlation_id));
+      return;
+    }
+    if (!parsed.value().checkpoint.is_object()) {
+      QueueFrame(protocol::BuildCheckpointImportedError(
+          "invalid_checkpoint", "checkpoint must be a JSON object",
+          correlation_id));
+      return;
+    }
+    auto validated = protocol::ValidateNeutralCheckpoint(
+        parsed.value().checkpoint.as_object());
+    if (!validated.ok()) {
+      QueueFrame(protocol::BuildCheckpointImportedError(
+          "invalid_checkpoint", validated.error(), correlation_id));
+      return;
+    }
+    const std::string session_id =
+        "handoff-" + config_->machine_id + "-" +
+        std::to_string(parsed.value().checkpoint_id) + "-" +
+        common::RandomHex(6);
+    json::object payload;
+    payload["checkpoint_id"] = parsed.value().checkpoint_id;
+    payload["task_id"] = parsed.value().task_id;
+    payload["source_machine"] = parsed.value().source_machine;
+    payload["dropped_fields_note"] = validated.value().dropped_fields_note;
+    payload["checkpoint"] = parsed.value().checkpoint;
+    auto appended = spool_->Append(session_id, "session_imported",
+                                   json::value(std::move(payload)));
+    if (!appended.ok()) {
+      QueueFrame(protocol::BuildCheckpointImportedError(
+          "spool_error", appended.error(), correlation_id));
+      return;
+    }
+    LOG(INFO) << "worker imported checkpoint: checkpoint_id="
+              << parsed.value().checkpoint_id
+              << " task_id=" << parsed.value().task_id
+              << " session_id=" << session_id
+              << " seq=" << appended.value().seq;
+    QueueFrame(protocol::BuildCheckpointImported(
+        session_id, validated.value().dropped_fields_note, correlation_id));
+  }
+
   void SendRequestFrame(std::string frame, std::string correlation_id,
                         TaskRunner::RequestCompletion complete) {
     if (closed_ || stop_requested_) {
@@ -637,6 +714,14 @@ class Connection : public ConnectionControl,
       if (completion) {
         completion(common::Result<boost::json::object>::Success(object));
       }
+      return;
+    }
+    if (type == protocol::message_type::kCheckpointExportRequest) {
+      HandleCheckpointExportRequest(object, correlation_id);
+      return;
+    }
+    if (type == protocol::message_type::kCheckpointImportRequest) {
+      HandleCheckpointImportRequest(object, correlation_id);
       return;
     }
     if (type == protocol::message_type::kLeaseRevoked) {

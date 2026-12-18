@@ -138,6 +138,20 @@ common::Result<std::string> GetOptionalStringField(
   }
   return GetStringField(object, key);
 }
+
+common::Result<bool> GetBoolField(const boost::json::object& object,
+                                  std::string_view key) {
+  const boost::json::value* value = object.if_contains(key);
+  if (value == nullptr) {
+    return common::Result<bool>::Failure("missing bool field: " +
+                                         std::string(key));
+  }
+  if (!value->is_bool()) {
+    return common::Result<bool>::Failure("field is not a bool: " +
+                                         std::string(key));
+  }
+  return common::Result<bool>::Success(value->get_bool());
+}
 }  // namespace
 
 common::Result<std::int64_t> GetInt64Field(
@@ -475,6 +489,103 @@ common::Result<GateRequest> ParseGateRequest(
   return common::Result<GateRequest>::Success(std::move(request));
 }
 
+common::Result<CheckpointExportRequest> ParseCheckpointExportRequest(
+    const boost::json::object& message) {
+  CheckpointExportRequest request;
+  auto task_id = GetPositiveInt64Field(message, "task_id");
+  if (!task_id.ok()) {
+    return common::Result<CheckpointExportRequest>::Failure(task_id.error());
+  }
+  request.task_id = task_id.value();
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok()) {
+    return common::Result<CheckpointExportRequest>::Failure(
+        session_id.error());
+  }
+  if (session_id.value().empty()) {
+    return common::Result<CheckpointExportRequest>::Failure(
+        "session_id must not be empty");
+  }
+  request.session_id = std::move(session_id).TakeValue();
+  auto system_prompt = GetOptionalStringField(message, "system_prompt");
+  if (!system_prompt.ok()) {
+    return common::Result<CheckpointExportRequest>::Failure(
+        system_prompt.error());
+  }
+  request.system_prompt = std::move(system_prompt).TakeValue();
+  const boost::json::value* events = message.if_contains("events");
+  if (events == nullptr || !events->is_array()) {
+    return common::Result<CheckpointExportRequest>::Failure(
+        "checkpoint export request requires an events array");
+  }
+  for (const boost::json::value& item : events->get_array()) {
+    if (!item.is_object()) {
+      return common::Result<CheckpointExportRequest>::Failure(
+          "each checkpoint event must be a JSON object");
+    }
+    const boost::json::object& event_object = item.get_object();
+    CheckpointEvent event;
+    auto seq = GetPositiveInt64Field(event_object, "seq");
+    if (!seq.ok()) {
+      return common::Result<CheckpointExportRequest>::Failure(seq.error());
+    }
+    event.seq = seq.value();
+    auto event_type = GetStringField(event_object, "event_type");
+    if (!event_type.ok()) {
+      return common::Result<CheckpointExportRequest>::Failure(
+          event_type.error());
+    }
+    if (event_type.value().empty()) {
+      return common::Result<CheckpointExportRequest>::Failure(
+          "event_type must not be empty");
+    }
+    event.event_type = std::move(event_type).TakeValue();
+    const boost::json::value* payload = event_object.if_contains("payload");
+    if (payload != nullptr) {
+      event.payload = *payload;
+    } else {
+      event.payload = boost::json::object();
+    }
+    request.events.push_back(std::move(event));
+  }
+  return common::Result<CheckpointExportRequest>::Success(
+      std::move(request));
+}
+
+common::Result<CheckpointImportRequest> ParseCheckpointImportRequest(
+    const boost::json::object& message) {
+  CheckpointImportRequest request;
+  auto checkpoint_id = GetPositiveInt64Field(message, "checkpoint_id");
+  if (!checkpoint_id.ok()) {
+    return common::Result<CheckpointImportRequest>::Failure(
+        checkpoint_id.error());
+  }
+  request.checkpoint_id = checkpoint_id.value();
+  auto task_id = GetPositiveInt64Field(message, "task_id");
+  if (!task_id.ok()) {
+    return common::Result<CheckpointImportRequest>::Failure(task_id.error());
+  }
+  request.task_id = task_id.value();
+  auto source_machine = GetStringField(message, "source_machine");
+  if (!source_machine.ok()) {
+    return common::Result<CheckpointImportRequest>::Failure(
+        source_machine.error());
+  }
+  if (source_machine.value().empty()) {
+    return common::Result<CheckpointImportRequest>::Failure(
+        "source_machine must not be empty");
+  }
+  request.source_machine = std::move(source_machine).TakeValue();
+  auto checkpoint = GetObjectField(message, "checkpoint");
+  if (!checkpoint.ok()) {
+    return common::Result<CheckpointImportRequest>::Failure(
+        checkpoint.error());
+  }
+  request.checkpoint = std::move(checkpoint).TakeValue();
+  return common::Result<CheckpointImportRequest>::Success(
+      std::move(request));
+}
+
 std::string BuildHello(const Hello& hello) {
   boost::json::object object;
   object["type"] = message_type::kHello;
@@ -594,6 +705,59 @@ std::string BuildGateRequestFrame(const GateRequest& request,
   object["risk_reason"] = request.risk_reason;
   SetCorrelationId(&object, correlation_id);
   return SerializeJson(object);
+}
+
+namespace {
+std::string BuildCheckpointErrorFrame(std::string_view type,
+                                      std::string_view code,
+                                      std::string_view message,
+                                      std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = type;
+  object["ok"] = false;
+  object["code"] = code;
+  object["message"] = message;
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+}  // namespace
+
+std::string BuildCheckpointExported(const boost::json::object& checkpoint,
+                                    std::string_view dropped_fields_note,
+                                    std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kCheckpointExported;
+  object["ok"] = true;
+  object["checkpoint"] = checkpoint;
+  object["dropped_fields_note"] = dropped_fields_note;
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+std::string BuildCheckpointExportedError(
+    std::string_view code, std::string_view message,
+    std::string_view correlation_id) {
+  return BuildCheckpointErrorFrame(message_type::kCheckpointExported, code,
+                                   message, correlation_id);
+}
+
+std::string BuildCheckpointImported(std::string_view session_id,
+                                    std::string_view dropped_fields_note,
+                                    std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kCheckpointImported;
+  object["ok"] = true;
+  object["session_id"] = session_id;
+  object["dropped_fields_note"] = dropped_fields_note;
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+std::string BuildCheckpointImportedError(
+    std::string_view code, std::string_view message,
+    std::string_view correlation_id) {
+  return BuildCheckpointErrorFrame(message_type::kCheckpointImported, code,
+                                   message, correlation_id);
 }
 
 common::Result<Welcome> ParseWelcome(const boost::json::object& message) {
@@ -919,6 +1083,99 @@ common::Result<GateInfo> ParseGateDecision(
   return ParseGateInfo(gate.value());
 }
 
+namespace {
+struct CheckpointStatusFields {
+  bool ok = false;
+  std::string code;
+  std::string message;
+};
+
+common::Result<CheckpointStatusFields> ParseCheckpointStatusFields(
+    const boost::json::object& message) {
+  auto ok = GetBoolField(message, "ok");
+  if (!ok.ok()) {
+    return common::Result<CheckpointStatusFields>::Failure(ok.error());
+  }
+  if (ok.value()) {
+    return common::Result<CheckpointStatusFields>::Success({true, {}, {}});
+  }
+  auto code = GetStringField(message, "code");
+  if (!code.ok()) {
+    return common::Result<CheckpointStatusFields>::Failure(code.error());
+  }
+  auto error_message = GetStringField(message, "message");
+  if (!error_message.ok()) {
+    return common::Result<CheckpointStatusFields>::Failure(
+        error_message.error());
+  }
+  return common::Result<CheckpointStatusFields>::Success(
+      {false, std::move(code).TakeValue(),
+       std::move(error_message).TakeValue()});
+}
+}  // namespace
+
+common::Result<CheckpointExportResult> ParseCheckpointExported(
+    const boost::json::object& message) {
+  CheckpointExportResult result;
+  auto status = ParseCheckpointStatusFields(message);
+  if (!status.ok()) {
+    return common::Result<CheckpointExportResult>::Failure(status.error());
+  }
+  result.ok = status.value().ok;
+  if (!result.ok) {
+    result.code = status.value().code;
+    result.message = status.value().message;
+    return common::Result<CheckpointExportResult>::Success(
+        std::move(result));
+  }
+  auto checkpoint = GetObjectField(message, "checkpoint");
+  if (!checkpoint.ok()) {
+    return common::Result<CheckpointExportResult>::Failure(
+        checkpoint.error());
+  }
+  result.checkpoint = std::move(checkpoint).TakeValue();
+  auto note = GetStringField(message, "dropped_fields_note");
+  if (!note.ok()) {
+    return common::Result<CheckpointExportResult>::Failure(note.error());
+  }
+  result.dropped_fields_note = std::move(note).TakeValue();
+  return common::Result<CheckpointExportResult>::Success(
+      std::move(result));
+}
+
+common::Result<CheckpointImportResult> ParseCheckpointImported(
+    const boost::json::object& message) {
+  CheckpointImportResult result;
+  auto status = ParseCheckpointStatusFields(message);
+  if (!status.ok()) {
+    return common::Result<CheckpointImportResult>::Failure(status.error());
+  }
+  result.ok = status.value().ok;
+  if (!result.ok) {
+    result.code = status.value().code;
+    result.message = status.value().message;
+    return common::Result<CheckpointImportResult>::Success(
+        std::move(result));
+  }
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok()) {
+    return common::Result<CheckpointImportResult>::Failure(
+        session_id.error());
+  }
+  if (session_id.value().empty()) {
+    return common::Result<CheckpointImportResult>::Failure(
+        "session_id must not be empty");
+  }
+  result.session_id = std::move(session_id).TakeValue();
+  auto note = GetStringField(message, "dropped_fields_note");
+  if (!note.ok()) {
+    return common::Result<CheckpointImportResult>::Failure(note.error());
+  }
+  result.dropped_fields_note = std::move(note).TakeValue();
+  return common::Result<CheckpointImportResult>::Success(
+      std::move(result));
+}
+
 std::string BuildWelcome(std::string_view machine_id,
                          std::string_view correlation_id) {
   boost::json::object object;
@@ -994,6 +1251,42 @@ std::string BuildGateDecision(const boost::json::object& gate) {
   return BuildRecordFrame(message_type::kGateDecision, "gate", gate, {});
 }
 
+std::string BuildCheckpointExportRequest(
+    const CheckpointExportRequest& request,
+    std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kCheckpointExportRequest;
+  object["task_id"] = request.task_id;
+  object["session_id"] = request.session_id;
+  if (!request.system_prompt.empty()) {
+    object["system_prompt"] = request.system_prompt;
+  }
+  boost::json::array events;
+  for (const CheckpointEvent& event : request.events) {
+    boost::json::object item;
+    item["seq"] = event.seq;
+    item["event_type"] = event.event_type;
+    item["payload"] = event.payload;
+    events.push_back(std::move(item));
+  }
+  object["events"] = std::move(events);
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+std::string BuildCheckpointImportRequest(
+    const CheckpointImportRequest& request,
+    std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kCheckpointImportRequest;
+  object["checkpoint_id"] = request.checkpoint_id;
+  object["task_id"] = request.task_id;
+  object["source_machine"] = request.source_machine;
+  object["checkpoint"] = request.checkpoint;
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
 std::string BuildMachineNotification(std::string_view machine_id) {
   boost::json::object object;
   object["type"] = message_type::kMachine;
@@ -1028,6 +1321,11 @@ std::string BuildLeaseNotification(std::int64_t lease_id) {
 
 std::string BuildGateNotification(std::int64_t gate_id) {
   return BuildIdNotification(message_type::kGate, "gate_id", gate_id);
+}
+
+std::string BuildCheckpointNotification(std::int64_t checkpoint_id) {
+  return BuildIdNotification(message_type::kCheckpoint, "checkpoint_id",
+                             checkpoint_id);
 }
 
 }  // namespace agent_hub::protocol

@@ -105,11 +105,25 @@ Implemented and exercised by the black-box test suite:
   `git_push_rejected` events under synthetic machine `hub-git` and session
   `git:<repo>`, including parsed `machine_id` and `task_id` when the branch
   matches the convention. Existing unmanaged hooks are never overwritten.
+- Handoff checkpoints: `POST /api/tasks/{task_id}/checkpoint` (optional JSON
+  `{"system_prompt": "..."}`) asks the task's owning worker to build a
+  neutral checkpoint from the task session's ledger events, and `POST
+  /api/checkpoints/{checkpoint_id}/import` with `{"machine_id": "..."}`
+  sends the stored checkpoint to an online destination worker, which spools a
+  `session_imported` event under a new `handoff-<machine>-<checkpoint>-<random>`
+  session and returns its `session_id`. The neutral payload carries version,
+  task id, optional system prompt, ordered messages (role, content and
+  tool-call summaries), files touched, source machine and a
+  `dropped_fields_note` listing runtime-specific fields dropped during
+  export; source sessions and task state are never mutated. New frames
+  `checkpoint_export_request` / `checkpoint_exported` and
+  `checkpoint_import_request` / `checkpoint_imported` carry the exchange, and
+  stored checkpoints emit a `checkpoint` WebUI notification in addition to
+  appearing in `GET /api/checkpoints`.
 
-Next slices (tracked in the spec): checkpoint handoff, pi hook, alerts,
-service packaging and CI matrix, attach mode and WebUI session browsing, and
-cross-platform repository hygiene (case-collision hook, LF/autocrlf
-enforcement).
+Next slices (tracked in the spec): pi hook, alerts, service packaging and CI
+matrix, attach mode and WebUI session browsing, and cross-platform repository
+hygiene (case-collision hook, LF/autocrlf enforcement).
 
 ## Build and test
 

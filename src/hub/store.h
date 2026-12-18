@@ -131,6 +131,31 @@ struct GateDecisionResult {
   std::vector<LeaseRecord> released_leases;
 };
 
+struct CheckpointRecord {
+  std::int64_t id = 0;
+  std::int64_t task_id = 0;
+  std::string source_machine;
+  boost::json::value payload;
+  std::string dropped_fields_note;
+  std::int64_t created_at_ms = 0;
+};
+
+boost::json::object CheckpointToJson(const CheckpointRecord& checkpoint);
+
+struct NewCheckpoint {
+  std::int64_t task_id = 0;
+  std::string source_machine;
+  boost::json::object payload;
+  std::string dropped_fields_note;
+};
+
+struct CheckpointExportSource {
+  std::int64_t task_id = 0;
+  std::string machine_id;
+  std::string session_id;
+  std::vector<protocol::CheckpointEvent> events;
+};
+
 struct LeaseReleaseResult {
   std::vector<LeaseRecord> released_leases;
 };
@@ -228,6 +253,17 @@ class Store {
                        ResultCompletion<GateDecisionResult> complete);
   void ExpireLedgerAsync(std::int64_t now_ms,
                          ResultCompletion<ExpireResult> complete);
+
+  // Loads a task's owning session events for a worker-side handoff export.
+  void PrepareCheckpointExportAsync(
+      std::int64_t task_id,
+      ResultCompletion<CheckpointExportSource> complete);
+  // Persists a validated neutral checkpoint for a task.
+  void CreateCheckpointAsync(NewCheckpoint checkpoint,
+                             ResultCompletion<CheckpointRecord> complete);
+  // Loads a stored checkpoint for import on another machine.
+  void GetCheckpointAsync(std::int64_t checkpoint_id,
+                          ResultCompletion<CheckpointRecord> complete);
 
   // Asynchronous read-only snapshots. Queries run on the database worker
   // thread and complete on the io_context.

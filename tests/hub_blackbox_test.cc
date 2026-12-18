@@ -4083,6 +4083,456 @@ TEST_F(HubBlackBoxTest, WorkerRejectsSshPushRemoteWithoutDeployKey) {
       << ReadFileOrEmpty(worker_log_path_);
 }
 
+TEST_F(HubBlackBoxTest,
+       CheckpointExportImportCreatesNewSessionAndReportsDroppedFields) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  const std::string git_path = FindExecutableOnPath("git");
+  ASSERT_FALSE(git_path.empty());
+  const std::string repo_path = temp_dir_ + "/repo";
+  ASSERT_TRUE(InitGitRepo(git_path, repo_path));
+  const std::string worktree_root = temp_dir_ + "/worktrees";
+
+  ASSERT_TRUE(StartWorker(
+      "run", {"--runtime-command", agent_hub::tests::g_worker_bin,
+              "--runtime-arg", "--help", "--worktree-root", worktree_root,
+              "--repo", "demo=" + repo_path, "--git-command", git_path,
+              "--task-poll-ms", "50", "--task-request-timeout-ms", "3000",
+              "--lease-ttl-ms", "2000", "--task-timeout-ms", "8000"}))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  std::int64_t task_id = 0;
+  ASSERT_TRUE(
+      CreateTask(cookie, "Handoff task", "demo", {}, {"src/**"},
+                 &task_id));
+  boost::json::object task;
+  ASSERT_TRUE(WaitForItemState(cookie, "/api/tasks", "id", task_id, "done",
+                               std::chrono::seconds(15), &task))
+      << ReadFileOrEmpty(worker_log_path_) << "\n"
+      << ReadFileOrEmpty(log_path_);
+  const std::string source_session = StringField(task, "owner_session");
+  ASSERT_FALSE(source_session.empty());
+
+  HttpResponse response;
+  boost::json::object message_payload;
+  message_payload["role"] = "user";
+  message_payload["content"] = "please fix the bug";
+  message_payload["reasoning"] = "hidden chain of thought";
+  boost::json::array message_files;
+  message_files.push_back("src/a.cc");
+  message_payload["files"] = std::move(message_files);
+  ASSERT_TRUE(PostWorkerEvent(source_session, "message",
+                              boost::json::value(message_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+
+  boost::json::object tool_payload;
+  tool_payload["tool"] = "shell";
+  tool_payload["summary"] = "ran the test suite";
+  tool_payload["arguments"] = "ctest";
+  tool_payload["cache"] = "prompt-cache-state";
+  ASSERT_TRUE(PostWorkerEvent(source_session, "tool_call",
+                              boost::json::value(tool_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+
+  boost::json::object files_payload;
+  boost::json::array touched;
+  touched.push_back("src/a.cc");
+  touched.push_back("src/b.cc");
+  files_payload["files"] = std::move(touched);
+  ASSERT_TRUE(PostWorkerEvent(source_session, "files_touched",
+                              boost::json::value(files_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+
+  boost::json::object block_content_payload;
+  block_content_payload["role"] = "user";
+  boost::json::array blocks;
+  boost::json::object block;
+  block["type"] = "text";
+  block["text"] = "structured content block";
+  blocks.push_back(std::move(block));
+  block_content_payload["content"] = std::move(blocks);
+  ASSERT_TRUE(PostWorkerEvent(source_session, "message",
+                              boost::json::value(block_content_payload),
+                              &response));
+  ASSERT_EQ(response.status, 200u);
+
+  boost::json::object roleless_payload;
+  roleless_payload["role"] = "";
+  roleless_payload["content"] = "roleless text";
+  ASSERT_TRUE(PostWorkerEvent(source_session, "message",
+                              boost::json::value(roleless_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+
+  boost::json::object bad_files_payload;
+  bad_files_payload["files"] = "not-an-array";
+  ASSERT_TRUE(PostWorkerEvent(source_session, "files_touched",
+                              boost::json::value(bad_files_payload),
+                              &response));
+  ASSERT_EQ(response.status, 200u);
+
+  boost::json::object final_payload;
+  final_payload["role"] = "assistant";
+  final_payload["content"] = "fixed and verified";
+  ASSERT_TRUE(PostWorkerEvent(source_session, "message",
+                              boost::json::value(final_payload), &response));
+  ASSERT_EQ(response.status, 200u);
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-a",
+      [](const boost::json::object& event) {
+        if (!HasStringField(event, "event_type", "message")) {
+          return false;
+        }
+        const boost::json::object* payload = EventPayload(event);
+        return payload != nullptr &&
+               StringFieldOrEmpty(*payload, "content") ==
+                   "fixed and verified";
+      },
+      std::chrono::seconds(10)))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(task_id) + "/checkpoint",
+                      "{\"system_prompt\":\"be concise\"}", &response));
+  ASSERT_EQ(response.status, 200u)
+      << response.body << "\n"
+      << ReadFileOrEmpty(worker_log_path_) << "\n"
+      << ReadFileOrEmpty(log_path_);
+  const boost::json::object export_json = ParseObject(response.body);
+  EXPECT_TRUE(BoolField(export_json, "ok"));
+  const boost::json::object checkpoint =
+      ObjectField(export_json, "checkpoint");
+  const std::int64_t checkpoint_id = IntField(checkpoint, "id");
+  ASSERT_GT(checkpoint_id, 0);
+  EXPECT_EQ(IntField(checkpoint, "task_id"), task_id);
+  EXPECT_EQ(StringField(checkpoint, "source_machine"), "machine-a");
+  const boost::json::object payload = ObjectField(checkpoint, "payload");
+  EXPECT_EQ(IntField(payload, "version"), 1);
+  EXPECT_EQ(IntField(payload, "task_id"), task_id);
+  EXPECT_EQ(StringField(payload, "source_machine"), "machine-a");
+  EXPECT_EQ(StringField(payload, "system_prompt"), "be concise");
+  const std::string note = StringField(payload, "dropped_fields_note");
+  EXPECT_EQ(StringField(checkpoint, "dropped_fields_note"), note);
+  EXPECT_NE(note.find("reasoning"), std::string::npos) << note;
+  EXPECT_NE(note.find("cache"), std::string::npos) << note;
+  EXPECT_NE(note.find("content"), std::string::npos) << note;
+  EXPECT_NE(note.find("role"), std::string::npos) << note;
+  EXPECT_NE(note.find("files"), std::string::npos) << note;
+
+  const boost::json::value* messages = payload.if_contains("messages");
+  ASSERT_NE(messages, nullptr);
+  ASSERT_TRUE(messages->is_array());
+  std::size_t user_index = messages->get_array().size();
+  std::size_t tool_index = messages->get_array().size();
+  std::size_t final_index = messages->get_array().size();
+  bool saw_roleless_message = false;
+  for (std::size_t i = 0; i < messages->get_array().size(); ++i) {
+    const boost::json::value& item = messages->get_array()[i];
+    ASSERT_TRUE(item.is_object());
+    const boost::json::object& message = item.as_object();
+    EXPECT_FALSE(StringFieldOrEmpty(message, "role").empty());
+    if (StringFieldOrEmpty(message, "content") == "roleless text") {
+      saw_roleless_message = true;
+    }
+    if (StringFieldOrEmpty(message, "role") == "user" &&
+        StringFieldOrEmpty(message, "content") == "please fix the bug") {
+      EXPECT_EQ(message.if_contains("reasoning"), nullptr);
+      user_index = i;
+    }
+    if (StringFieldOrEmpty(message, "role") == "assistant" &&
+        message.if_contains("tool_calls") != nullptr) {
+      const boost::json::value* calls = message.if_contains("tool_calls");
+      ASSERT_TRUE(calls != nullptr && calls->is_array());
+      ASSERT_EQ(calls->get_array().size(), 1u);
+      const boost::json::object call = calls->get_array()[0].as_object();
+      if (StringFieldOrEmpty(call, "name") == "shell" &&
+          StringFieldOrEmpty(call, "summary") == "ran the test suite") {
+        tool_index = i;
+      }
+    }
+    if (StringFieldOrEmpty(message, "role") == "assistant" &&
+        StringFieldOrEmpty(message, "content") == "fixed and verified") {
+      final_index = i;
+    }
+  }
+  ASSERT_LT(user_index, messages->get_array().size());
+  ASSERT_LT(tool_index, messages->get_array().size());
+  ASSERT_LT(final_index, messages->get_array().size());
+  EXPECT_LT(user_index, tool_index);
+  EXPECT_LT(tool_index, final_index);
+  EXPECT_FALSE(saw_roleless_message);
+
+  const boost::json::value* files_touched =
+      payload.if_contains("files_touched");
+  ASSERT_NE(files_touched, nullptr);
+  ASSERT_TRUE(files_touched->is_array());
+  std::size_t a_count = 0;
+  bool saw_b = false;
+  for (const boost::json::value& item : files_touched->get_array()) {
+    ASSERT_TRUE(item.is_string());
+    if (item.as_string() == "src/a.cc") {
+      ++a_count;
+    } else if (item.as_string() == "src/b.cc") {
+      saw_b = true;
+    }
+  }
+  EXPECT_EQ(a_count, 1u);
+  EXPECT_TRUE(saw_b);
+  EXPECT_EQ(files_touched->get_array().size(), 2u);
+
+  boost::json::value checkpoints_value;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/checkpoints", &checkpoints_value));
+  ASSERT_TRUE(checkpoints_value.is_array());
+  bool listed_checkpoint = false;
+  for (const boost::json::value& item : checkpoints_value.get_array()) {
+    if (item.is_object() &&
+        IntField(item.as_object(), "id") == checkpoint_id) {
+      listed_checkpoint = true;
+      EXPECT_EQ(IntField(item.as_object(), "task_id"), task_id);
+    }
+  }
+  EXPECT_TRUE(listed_checkpoint);
+
+  const std::string import_path = "/api/checkpoints/" +
+                                  std::to_string(checkpoint_id) +
+                                  "/import";
+  ASSERT_TRUE(PostApi(cookie, import_path, "{}", &response));
+  EXPECT_EQ(response.status, 400u);
+  ASSERT_TRUE(PostApi(cookie, import_path,
+                      "{\"machine_id\":\"bad id\"}", &response));
+  EXPECT_EQ(response.status, 400u);
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/checkpoints/999999/import",
+                      "{\"machine_id\":\"machine-b\"}", &response));
+  EXPECT_EQ(response.status, 404u);
+  ASSERT_TRUE(PostApi(cookie, import_path,
+                      "{\"machine_id\":\"machine-b\"}", &response));
+  EXPECT_EQ(response.status, 409u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "worker_offline");
+  ASSERT_TRUE(PostApi(cookie, "/api/tasks/notanid/checkpoint", "",
+                      &response));
+  EXPECT_EQ(response.status, 404u);
+  ASSERT_TRUE(PostApi(cookie, "/api/tasks/999999/checkpoint", "",
+                      &response));
+  EXPECT_EQ(response.status, 404u);
+
+  worker_process_.Stop(false);
+  std::error_code remove_ec;
+  std::filesystem::remove(spool_path_, remove_ec);
+  const std::string source_events_path =
+      "/api/events?limit=500&machine_id=machine-a&session_id=" +
+      source_session;
+  boost::json::value source_before;
+  ASSERT_TRUE(GetApiJson(cookie, source_events_path, &source_before));
+  ASSERT_TRUE(source_before.is_array());
+  const std::size_t source_count = source_before.get_array().size();
+  ASSERT_TRUE(StartWorker("run", {}, kWorkerTokenB, "machine-b"))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-b",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(PostApi(cookie, import_path,
+                      "{\"machine_id\":\"machine-b\"}", &response));
+  ASSERT_EQ(response.status, 200u)
+      << response.body << "\n"
+      << ReadFileOrEmpty(worker_log_path_) << "\n"
+      << ReadFileOrEmpty(log_path_);
+  const boost::json::object import_json = ParseObject(response.body);
+  EXPECT_TRUE(BoolField(import_json, "ok"));
+  EXPECT_EQ(IntField(import_json, "checkpoint_id"), checkpoint_id);
+  EXPECT_EQ(IntField(import_json, "task_id"), task_id);
+  EXPECT_EQ(StringField(import_json, "source_machine"), "machine-a");
+  EXPECT_EQ(StringField(import_json, "machine_id"), "machine-b");
+  EXPECT_EQ(StringField(import_json, "dropped_fields_note"), note);
+  const std::string target_session = StringField(import_json, "session_id");
+  ASSERT_FALSE(target_session.empty());
+  EXPECT_NE(target_session.find("machine-b"), std::string::npos);
+
+  boost::json::object imported_event;
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-b",
+      [&target_session](const boost::json::object& event) {
+        return HasStringField(event, "event_type", "session_imported") &&
+               StringFieldOrEmpty(event, "session_id") == target_session;
+      },
+      std::chrono::seconds(10), &imported_event))
+      << ReadFileOrEmpty(worker_log_path_);
+  const boost::json::object* import_payload = EventPayload(imported_event);
+  ASSERT_NE(import_payload, nullptr);
+  EXPECT_EQ(IntField(*import_payload, "checkpoint_id"), checkpoint_id);
+  EXPECT_EQ(IntField(*import_payload, "task_id"), task_id);
+  EXPECT_EQ(StringField(*import_payload, "source_machine"), "machine-a");
+  const boost::json::object imported_checkpoint =
+      ObjectField(*import_payload, "checkpoint");
+  EXPECT_EQ(IntField(imported_checkpoint, "task_id"), task_id);
+  EXPECT_EQ(StringField(imported_checkpoint, "source_machine"), "machine-a");
+  EXPECT_EQ(StringField(imported_checkpoint, "system_prompt"), "be concise");
+  EXPECT_EQ(StringField(imported_checkpoint, "dropped_fields_note"), note);
+
+  ASSERT_TRUE(PostApi(cookie, import_path,
+                      "{\"machine_id\":\"machine-b\"}", &response));
+  ASSERT_EQ(response.status, 200u)
+      << response.body << "\n"
+      << ReadFileOrEmpty(worker_log_path_) << "\n"
+      << ReadFileOrEmpty(log_path_);
+  const boost::json::object second_import = ParseObject(response.body);
+  EXPECT_TRUE(BoolField(second_import, "ok"));
+  EXPECT_EQ(IntField(second_import, "checkpoint_id"), checkpoint_id);
+  const std::string second_session = StringField(second_import, "session_id");
+  ASSERT_FALSE(second_session.empty());
+  EXPECT_NE(second_session, target_session);
+  ASSERT_TRUE(WaitForEventMatching(
+      cookie, "machine-b",
+      [&second_session](const boost::json::object& event) {
+        return HasStringField(event, "event_type", "session_imported") &&
+               StringFieldOrEmpty(event, "session_id") == second_session;
+      },
+      std::chrono::seconds(10)))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  boost::json::value sessions_value;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/sessions", &sessions_value));
+  ASSERT_TRUE(sessions_value.is_array());
+  bool found_new_session = false;
+  bool found_second_session = false;
+  bool found_source_session = false;
+  for (const boost::json::value& item : sessions_value.get_array()) {
+    if (!item.is_object()) {
+      continue;
+    }
+    const boost::json::object& session = item.as_object();
+    if (StringFieldOrEmpty(session, "machine_id") == "machine-b" &&
+        StringFieldOrEmpty(session, "session_id") == target_session) {
+      found_new_session = true;
+    }
+    if (StringFieldOrEmpty(session, "machine_id") == "machine-b" &&
+        StringFieldOrEmpty(session, "session_id") == second_session) {
+      found_second_session = true;
+    }
+    if (StringFieldOrEmpty(session, "machine_id") == "machine-a" &&
+        StringFieldOrEmpty(session, "session_id") == source_session) {
+      found_source_session = true;
+    }
+  }
+  EXPECT_TRUE(found_new_session);
+  EXPECT_TRUE(found_second_session);
+  EXPECT_TRUE(found_source_session);
+
+  boost::json::value source_after;
+  ASSERT_TRUE(GetApiJson(cookie, source_events_path, &source_after));
+  ASSERT_TRUE(source_after.is_array());
+  EXPECT_EQ(source_after.get_array().size(), source_count);
+  boost::json::value tasks_value;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/tasks", &tasks_value));
+  ASSERT_TRUE(tasks_value.is_array());
+  bool task_still_done = false;
+  for (const boost::json::value& item : tasks_value.get_array()) {
+    if (item.is_object() && IntField(item.as_object(), "id") == task_id) {
+      task_still_done =
+          StringFieldOrEmpty(item.as_object(), "state") == "done";
+    }
+  }
+  EXPECT_TRUE(task_still_done);
+
+  std::int64_t unclaimed_task = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Unclaimed task", "demo", {"missing-cap"},
+                         {"src/**"}, &unclaimed_task));
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(unclaimed_task) +
+                          "/checkpoint",
+                      "", &response));
+  EXPECT_EQ(response.status, 409u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "session_unavailable");
+
+  worker_process_.Stop(false);
+  WsClient raw_worker;
+  ASSERT_TRUE(
+      ConnectAndRegisterWorker(&raw_worker, kWorkerTokenB, "machine-b"))
+      << ReadFileOrEmpty(log_path_);
+  struct RejectedImportResult {
+    int status = 0;
+    std::string body;
+    std::string request_type;
+    std::string correlation_id;
+    bool got_request = false;
+    bool sent_response = false;
+  };
+  auto run_rejected_import = [&](const std::string& code,
+                                 const std::string& message) {
+    RejectedImportResult result;
+    std::thread thread([&]() {
+      HttpResponse raw_response;
+      if (PostApi(cookie, import_path,
+                  "{\"machine_id\":\"machine-b\"}", &raw_response)) {
+        result.status = static_cast<int>(raw_response.status);
+        result.body = raw_response.body;
+      }
+    });
+    std::string frame;
+    result.got_request = raw_worker.Recv(&frame);
+    boost::json::object request;
+    if (result.got_request) {
+      request = ParseObject(frame);
+      result.request_type = StringFieldOrEmpty(request, "type");
+      result.correlation_id = StringFieldOrEmpty(request, "correlation_id");
+    }
+    boost::json::object error_frame;
+    error_frame["type"] = "checkpoint_imported";
+    error_frame["ok"] = false;
+    error_frame["code"] = code;
+    error_frame["message"] = message;
+    error_frame["correlation_id"] = result.correlation_id;
+    result.sent_response =
+        raw_worker.Send(protocol::SerializeJson(error_frame));
+    thread.join();
+    return result;
+  };
+  const RejectedImportResult invalid_result =
+      run_rejected_import("invalid_checkpoint_import", "simulated rejection");
+  ASSERT_TRUE(invalid_result.got_request);
+  ASSERT_TRUE(invalid_result.sent_response);
+  EXPECT_EQ(invalid_result.request_type, "checkpoint_import_request");
+  EXPECT_FALSE(invalid_result.correlation_id.empty());
+  EXPECT_EQ(invalid_result.status, 502);
+  EXPECT_EQ(StringField(ParseObject(invalid_result.body), "error"),
+            "invalid_worker_response");
+
+  const RejectedImportResult spool_result =
+      run_rejected_import("spool_error", "disk full");
+  ASSERT_TRUE(spool_result.got_request);
+  ASSERT_TRUE(spool_result.sent_response);
+  EXPECT_EQ(spool_result.status, 500);
+  EXPECT_EQ(StringField(ParseObject(spool_result.body), "error"),
+            "store_error");
+
+  int timeout_status = 0;
+  std::string timeout_body;
+  std::thread timeout_thread([&]() {
+    HttpResponse raw_response;
+    if (PostApi(cookie, import_path,
+                "{\"machine_id\":\"machine-b\"}", &raw_response)) {
+      timeout_status = static_cast<int>(raw_response.status);
+      timeout_body = raw_response.body;
+    }
+  });
+  std::string timeout_frame;
+  const bool got_timeout_request = raw_worker.Recv(&timeout_frame);
+  timeout_thread.join();
+  ASSERT_TRUE(got_timeout_request);
+  const boost::json::object timeout_request = ParseObject(timeout_frame);
+  EXPECT_EQ(StringField(timeout_request, "type"),
+            "checkpoint_import_request");
+  EXPECT_EQ(timeout_status, 504);
+  EXPECT_EQ(StringField(ParseObject(timeout_body), "error"), "worker_timeout");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {

@@ -32,6 +32,8 @@ inline constexpr std::string_view kLeaseAcquire = "lease_acquire";
 inline constexpr std::string_view kLeaseRenew = "lease_renew";
 inline constexpr std::string_view kLeaseRelease = "lease_release";
 inline constexpr std::string_view kGateRequest = "gate_request";
+inline constexpr std::string_view kCheckpointExported = "checkpoint_exported";
+inline constexpr std::string_view kCheckpointImported = "checkpoint_imported";
 
 // Hub -> worker.
 inline constexpr std::string_view kWelcome = "welcome";
@@ -45,6 +47,10 @@ inline constexpr std::string_view kLeaseReleased = "lease_released";
 inline constexpr std::string_view kLeaseRevoked = "lease_revoked";
 inline constexpr std::string_view kGatePending = "gate_pending";
 inline constexpr std::string_view kGateDecision = "gate_decision";
+inline constexpr std::string_view kCheckpointExportRequest =
+    "checkpoint_export_request";
+inline constexpr std::string_view kCheckpointImportRequest =
+    "checkpoint_import_request";
 
 // Hub -> WebUI notifications.
 inline constexpr std::string_view kMachine = "machine";
@@ -52,6 +58,7 @@ inline constexpr std::string_view kEvent = "event";
 inline constexpr std::string_view kTask = "task";
 inline constexpr std::string_view kLease = "lease";
 inline constexpr std::string_view kGate = "gate";
+inline constexpr std::string_view kCheckpoint = "checkpoint";
 
 }  // namespace message_type
 
@@ -125,6 +132,42 @@ struct GateRequest {
   std::string session_id;
   boost::json::value operation;
   std::string risk_reason;
+};
+
+struct CheckpointEvent {
+  std::int64_t seq = 0;
+  std::string event_type;
+  boost::json::value payload;
+};
+
+struct CheckpointExportRequest {
+  std::int64_t task_id = 0;
+  std::string session_id;
+  std::string system_prompt;
+  std::vector<CheckpointEvent> events;
+};
+
+struct CheckpointImportRequest {
+  std::int64_t checkpoint_id = 0;
+  std::int64_t task_id = 0;
+  std::string source_machine;
+  boost::json::value checkpoint;
+};
+
+struct CheckpointExportResult {
+  bool ok = false;
+  boost::json::object checkpoint;
+  std::string dropped_fields_note;
+  std::string code;
+  std::string message;
+};
+
+struct CheckpointImportResult {
+  bool ok = false;
+  std::string session_id;
+  std::string dropped_fields_note;
+  std::string code;
+  std::string message;
 };
 
 struct TaskInfo {
@@ -202,6 +245,10 @@ common::Result<LeaseReleaseRequest> ParseLeaseRelease(
     const boost::json::object& message);
 common::Result<GateRequest> ParseGateRequest(
     const boost::json::object& message);
+common::Result<CheckpointExportRequest> ParseCheckpointExportRequest(
+    const boost::json::object& message);
+common::Result<CheckpointImportRequest> ParseCheckpointImportRequest(
+    const boost::json::object& message);
 common::Result<TaskInfo> ParseTaskInfo(const boost::json::object& object);
 common::Result<LeaseInfo> ParseLeaseInfo(const boost::json::object& object);
 common::Result<GateInfo> ParseGateInfo(const boost::json::object& object);
@@ -224,6 +271,10 @@ common::Result<LeaseInfo> ParseLeaseRevoked(
 common::Result<GateInfo> ParseGatePending(const boost::json::object& message);
 common::Result<GateInfo> ParseGateDecision(
     const boost::json::object& message);
+common::Result<CheckpointExportResult> ParseCheckpointExported(
+    const boost::json::object& message);
+common::Result<CheckpointImportResult> ParseCheckpointImported(
+    const boost::json::object& message);
 
 // Builds serialized worker -> hub frames.
 std::string BuildHello(const Hello& hello);
@@ -242,6 +293,18 @@ std::string BuildLeaseRelease(const LeaseReleaseRequest& request,
                               std::string_view correlation_id = {});
 std::string BuildGateRequestFrame(const GateRequest& request,
                                   std::string_view correlation_id = {});
+std::string BuildCheckpointExported(const boost::json::object& checkpoint,
+                                    std::string_view dropped_fields_note,
+                                    std::string_view correlation_id = {});
+std::string BuildCheckpointExportedError(
+    std::string_view code, std::string_view message,
+    std::string_view correlation_id = {});
+std::string BuildCheckpointImported(std::string_view session_id,
+                                    std::string_view dropped_fields_note,
+                                    std::string_view correlation_id = {});
+std::string BuildCheckpointImportedError(
+    std::string_view code, std::string_view message,
+    std::string_view correlation_id = {});
 
 // Builds serialized hub -> worker frames. Responses echo the correlation id
 // of the request they answer when one was supplied.
@@ -266,6 +329,12 @@ std::string BuildLeaseRevoked(const boost::json::object& lease);
 std::string BuildGatePending(const boost::json::object& gate,
                              std::string_view correlation_id = {});
 std::string BuildGateDecision(const boost::json::object& gate);
+std::string BuildCheckpointExportRequest(
+    const CheckpointExportRequest& request,
+    std::string_view correlation_id = {});
+std::string BuildCheckpointImportRequest(
+    const CheckpointImportRequest& request,
+    std::string_view correlation_id = {});
 
 // Builds serialized hub -> WebUI notification frames.
 std::string BuildMachineNotification(std::string_view machine_id);
@@ -277,6 +346,7 @@ std::string BuildEventNotification(std::string_view machine_id, std::int64_t id,
 std::string BuildTaskNotification(std::int64_t task_id);
 std::string BuildLeaseNotification(std::int64_t lease_id);
 std::string BuildGateNotification(std::int64_t gate_id);
+std::string BuildCheckpointNotification(std::int64_t checkpoint_id);
 
 }  // namespace agent_hub::protocol
 

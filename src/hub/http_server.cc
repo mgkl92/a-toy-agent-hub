@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -47,12 +48,14 @@
 #include "common/http.h"
 #include "common/path_glob.h"
 #include "common/result.h"
+#include "common/strings.h"
 #include "common/time.h"
 #include "common/version.h"
 #include "hub/config.h"
 #include "hub/git_hooks.h"
 #include "hub/store.h"
 #include "index_html.h"
+#include "protocol/checkpoint.h"
 #include "protocol/messages.h"
 
 namespace agent_hub::hub {
@@ -166,7 +169,7 @@ common::Result<std::vector<std::string>> GetStringArrayField(
 
 bool IsNotFoundMutationCode(std::string_view code) {
   return code == "task_not_found" || code == "lease_not_found" ||
-         code == "gate_not_found";
+         code == "gate_not_found" || code == "checkpoint_not_found";
 }
 
 bool ParsePositiveId(std::string_view text, std::int64_t* id) {
@@ -208,6 +211,42 @@ http::response<http::string_body> MakeMutationFailureResponse(
   }
   if (code == "invalid_state" || code == "gate_expired") {
     return MakeErrorResponse(http::status::conflict, code, message, request);
+  }
+  return MakeErrorResponse(http::status::bad_request, code, message, request);
+}
+
+http::response<http::string_body> MakeCheckpointFailureResponse(
+    std::string_view code, std::string_view message,
+    const http::request<http::string_body>& request,
+    std::string_view log_context) {
+  if (code.empty() || IsNotFoundMutationCode(code) ||
+      code == "invalid_state" || code == "gate_expired") {
+    return MakeMutationFailureResponse(code, message, request, log_context);
+  }
+  if (code == "store_error" || code == "spool_error") {
+    LOG(ERROR) << log_context << ": " << message;
+    return MakeErrorResponse(http::status::internal_server_error,
+                             "store_error", log_context, request);
+  }
+  if (code == "invalid_checkpoint" || code == "invalid_checkpoint_export" ||
+      code == "invalid_checkpoint_import") {
+    return MakeErrorResponse(http::status::bad_gateway,
+                             "invalid_worker_response", message, request);
+  }
+  if (code == "session_unavailable" || code == "worker_offline") {
+    return MakeErrorResponse(http::status::conflict, code, message, request);
+  }
+  if (code == "worker_timeout") {
+    return MakeErrorResponse(http::status::gateway_timeout, code, message,
+                             request);
+  }
+  if (code == "worker_busy") {
+    return MakeErrorResponse(http::status::service_unavailable, code, message,
+                             request);
+  }
+  if (code == "invalid_worker_response") {
+    return MakeErrorResponse(http::status::bad_gateway, code, message,
+                             request);
   }
   return MakeErrorResponse(http::status::bad_request, code, message, request);
 }
@@ -423,6 +462,10 @@ class Broadcaster {
     Broadcast(protocol::BuildGateNotification(gate_id));
   }
 
+  void NotifyCheckpoint(std::int64_t checkpoint_id) {
+    Broadcast(protocol::BuildCheckpointNotification(checkpoint_id));
+  }
+
  private:
   std::mutex mutex_;
   std::vector<std::weak_ptr<Subscriber>> subscribers_;
@@ -594,6 +637,9 @@ class WsConnectionBase : public std::enable_shared_from_this<WsConnectionBase> {
   virtual void HandleIncoming(std::string_view /*text*/, bool /*is_text*/) {}
 };
 
+using WorkerRequestCompletion =
+    std::function<void(common::Result<boost::json::object>)>;
+
 // One worker WebSocket connection. Store completions hop back to `executor`.
 struct WorkerConnection : public WsConnectionBase {
   Store* store;
@@ -602,6 +648,7 @@ struct WorkerConnection : public WsConnectionBase {
   common::Sha256Digest token_hash;
   bool registered = false;
   std::atomic<bool> ready_for_pushes{false};
+  std::map<std::string, WorkerRequestCompletion> pending_requests;
 
   WorkerConnection(std::shared_ptr<WsStream> ws_in, Executor ex,
                    Store* store_in,
@@ -629,6 +676,42 @@ struct WorkerConnection : public WsConnectionBase {
     HandleFrame(text);
   }
 
+  void SendRequest(std::string correlation_id, std::string frame,
+                   WorkerRequestCompletion complete) {
+    if (closing || !registered || !ready_for_pushes.load()) {
+      if (complete) {
+        complete(common::Result<boost::json::object>::Failure(
+            "worker_offline", "worker is not connected"));
+      }
+      return;
+    }
+    if (pending_requests.size() >= 32) {
+      if (complete) {
+        complete(common::Result<boost::json::object>::Failure(
+            "worker_busy", "too many outstanding hub requests"));
+      }
+      return;
+    }
+    pending_requests[std::move(correlation_id)] = std::move(complete);
+    PushFrame(std::move(frame));
+  }
+
+  void CancelRequest(const std::string& correlation_id) {
+    pending_requests.erase(correlation_id);
+  }
+
+  void FailPendingRequests() {
+    auto pending = std::move(pending_requests);
+    pending_requests.clear();
+    for (auto& [correlation_id, complete] : pending) {
+      (void)correlation_id;
+      if (complete) {
+        complete(common::Result<boost::json::object>::Failure(
+            "worker_offline", "worker disconnected"));
+      }
+    }
+  }
+
   void HandleFrame(std::string_view text) {
     auto parsed = protocol::ParseJson(text);
     if (!parsed.ok()) {
@@ -649,6 +732,29 @@ struct WorkerConnection : public WsConnectionBase {
     }
     const std::string_view type = type_result.value();
     const std::string& correlation_id = correlation_result.value();
+    if (type == protocol::message_type::kCheckpointExported ||
+        type == protocol::message_type::kCheckpointImported) {
+      if (!RequireRegistered(type, correlation_id)) {
+        return;
+      }
+      if (correlation_id.empty()) {
+        SendError("invalid_response",
+                  "worker checkpoint response requires correlation_id");
+        return;
+      }
+      auto pending = pending_requests.find(correlation_id);
+      if (pending == pending_requests.end()) {
+        LOG(WARNING) << "worker response for unknown correlation_id="
+                     << correlation_id << " type=" << type;
+        return;
+      }
+      auto complete = std::move(pending->second);
+      pending_requests.erase(pending);
+      if (complete) {
+        complete(common::Result<boost::json::object>::Success(object));
+      }
+      return;
+    }
     if (type == protocol::message_type::kHello) {
       HandleHello(object, correlation_id);
     } else if (type == protocol::message_type::kHeartbeat) {
@@ -1101,8 +1207,10 @@ struct AsyncWaiter {
 };
 
 template <typename T, typename StartFn>
-asio::awaitable<common::Result<T>> RunAsync(const Executor& executor,
-                                            StartFn start) {
+asio::awaitable<common::Result<T>> RunAsyncWithTimeout(
+    const Executor& executor, StartFn start,
+    std::chrono::steady_clock::duration timeout, std::string_view timeout_code,
+    std::string_view timeout_message) {
   auto waiter = std::make_shared<AsyncWaiter<T>>(executor);
   std::function<void(common::Result<T>)> complete =
       [waiter, executor](common::Result<T> result) {
@@ -1114,12 +1222,28 @@ asio::awaitable<common::Result<T>> RunAsync(const Executor& executor,
                    });
       };
   start(std::move(complete));
-  waiter->timer.expires_at(std::chrono::steady_clock::time_point::max());
+  if (timeout.count() > 0) {
+    waiter->timer.expires_after(timeout);
+  } else {
+    waiter->timer.expires_at(std::chrono::steady_clock::time_point::max());
+  }
   co_await waiter->timer.async_wait(asio::as_tuple(asio::use_awaitable));
   if (!waiter->ready) {
+    if (timeout.count() > 0) {
+      co_return common::Result<T>::Failure(std::string(timeout_code),
+                                           std::string(timeout_message));
+    }
     co_return common::Result<T>::Failure("operation cancelled");
   }
   co_return std::move(waiter->result);
+}
+
+template <typename T, typename StartFn>
+asio::awaitable<common::Result<T>> RunAsync(const Executor& executor,
+                                            StartFn start) {
+  co_return co_await RunAsyncWithTimeout<T>(
+      executor, std::move(start), std::chrono::steady_clock::duration::zero(),
+      {}, {});
 }
 
 bool IsAllowedBindAddress(const asio::ip::address& address) {
@@ -1337,6 +1461,18 @@ class HttpServer::Impl {
   asio::awaitable<http::response<http::string_body>> HandleDecideGate(
       std::int64_t gate_id, bool approve,
       const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>> HandleExportCheckpoint(
+      std::int64_t task_id,
+      const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>> HandleImportCheckpoint(
+      std::int64_t checkpoint_id,
+      const http::request<http::string_body>& request);
+  asio::awaitable<common::Result<boost::json::object>> SendWorkerRequest(
+      const Executor& waiting_executor,
+      std::shared_ptr<WorkerConnection> worker, std::string frame,
+      std::string correlation_id);
+  std::shared_ptr<WorkerConnection> FindReadyWorkerForMachine(
+      const std::string& machine_id);
   asio::awaitable<void> MaintenanceLoop();
   void HandleExpirations(const ExpireResult& result);
   void PollGitHookAudits();
@@ -1635,6 +1771,7 @@ asio::awaitable<void> HttpServer::Impl::HandleUpgrade(
     asio::co_spawn(executor, connection->SenderLoop(), asio::detached);
     co_await connection->ReceiverLoop();
     connection->ready_for_pushes.store(false);
+    connection->FailPendingRequests();
     LOG(INFO) << "worker disconnected: machine_id=" << credential.machine_id;
     const bool other_worker = UnregisterWorker(connection);
     if (!other_worker) {
@@ -2154,6 +2291,279 @@ HttpServer::Impl::HandleDecideGate(
                              json::value(std::move(body)), request);
 }
 
+std::shared_ptr<WorkerConnection>
+HttpServer::Impl::FindReadyWorkerForMachine(const std::string& machine_id) {
+  for (const auto& worker : CollectWorkersForMachine(machine_id)) {
+    if (worker->ready_for_pushes.load()) {
+      return worker;
+    }
+  }
+  return nullptr;
+}
+
+asio::awaitable<common::Result<json::object>>
+HttpServer::Impl::SendWorkerRequest(const Executor& waiting_executor,
+                                    std::shared_ptr<WorkerConnection> worker,
+                                    std::string frame,
+                                    std::string correlation_id) {
+  if (worker == nullptr) {
+    co_return common::Result<json::object>::Failure(
+        "worker_offline", "machine has no online worker");
+  }
+  std::weak_ptr<WorkerConnection> weak_worker = worker;
+  const std::string request_correlation_id = correlation_id;
+  auto result = co_await RunAsyncWithTimeout<json::object>(
+      waiting_executor,
+      [worker, request_correlation_id, frame = std::move(frame)](
+          WorkerRequestCompletion complete) mutable {
+        asio::post(worker->executor,
+                   [worker, request_correlation_id, frame = std::move(frame),
+                    complete = std::move(complete)]() mutable {
+                     worker->SendRequest(request_correlation_id,
+                                         std::move(frame),
+                                         std::move(complete));
+                   });
+      },
+      std::chrono::seconds(10), "worker_timeout",
+      "timed out waiting for worker response");
+  if (!result.ok() && result.error_code() == "worker_timeout") {
+    asio::post(worker->executor,
+               [weak_worker, request_correlation_id]() {
+                 if (auto locked = weak_worker.lock()) {
+                   locked->CancelRequest(request_correlation_id);
+                 }
+               });
+  }
+  co_return result;
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleExportCheckpoint(
+    std::int64_t task_id, const http::request<http::string_body>& request) {
+  std::string system_prompt;
+  if (!request.body().empty()) {
+    auto parsed_body = ParseJsonObject(request.body());
+    if (!parsed_body.ok()) {
+      co_return MakeErrorResponse(http::status::bad_request, "invalid_json",
+                                  parsed_body.error(), request);
+    }
+    const json::value* prompt =
+        parsed_body.value().if_contains("system_prompt");
+    if (prompt != nullptr) {
+      if (!prompt->is_string()) {
+        co_return MakeErrorResponse(http::status::bad_request,
+                                    "invalid_request",
+                                    "system_prompt must be a string", request);
+      }
+      system_prompt = std::string(prompt->as_string());
+    }
+  }
+  const Executor executor = co_await asio::this_coro::executor;
+  auto source = co_await RunAsync<CheckpointExportSource>(
+      executor,
+      [this, task_id](Store::ResultCompletion<CheckpointExportSource>
+                          complete) {
+        store_->PrepareCheckpointExportAsync(task_id, std::move(complete));
+      });
+  if (!source.ok()) {
+    co_return MakeCheckpointFailureResponse(
+        source.error_code(), source.error(), request,
+        "checkpoint export preparation failed");
+  }
+  auto worker = FindReadyWorkerForMachine(source.value().machine_id);
+  if (worker == nullptr) {
+    co_return MakeCheckpointFailureResponse(
+        "worker_offline", "source machine has no online worker", request,
+        "checkpoint export failed");
+  }
+  protocol::CheckpointExportRequest export_request;
+  export_request.task_id = source.value().task_id;
+  export_request.session_id = source.value().session_id;
+  export_request.system_prompt = system_prompt;
+  export_request.events = source.value().events;
+  const std::string correlation_id =
+      "checkpoint-export-" + common::RandomHex(8);
+  const std::string frame =
+      protocol::BuildCheckpointExportRequest(export_request, correlation_id);
+  auto worker_result = co_await SendWorkerRequest(
+      executor, worker, frame, correlation_id);
+  if (!worker_result.ok()) {
+    co_return MakeCheckpointFailureResponse(
+        worker_result.error_code(), worker_result.error(), request,
+        "checkpoint export failed");
+  }
+  auto exported = protocol::ParseCheckpointExported(worker_result.value());
+  if (!exported.ok()) {
+    LOG(ERROR) << "invalid checkpoint_exported response: "
+               << exported.error();
+    co_return MakeCheckpointFailureResponse(
+        "invalid_worker_response", "invalid checkpoint_exported response",
+        request, "checkpoint export failed");
+  }
+  if (!exported.value().ok) {
+    co_return MakeCheckpointFailureResponse(
+        exported.value().code, exported.value().message, request,
+        "worker checkpoint export failed");
+  }
+  auto validated =
+      protocol::ValidateNeutralCheckpoint(exported.value().checkpoint);
+  if (!validated.ok()) {
+    LOG(ERROR) << "worker produced invalid checkpoint: " << validated.error();
+    co_return MakeCheckpointFailureResponse(
+        "invalid_worker_response", validated.error(), request,
+        "checkpoint export failed");
+  }
+  if (validated.value().task_id != task_id ||
+      validated.value().source_machine != source.value().machine_id ||
+      validated.value().dropped_fields_note !=
+          exported.value().dropped_fields_note) {
+    LOG(ERROR) << "worker checkpoint does not match the export request";
+    co_return MakeCheckpointFailureResponse(
+        "invalid_worker_response",
+        "worker checkpoint does not match the export request", request,
+        "checkpoint export failed");
+  }
+  NewCheckpoint new_checkpoint;
+  new_checkpoint.task_id = task_id;
+  new_checkpoint.source_machine = source.value().machine_id;
+  new_checkpoint.payload = exported.value().checkpoint;
+  new_checkpoint.dropped_fields_note =
+      validated.value().dropped_fields_note;
+  auto created = co_await RunAsync<CheckpointRecord>(
+      executor,
+      [this, new_checkpoint = std::move(new_checkpoint)](
+          Store::ResultCompletion<CheckpointRecord> complete) mutable {
+        store_->CreateCheckpointAsync(std::move(new_checkpoint),
+                                      std::move(complete));
+      });
+  if (!created.ok()) {
+    co_return MakeCheckpointFailureResponse(
+        created.error_code(), created.error(), request,
+        "checkpoint creation failed");
+  }
+  broadcaster_->NotifyCheckpoint(created.value().id);
+  LOG(INFO) << "checkpoint exported: checkpoint_id=" << created.value().id
+            << " task_id=" << task_id
+            << " source_machine=" << source.value().machine_id
+            << " events=" << export_request.events.size();
+  json::object body;
+  body["ok"] = true;
+  body["checkpoint"] = CheckpointToJson(created.value());
+  co_return MakeJsonResponse(http::status::ok,
+                             json::value(std::move(body)), request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleImportCheckpoint(
+    std::int64_t checkpoint_id,
+    const http::request<http::string_body>& request) {
+  auto parsed_body = ParseJsonObject(request.body());
+  if (!parsed_body.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_json",
+                                parsed_body.error(), request);
+  }
+  auto machine_id = protocol::GetStringField(parsed_body.value(), "machine_id");
+  if (!machine_id.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                machine_id.error(), request);
+  }
+  if (!common::IsValidMachineId(machine_id.value())) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                "machine_id is invalid", request);
+  }
+  const Executor executor = co_await asio::this_coro::executor;
+  auto record = co_await RunAsync<CheckpointRecord>(
+      executor,
+      [this, checkpoint_id](Store::ResultCompletion<CheckpointRecord>
+                                complete) {
+        store_->GetCheckpointAsync(checkpoint_id, std::move(complete));
+      });
+  if (!record.ok()) {
+    co_return MakeCheckpointFailureResponse(
+        record.error_code(), record.error(), request,
+        "checkpoint lookup failed");
+  }
+  if (!record.value().payload.is_object()) {
+    co_return MakeErrorResponse(http::status::internal_server_error,
+                                "invalid_checkpoint",
+                                "stored checkpoint payload is not an object",
+                                request);
+  }
+  auto validated = protocol::ValidateNeutralCheckpoint(
+      record.value().payload.as_object());
+  if (!validated.ok()) {
+    co_return MakeErrorResponse(http::status::internal_server_error,
+                                "invalid_checkpoint", validated.error(),
+                                request);
+  }
+  if (validated.value().task_id != record.value().task_id ||
+      validated.value().source_machine != record.value().source_machine ||
+      validated.value().dropped_fields_note !=
+          record.value().dropped_fields_note) {
+    co_return MakeErrorResponse(
+        http::status::internal_server_error, "invalid_checkpoint",
+        "stored checkpoint metadata does not match its payload", request);
+  }
+  auto worker = FindReadyWorkerForMachine(machine_id.value());
+  if (worker == nullptr) {
+    co_return MakeCheckpointFailureResponse(
+        "worker_offline", "destination machine has no online worker",
+        request, "checkpoint import failed");
+  }
+  protocol::CheckpointImportRequest import_request;
+  import_request.checkpoint_id = record.value().id;
+  import_request.task_id = record.value().task_id;
+  import_request.source_machine = record.value().source_machine;
+  import_request.checkpoint = record.value().payload;
+  const std::string correlation_id =
+      "checkpoint-import-" + common::RandomHex(8);
+  const std::string frame =
+      protocol::BuildCheckpointImportRequest(import_request, correlation_id);
+  auto worker_result = co_await SendWorkerRequest(
+      executor, worker, frame, correlation_id);
+  if (!worker_result.ok()) {
+    co_return MakeCheckpointFailureResponse(
+        worker_result.error_code(), worker_result.error(), request,
+        "checkpoint import failed");
+  }
+  auto imported = protocol::ParseCheckpointImported(worker_result.value());
+  if (!imported.ok()) {
+    LOG(ERROR) << "invalid checkpoint_imported response: "
+               << imported.error();
+    co_return MakeCheckpointFailureResponse(
+        "invalid_worker_response", "invalid checkpoint_imported response",
+        request, "checkpoint import failed");
+  }
+  if (!imported.value().ok) {
+    co_return MakeCheckpointFailureResponse(
+        imported.value().code, imported.value().message, request,
+        "worker checkpoint import failed");
+  }
+  if (imported.value().dropped_fields_note !=
+      validated.value().dropped_fields_note) {
+    LOG(ERROR) << "worker checkpoint import note does not match the stored "
+                  "checkpoint";
+    co_return MakeCheckpointFailureResponse(
+        "invalid_worker_response",
+        "worker checkpoint note does not match the stored checkpoint",
+        request, "checkpoint import failed");
+  }
+  LOG(INFO) << "checkpoint imported: checkpoint_id=" << record.value().id
+            << " task_id=" << record.value().task_id
+            << " machine_id=" << machine_id.value()
+            << " session_id=" << imported.value().session_id;
+  json::object body;
+  body["ok"] = true;
+  body["checkpoint_id"] = record.value().id;
+  body["task_id"] = record.value().task_id;
+  body["source_machine"] = record.value().source_machine;
+  body["machine_id"] = machine_id.value();
+  body["session_id"] = imported.value().session_id;
+  body["dropped_fields_note"] = validated.value().dropped_fields_note;
+  co_return MakeJsonResponse(http::status::ok,
+                             json::value(std::move(body)), request);
+}
+
 asio::awaitable<http::response<http::string_body>>
 HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
   const std::string_view target = request.target();
@@ -2225,6 +2635,27 @@ HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
       }
       co_return MakeErrorResponse(http::status::not_found, "not_found",
                                   "task not found", request);
+    }
+    if (is_post && path.starts_with("/api/tasks/") &&
+        path.ends_with("/checkpoint")) {
+      std::int64_t task_id = 0;
+      if (ParsePositiveId(MatchIdPath(path, "/api/tasks/", "/checkpoint"),
+                          &task_id)) {
+        co_return co_await HandleExportCheckpoint(task_id, request);
+      }
+      co_return MakeErrorResponse(http::status::not_found, "not_found",
+                                  "task not found", request);
+    }
+    if (is_post && path.starts_with("/api/checkpoints/") &&
+        path.ends_with("/import")) {
+      std::int64_t checkpoint_id = 0;
+      if (ParsePositiveId(
+              MatchIdPath(path, "/api/checkpoints/", "/import"),
+              &checkpoint_id)) {
+        co_return co_await HandleImportCheckpoint(checkpoint_id, request);
+      }
+      co_return MakeErrorResponse(http::status::not_found, "not_found",
+                                  "checkpoint not found", request);
     }
     if (is_post && path.starts_with("/api/leases/") &&
         path.ends_with("/revoke")) {

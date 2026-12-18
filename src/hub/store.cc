@@ -425,6 +425,17 @@ GateRecord ReadGateRow(SqliteStatement& stmt) {
   return gate;
 }
 
+CheckpointRecord ReadCheckpointRow(SqliteStatement& stmt) {
+  CheckpointRecord checkpoint;
+  checkpoint.id = stmt.ColumnInt64(0);
+  checkpoint.task_id = stmt.ColumnInt64(1);
+  checkpoint.source_machine = stmt.ColumnText(2);
+  checkpoint.payload = ParseStoredJson(stmt.ColumnText(3));
+  checkpoint.dropped_fields_note = stmt.ColumnText(4);
+  checkpoint.created_at_ms = stmt.ColumnInt64(5);
+  return checkpoint;
+}
+
 bool LoadTaskById(sqlite3* db, std::int64_t task_id, TaskRecord* task,
                   bool* found, ErrorCode* ec) {
   SqliteStatement stmt = PrepareOn(
@@ -602,6 +613,17 @@ boost::json::object GateToJson(const GateRecord& gate) {
     object["decided_at_ms"] = nullptr;
   }
   object["created_at_ms"] = gate.created_at_ms;
+  return object;
+}
+
+boost::json::object CheckpointToJson(const CheckpointRecord& checkpoint) {
+  boost::json::object object;
+  object["id"] = checkpoint.id;
+  object["task_id"] = checkpoint.task_id;
+  object["source_machine"] = checkpoint.source_machine;
+  object["payload"] = checkpoint.payload;
+  object["dropped_fields_note"] = checkpoint.dropped_fields_note;
+  object["created_at_ms"] = checkpoint.created_at_ms;
   return object;
 }
 
@@ -1378,15 +1400,148 @@ void Store::SnapshotCheckpointsAsync(SnapshotCompletion complete) {
             "ORDER BY id DESC;",
             [](SqliteStatement&) {},
             [](SqliteStatement& stmt) -> boost::json::value {
-              boost::json::object object;
-              object["id"] = stmt.ColumnInt64(0);
-              object["task_id"] = stmt.ColumnInt64(1);
-              object["source_machine"] = stmt.ColumnText(2);
-              object["payload"] = ParseStoredJson(stmt.ColumnText(3));
-              object["dropped_fields_note"] = stmt.ColumnText(4);
-              object["created_at_ms"] = stmt.ColumnInt64(5);
-              return boost::json::value(std::move(object));
+              return boost::json::value(
+                  CheckpointToJson(ReadCheckpointRow(stmt)));
             });
+      },
+      std::move(complete));
+}
+
+void Store::PrepareCheckpointExportAsync(
+    std::int64_t task_id,
+    ResultCompletion<CheckpointExportSource> complete) {
+  SubmitDb<CheckpointExportSource>(
+      [task_id](sqlite3* db) -> common::Result<CheckpointExportSource> {
+        ErrorCode ec;
+        TaskRecord task;
+        bool found = false;
+        if (!LoadTaskById(db, task_id, &task, &found, &ec)) {
+          return common::Result<CheckpointExportSource>::Failure(
+              ec.message());
+        }
+        if (!found) {
+          return common::Result<CheckpointExportSource>::Failure(
+              "task_not_found", "task not found");
+        }
+        if (task.owner_machine.empty() || task.owner_session.empty()) {
+          return common::Result<CheckpointExportSource>::Failure(
+              "session_unavailable", "task has no owning session");
+        }
+        SqliteStatement stmt = PrepareOn(
+            db,
+            "SELECT seq, event_type, payload_json FROM events "
+            "WHERE machine_id = ? AND session_id = ? "
+            "ORDER BY seq ASC, id ASC;",
+            &ec);
+        if (!stmt) {
+          return common::Result<CheckpointExportSource>::Failure(
+              ec.message());
+        }
+        stmt.BindText(1, task.owner_machine);
+        stmt.BindText(2, task.owner_session);
+        CheckpointExportSource source;
+        source.task_id = task_id;
+        source.machine_id = task.owner_machine;
+        source.session_id = task.owner_session;
+        int rc = SQLITE_OK;
+        while ((rc = stmt.Step()) == SQLITE_ROW) {
+          protocol::CheckpointEvent event;
+          event.seq = stmt.ColumnInt64(0);
+          event.event_type = stmt.ColumnText(1);
+          event.payload = ParseStoredJson(stmt.ColumnText(2));
+          source.events.push_back(std::move(event));
+        }
+        if (rc != SQLITE_DONE) {
+          return common::Result<CheckpointExportSource>::Failure(
+              SqlError(rc).message());
+        }
+        return common::Result<CheckpointExportSource>::Success(
+            std::move(source));
+      },
+      std::move(complete));
+}
+
+void Store::CreateCheckpointAsync(NewCheckpoint checkpoint,
+                                  ResultCompletion<CheckpointRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<CheckpointRecord>(
+      [checkpoint = std::move(checkpoint), now_ms](sqlite3* db) mutable
+          -> common::Result<CheckpointRecord> {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<CheckpointRecord>::Failure(ec.message());
+        }
+        TaskRecord task;
+        bool found = false;
+        if (!LoadTaskById(db, checkpoint.task_id, &task, &found, &ec)) {
+          return RollbackDbFailure<CheckpointRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<CheckpointRecord>(
+              db, "task_not_found", "task not found");
+        }
+        const std::string payload_json =
+            protocol::SerializeJson(boost::json::value(checkpoint.payload));
+        SqliteStatement stmt = PrepareOn(
+            db,
+            "INSERT INTO checkpoints (task_id, source_machine, payload_json, "
+            "dropped_fields_note, created_at_ms) VALUES (?, ?, ?, ?, ?);",
+            &ec);
+        if (!stmt) {
+          return RollbackDbFailure<CheckpointRecord>(db, ec.message());
+        }
+        stmt.BindInt64(1, checkpoint.task_id);
+        stmt.BindText(2, checkpoint.source_machine);
+        stmt.BindText(3, payload_json);
+        stmt.BindText(4, checkpoint.dropped_fields_note);
+        stmt.BindInt64(5, now_ms);
+        if (!CheckStep(stmt.Step(), SQLITE_DONE, &ec)) {
+          return RollbackDbFailure<CheckpointRecord>(db, ec.message());
+        }
+        CheckpointRecord created;
+        created.id = sqlite3_last_insert_rowid(db);
+        created.task_id = checkpoint.task_id;
+        created.source_machine = std::move(checkpoint.source_machine);
+        created.payload = boost::json::value(std::move(checkpoint.payload));
+        created.dropped_fields_note =
+            std::move(checkpoint.dropped_fields_note);
+        created.created_at_ms = now_ms;
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<CheckpointRecord>(db, ec.message());
+        }
+        return common::Result<CheckpointRecord>::Success(
+            std::move(created));
+      },
+      std::move(complete));
+}
+
+void Store::GetCheckpointAsync(
+    std::int64_t checkpoint_id,
+    ResultCompletion<CheckpointRecord> complete) {
+  SubmitDb<CheckpointRecord>(
+      [checkpoint_id](sqlite3* db) -> common::Result<CheckpointRecord> {
+        ErrorCode ec;
+        SqliteStatement stmt = PrepareOn(
+            db,
+            "SELECT id, task_id, source_machine, payload_json, "
+            "dropped_fields_note, created_at_ms FROM checkpoints "
+            "WHERE id = ?;",
+            &ec);
+        if (!stmt) {
+          return common::Result<CheckpointRecord>::Failure(ec.message());
+        }
+        stmt.BindInt64(1, checkpoint_id);
+        const int rc = stmt.Step();
+        if (rc == SQLITE_ROW) {
+          return common::Result<CheckpointRecord>::Success(
+              ReadCheckpointRow(stmt));
+        }
+        if (rc == SQLITE_DONE) {
+          return common::Result<CheckpointRecord>::Failure(
+              "checkpoint_not_found", "checkpoint not found");
+        }
+        return common::Result<CheckpointRecord>::Failure(
+            SqlError(rc).message());
       },
       std::move(complete));
 }
