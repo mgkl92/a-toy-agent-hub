@@ -39,6 +39,16 @@ add_test(
 )
 set_tests_properties(hub_blackbox PROPERTIES TIMEOUT 180)
 
+find_program(AGENT_HUB_SH_EXECUTABLE NAMES sh)
+if(AGENT_HUB_SH_EXECUTABLE)
+  add_test(
+    NAME repo_hygiene
+    COMMAND "${AGENT_HUB_SH_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/repo_hygiene_test.sh"
+  )
+  set_tests_properties(repo_hygiene PROPERTIES TIMEOUT 120)
+endif()
+
 find_program(AGENT_HUB_POWERSHELL_EXECUTABLE NAMES pwsh powershell)
 add_test(
   NAME package_smoke

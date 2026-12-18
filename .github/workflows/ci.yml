@@ -13,6 +13,34 @@ env:
   VCPKG_DISABLE_METRICS: "1"
 
 jobs:
+  linux-repo-hygiene:
+    name: linux-repo-hygiene
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bootstrap repository hygiene
+        run: sh scripts/setup-repo-hygiene.sh
+
+      - name: Check repository hygiene
+        run: |
+          log="hygiene.log"
+          if ! sh scripts/check-repo-hygiene.sh --check-config > "$log" 2>&1; then
+            cat "$log"
+            grep -E 'repo hygiene:' "$log" | head -n 12 |
+              while IFS= read -r line; do printf '::error::%s\n' "$line"; done || true
+            exit 1
+          fi
+          cat "$log"
+
+      - name: Verify pre-commit hook
+        run: |
+          test -x .git/hooks/pre-commit
+          .git/hooks/pre-commit
+
+      - name: Run hygiene self-test
+        run: sh tests/repo_hygiene_test.sh
+
   build-test-package:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -149,6 +177,11 @@ jobs:
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-ninja
             mingw-w64-x86_64-pkgconf
+
+      - name: Configure Git hygiene
+        run: |
+          sh scripts/setup-repo-hygiene.sh
+          sh scripts/check-repo-hygiene.sh --check-config
 
       - name: Setup vcpkg
         run: |

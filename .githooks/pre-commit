@@ -1,0 +1,6 @@
+#!/bin/sh
+# Repository hygiene pre-commit hook. Installed by setup-repo-hygiene.sh.
+set -eu
+
+repo_root=$(git rev-parse --show-toplevel)
+exec sh "$repo_root/scripts/check-repo-hygiene.sh" --check-config

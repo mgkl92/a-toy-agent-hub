@@ -29,6 +29,11 @@ AddressSanitizer + UndefinedBehaviorSanitizer on GCC/Clang. Run the baseline
 tests before changing code and run the same preset's tests again afterwards;
 do not report work as complete without a passing run.
 
+After cloning, run `sh scripts/setup-repo-hygiene.sh` to set repo-local
+`core.autocrlf=false` (plus `core.filemode=false` and `core.longpaths=true` on
+Windows) and install the pre-commit hook. When POSIX `sh` and `awk` are
+available, `ctest` includes `repo_hygiene`.
+
 ## Code conventions
 
 - C++20, Google C++ Style Guide rules (`.clang-format` / `.clang-tidy`).

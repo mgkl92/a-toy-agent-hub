@@ -173,10 +173,54 @@ Implemented and exercised by the black-box test suite:
   `--print` (POSIX) / `--dry-run` (Windows) previews and write credential
   bearing service files owner-only. `.github/workflows/ci.yml` runs a Linux,
   macOS and Windows (MinGW-w64) build/test/install matrix, with extra Linux
-  ASan/UBSan and clang-tidy jobs.
+  ASan/UBSan, clang-tidy and repository-hygiene jobs.
+- Repository hygiene: `.gitattributes` normalizes all text files to LF; a
+  repository checker validates attributes, case-insensitive path collisions,
+  tracked symlinks, index/working-tree EOLs and (with `--check-config`)
+  LF-friendly Git settings, allowing binary exemptions only for `*.png` and
+  `*.ico`. `scripts/setup-repo-hygiene.sh` sets repo-local
+  `core.autocrlf=false` (plus `core.filemode=false` and `core.longpaths=true`
+  on Windows) and installs a pre-commit hook; `repo_hygiene` runs in CTest
+  when POSIX `sh` and `awk` are available, and a dedicated
+  `linux-repo-hygiene` CI job checks a fresh Linux checkout.
 
-Next slices (tracked in the spec): cross-platform repository hygiene
-(case-collision hook, LF/autocrlf enforcement).
+## Repository hygiene
+
+All repository text is stored and checked out with LF line endings;
+`.gitattributes` applies `text=auto eol=lf` and marks binary assets. After
+cloning, bootstrap local Git configuration and the pre-commit hook once:
+
+```bash
+sh scripts/setup-repo-hygiene.sh
+```
+
+This sets `core.autocrlf=false` for this repository, sets
+`core.filemode=false` and `core.longpaths=true` on Windows
+(Git Bash/MSYS/Cygwin), and installs `.githooks/pre-commit` as
+`.git/hooks/pre-commit` with an executable bit so the repo does not rely on
+tracked executable bits. The hook runs
+`scripts/check-repo-hygiene.sh --check-config` before each commit. The setup
+script and checker require POSIX `sh`, `git` and `awk`. Existing clones that
+previously checked out CRLF line endings should save local changes, delete the
+affected tracked files, and restore them with `git checkout -- <paths>` so
+they are written with LF. The checker verifies:
+
+- `.gitattributes` forces LF text and has no `eol=crlf` overrides; binary
+  exemptions (`binary` or `-text`) are permitted only for `*.png`/`*.ico`;
+- no tracked path prefixes (files or directories) collide when ASCII
+  lowercased;
+- no tracked symlinks (`120000` index mode);
+- every tracked text file is LF in both the index and working tree;
+- `core.autocrlf=false`, plus `core.filemode=false` and
+  `core.longpaths=true` on Windows when `--check-config` is passed.
+
+`sh scripts/check-repo-hygiene.sh` runs the file checks alone. When POSIX
+`sh` and `awk` are available, the `repo_hygiene` CTest case runs
+`sh tests/repo_hygiene_test.sh`, which exercises the checker against
+temporary repositories (including failure cases) and the current checkout.
+CI also has a lightweight `linux-repo-hygiene` job that bootstraps with the
+setup script and runs the check on a fresh Linux checkout as the arbiter for
+case and CRLF problems.
 
 ## Build and test
 
@@ -276,7 +320,9 @@ support is a later phase.
 `.github/workflows/ci.yml` runs the same black-box and pi extension tests on
 Linux, macOS and Windows (MinGW-w64 via MSYS2), installs each platform
 package, and uploads it as a workflow artifact. Linux additionally runs an
-ASan/UBSan build and a clang-tidy job over `src/*.cc`.
+ASan/UBSan build, a clang-tidy job over `src/*.cc`, and a lightweight
+`linux-repo-hygiene` job that bootstraps the pre-commit hook and runs the
+checker and shell self-test on a fresh Linux checkout.
 
 ## Running the hub
 
@@ -448,9 +494,12 @@ token is only sent in the `Authorization` header and is never logged.
 
 ## Repository layout
 
-- `.github/workflows/ci.yml` - Linux/macOS/Windows CI matrix, ASan/UBSan
-  and clang-tidy jobs.
+- `.github/workflows/ci.yml` - Linux/macOS/Windows CI matrix, ASan/UBSan,
+  clang-tidy and repository-hygiene jobs.
+- `.githooks/` - pre-commit hook copied and made executable by the setup
+  script.
 - `packaging/` - OS service installers for systemd, launchd and NSSM.
+- `scripts/` - repository hygiene checker and setup script.
 - `integrations/pi/` – pi extension that forwards session lifecycle, tool
   and usage events to the worker loopback endpoint.
 - `src/common/` – logging, crypto helpers (SHA-256, RNG, constant-time
@@ -474,5 +523,7 @@ token is only sent in the `Authorization` header and is never logged.
 
 C++20 with Google C++ Style (`.clang-format`, `.clang-tidy`), exceptions and
 RTTI disabled, error codes for fallible operations, all repository text stored
-with LF line endings. See `AGENTS.md` for build/test commands that changes
-must be verified against.
+with LF line endings. Run `sh scripts/setup-repo-hygiene.sh` after cloning; the
+`repo_hygiene` CTest case (when POSIX `sh` and `awk` are available) and
+pre-commit hook enforce the hygiene contract. See `AGENTS.md` for build/test
+commands that changes must be verified against.

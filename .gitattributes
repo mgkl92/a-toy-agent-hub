@@ -1,6 +1,4 @@
+# All repository text uses LF line endings in the index and working tree.
 * text=auto eol=lf
-*.bat text eol=crlf
-*.cmd text eol=crlf
-*.ps1 text eol=crlf
 *.png binary
 *.ico binary
