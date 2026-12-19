@@ -196,6 +196,11 @@ textarea {
   flex: 1 1 140px;
 }
 
+.filters select {
+  min-width: 0;
+  flex: 0 1 140px;
+}
+
 .stack-form {
   flex-direction: column;
   align-items: stretch;
@@ -414,6 +419,35 @@ h3 {
 
 .alerts li.alert-resolved {
   color: var(--muted);
+}
+
+.alerts li.highlighted-alert {
+  outline: 1px solid var(--warn);
+  background: rgba(210, 153, 34, 0.12);
+  padding-left: 6px;
+}
+
+.card-list li.highlighted-task {
+  border-left: 3px solid var(--warn);
+  padding-left: 8px;
+  background: rgba(210, 153, 34, 0.08);
+}
+
+.related-alerts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.related-alerts button {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.alerts .card-actions {
+  margin-top: 4px;
 }
 
 .message-body {

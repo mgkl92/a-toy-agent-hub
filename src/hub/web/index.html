@@ -61,6 +61,7 @@
             </div>
           </div>
           <div id="session-detail-meta" class="card-meta"></div>
+          <div id="session-detail-alerts"></div>
           <div id="session-task-controls"></div>
           <h3>Session events</h3>
           <ul id="session-events-list" class="feed"></ul>
@@ -89,6 +90,22 @@
             <button type="submit">Send message</button>
             <span id="message-status" class="card-meta" role="status"></span>
           </div>
+        </form>
+        <form id="message-filter-form" class="filters">
+          <select id="message-filter-state" aria-label="Message state">
+            <option value="">All states</option>
+            <option value="queued">queued</option>
+            <option value="delivered">delivered</option>
+            <option value="consumed">consumed</option>
+          </select>
+          <input id="message-filter-machine" type="text"
+                 placeholder="Machine id" aria-label="Message machine id">
+          <input id="message-filter-session" type="text"
+                 placeholder="Session id" aria-label="Message session id">
+          <input id="message-filter-q" type="search"
+                 placeholder="Search messages" aria-label="Search messages">
+          <button id="message-filter-clear" type="button"
+                  class="secondary">Clear</button>
         </form>
         <div id="messages-panel" class="placeholder">
           No agent messages yet.

@@ -5,9 +5,14 @@ const state = {
   reconnectDelayMs: 1000,
   maxActivityItems: 200,
   filters: { q: "", machine_id: "", session_id: "", task_id: "" },
+  messageFilters: { state: "", machine: "", session: "", q: "" },
   tasks: [],
   sessions: [],
+  alerts: [],
+  messages: [],
   selectedSession: null,
+  highlightedTaskId: null,
+  highlightedAlertId: null,
   activityRefreshScheduled: false,
   ledgerRefreshScheduled: false,
   alertsRefreshScheduled: false,
@@ -218,6 +223,31 @@ function appendMeta(parent, text) {
   parent.append(meta);
 }
 
+function appendRelatedAlertButtons(container, alerts, label) {
+  if (!alerts.length) {
+    return;
+  }
+  const wrapper = document.createElement("div");
+  wrapper.className = "related-alerts";
+  const meta = document.createElement("span");
+  meta.className = "card-meta";
+  meta.textContent = label + " (" + alerts.length + "):";
+  wrapper.append(meta);
+  for (const alert of alerts) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary";
+    button.textContent =
+      "#" + alert.id + " " + alert.type + " [" + alert.state + "]";
+    button.title = alert.message || "";
+    button.addEventListener("click", () => {
+      locateAlert(alert.id);
+    });
+    wrapper.append(button);
+  }
+  container.append(wrapper);
+}
+
 function appendPullRequest(parent, pr) {
   const meta = document.createElement("div");
   meta.className = "card-meta";
@@ -359,6 +389,10 @@ async function exportCheckpoint(taskId, systemPrompt) {
 
 function renderTasks(tasks) {
   renderLedgerList("tasks-panel", tasks, "No tasks yet.", (entry, task) => {
+    entry.dataset.taskId = String(task.id);
+    if (state.highlightedTaskId === task.id) {
+      entry.classList.add("highlighted-task");
+    }
     const title = document.createElement("div");
     title.className = "card-title";
     title.textContent =
@@ -413,7 +447,24 @@ function renderTasks(tasks) {
         }
       });
     }
+    const relatedAlerts = state.alerts.filter(
+      (alert) => alert && alert.task_id === task.id
+    );
+    appendRelatedAlertButtons(entry, relatedAlerts, "Related alerts");
   });
+}
+
+function focusTask(taskId) {
+  const numericId = Number(taskId);
+  const id = Number.isFinite(numericId) ? numericId : taskId;
+  state.highlightedTaskId = id;
+  renderTasks(state.tasks);
+  const target = el("tasks-panel").querySelector(
+    '[data-task-id="' + String(id) + '"]'
+  );
+  if (target && typeof target.scrollIntoView === "function") {
+    target.scrollIntoView({ block: "nearest" });
+  }
 }
 
 function renderLeases(leases) {
@@ -494,6 +545,9 @@ function makeAlertItem(alert) {
   const item = document.createElement("li");
   item.dataset.alertId = String(alert.id);
   item.className = "alert-item alert-" + alert.state;
+  if (state.highlightedAlertId === alert.id) {
+    item.classList.add("highlighted-alert");
+  }
   const meta = document.createElement("span");
   meta.className = "meta";
   const target = [alert.machine_id, alert.session_id]
@@ -509,20 +563,54 @@ function makeAlertItem(alert) {
     alert.message + " (x" + alert.trigger_count + ") " +
     describePayload(alert.details);
   item.append(meta, body);
+  if (alert.machine_id && alert.session_id) {
+    addAction(item, "View session", "secondary", () => {
+      selectSession(alert.machine_id, alert.session_id);
+      const detail = el("session-detail");
+      if (typeof detail.scrollIntoView === "function") {
+        detail.scrollIntoView({ block: "nearest" });
+      }
+    });
+  }
+  if (alert.task_id) {
+    addAction(item, "View task", "secondary", () => {
+      focusTask(alert.task_id);
+    });
+  }
   return item;
 }
 
+function locateAlert(alertId) {
+  const numericId = Number(alertId);
+  state.highlightedAlertId = Number.isFinite(numericId) ? numericId : alertId;
+  const list = el("alerts-list");
+  for (const item of list.querySelectorAll(".alert-item")) {
+    item.classList.remove("highlighted-alert");
+  }
+  const target = list.querySelector(
+    '[data-alert-id="' + String(alertId) + '"]'
+  );
+  if (!target) {
+    return;
+  }
+  target.classList.add("highlighted-alert");
+  if (typeof target.scrollIntoView === "function") {
+    target.scrollIntoView({ block: "nearest" });
+  }
+}
+
 function renderAlerts(alerts) {
+  state.alerts = Array.isArray(alerts) ? alerts : [];
   const list = el("alerts-list");
   list.replaceChildren();
-  if (!alerts.length) {
+  if (!state.alerts.length) {
     const placeholder = document.createElement("li");
     placeholder.className = "placeholder";
     placeholder.textContent = "No alerts yet.";
     list.append(placeholder);
     return;
   }
-  for (const alert of alerts) {
+  for (const alert of state.alerts) {
     list.append(makeAlertItem(alert));
   }
 }
@@ -531,6 +619,8 @@ async function refreshAlerts() {
   const alerts = await fetchJson("/api/alerts");
   if (alerts) {
     renderAlerts(alerts);
+    renderSessionDetailAlerts();
+    renderTasks(state.tasks);
   }
   return alerts;
 }
@@ -665,12 +755,39 @@ function renderSessionEvents(events) {
   }
 }
 
+function renderSessionDetailAlerts() {
+  const container = el("session-detail-alerts");
+  if (!container) {
+    return;
+  }
+  container.replaceChildren();
+  const selected = state.selectedSession;
+  if (!selected) {
+    return;
+  }
+  const related = state.alerts.filter(
+    (alert) =>
+      alert &&
+      alert.machine_id === selected.machine_id &&
+      alert.session_id === selected.session_id
+  );
+  if (!related.length) {
+    const none = document.createElement("div");
+    none.className = "card-meta";
+    none.textContent = "Related alerts: none";
+    container.append(none);
+    return;
+  }
+  appendRelatedAlertButtons(container, related, "Related alerts");
+}
+
 function renderSessionDetail() {
   const detail = el("session-detail");
   const selected = state.selectedSession;
   if (!selected) {
     detail.hidden = true;
     el("session-events-list").replaceChildren();
+    renderSessionDetailAlerts();
     return;
   }
   detail.hidden = false;
@@ -699,6 +816,7 @@ function renderSessionDetail() {
     metaParts.push("not present in the current session snapshot");
   }
   el("session-detail-meta").textContent = metaParts.join(" · ");
+  renderSessionDetailAlerts();
   const controls = el("session-task-controls");
   controls.replaceChildren();
   const task = session ? taskForSession(session) : null;
@@ -849,11 +967,65 @@ async function refreshCheckpoints() {
   return checkpoints;
 }
 
+function matchesMessageFilters(message, filters) {
+  if (!message || typeof message !== "object") {
+    return false;
+  }
+  if (filters.state && message.state !== filters.state) {
+    return false;
+  }
+  const fromMachine = String(message.from_machine_id || "").toLowerCase();
+  const toMachine = String(message.to_machine_id || "").toLowerCase();
+  if (
+    filters.machine &&
+    !fromMachine.includes(filters.machine) &&
+    !toMachine.includes(filters.machine)
+  ) {
+    return false;
+  }
+  const fromSession = String(message.from_session_id || "").toLowerCase();
+  const toSession = String(message.to_session_id || "").toLowerCase();
+  if (
+    filters.session &&
+    !fromSession.includes(filters.session) &&
+    !toSession.includes(filters.session)
+  ) {
+    return false;
+  }
+  if (filters.q) {
+    const haystack = [
+      message.id,
+      message.from_machine_id,
+      message.from_session_id,
+      message.to_machine_id,
+      message.to_session_id,
+      message.body,
+    ]
+      .map((value) =>
+        value === null || value === undefined ? "" : String(value)
+      )
+      .join("\n")
+      .toLowerCase();
+    if (!haystack.includes(filters.q)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function renderMessages(messages) {
+  state.messages = Array.isArray(messages) ? messages : [];
+  const filtered = state.messages.filter((message) =>
+    matchesMessageFilters(message, state.messageFilters)
+  );
+  const emptyText =
+    state.messages.length > 0 && filtered.length === 0
+      ? "No agent messages match the current filters."
+      : "No agent messages yet.";
   renderLedgerList(
     "messages-panel",
-    messages,
-    "No agent messages yet.",
+    filtered,
+    emptyText,
     (entry, message) => {
       const title = document.createElement("div");
       title.className = "card-title";
@@ -878,6 +1050,24 @@ function renderMessages(messages) {
       entry.append(body);
     }
   );
+}
+
+function applyMessageFilters() {
+  state.messageFilters = {
+    state: el("message-filter-state").value,
+    machine: el("message-filter-machine").value.trim().toLowerCase(),
+    session: el("message-filter-session").value.trim().toLowerCase(),
+    q: el("message-filter-q").value.trim().toLowerCase(),
+  };
+  renderMessages(state.messages);
+}
+
+function clearMessageFilters() {
+  el("message-filter-state").value = "";
+  el("message-filter-machine").value = "";
+  el("message-filter-session").value = "";
+  el("message-filter-q").value = "";
+  applyMessageFilters();
 }
 
 async function refreshMessages() {
@@ -1216,6 +1406,20 @@ async function boot() {
   el("message-send-form").addEventListener("submit", (event) => {
     handleSendOperatorMessage(event).catch((error) => console.error(error));
   });
+  el("message-filter-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    applyMessageFilters();
+  });
+  for (const id of [
+    "message-filter-state",
+    "message-filter-machine",
+    "message-filter-session",
+    "message-filter-q",
+  ]) {
+    el(id).addEventListener("input", applyMessageFilters);
+    el(id).addEventListener("change", applyMessageFilters);
+  }
+  el("message-filter-clear").addEventListener("click", clearMessageFilters);
   el("session-detail-message").addEventListener(
     "click",
     prefillMessageTarget

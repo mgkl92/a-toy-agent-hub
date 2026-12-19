@@ -55,9 +55,13 @@ Implemented and exercised by the black-box test suite:
   expose a rotatable attach code, checkpoints can be exported from the
   selected task/session and imported onto a chosen machine, and agent
   messages show sender/target sessions with queued/delivered/consumed state
-  and delivery/consumption timestamps, and the Agent messages form sends an
-  operator message directly through `POST /api/messages` (a selected
+  and delivery/consumption timestamps plus client-side state, machine/session
+  and keyword filters that survive refreshes, and the Agent messages form
+  sends an operator message directly through `POST /api/messages` (a selected
   session's Message button prefills the target machine/session fields).
+  Alerts offer `View session` and `View task` navigation, while session detail
+  and task cards list related alerts that highlight and scroll to the matching
+  entry in the alerts list.
 - SQLite (vendored 3.55.0 amalgamation) in WAL mode with the full v1 schema,
   an FTS5 event index, one database worker thread behind a bounded queue,
   read-only snapshot connections and transactional startup migrations.
@@ -417,13 +421,20 @@ all disables the feature), `-h` / `--help`. With both TLS options the same liste
 WSS; without them it serves plain HTTP/WS for local development.
 
 The WebUI Activity panel accepts free-text search and machine/session/task
-filters backed by the hub's FTS index, lists alerts from
-`GET /api/alerts` (active first, then resolved history) with type, target,
-message, trigger count and details, lists agent messages from
-`GET /api/messages`, and sends operator messages through a form that posts
-`POST /api/messages`; selecting a session offers a Message button that
-prefills the target machine/session fields. Live alert and message changes
-arrive over `/ws/ui` as `alert` and `agent_message` notifications. The Machines panel can revoke a
+filters backed by the hub's FTS index and lists alerts from `GET /api/alerts`
+(active first, then resolved history) with type, target, message, trigger
+count and details. Alerts with a machine/session target offer `View session`
+(selecting the session and scrolling the detail panel into view) and alerts
+with a task offer `View task` (highlighting and scrolling to the task card).
+Session detail and task cards show related alerts, each with a button that
+highlights and scrolls to the alert in the alerts list. Agent messages from
+`GET /api/messages` show sender/target sessions, state and timestamps and can
+be filtered client-side by state, machine/session (matching sender or target)
+and keyword; filters persist across snapshot refreshes and live
+`agent_message` deltas. The Agent messages form sends operator messages
+through `POST /api/messages`, and selecting a session offers a Message button
+that prefills the target machine/session fields. Live alert and message
+changes arrive over `/ws/ui` as `alert` and `agent_message` notifications. The Machines panel can revoke a
 worker token; the Tasks panel can create and cancel tasks, open and refresh
 pull requests (showing PR number, state, URL link and merge time), and export
 checkpoints; the Leases panel can revoke active leases; the Gates panel shows

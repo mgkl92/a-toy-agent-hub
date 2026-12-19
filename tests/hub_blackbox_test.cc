@@ -1544,7 +1544,14 @@ TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
   EXPECT_NE(response.body.find("attach-code-panel"), std::string::npos);
   EXPECT_NE(response.body.find("message-send-form"), std::string::npos);
   EXPECT_NE(response.body.find("message-target-machine"), std::string::npos);
+  EXPECT_NE(response.body.find("message-filter-form"), std::string::npos);
+  EXPECT_NE(response.body.find("message-filter-state"), std::string::npos);
+  EXPECT_NE(response.body.find("message-filter-machine"), std::string::npos);
+  EXPECT_NE(response.body.find("message-filter-session"), std::string::npos);
+  EXPECT_NE(response.body.find("message-filter-q"), std::string::npos);
+  EXPECT_NE(response.body.find("message-filter-clear"), std::string::npos);
   EXPECT_NE(response.body.find("session-detail-message"), std::string::npos);
+  EXPECT_NE(response.body.find("session-detail-alerts"), std::string::npos);
 
   ASSERT_TRUE(HttpRequest(port_, "GET", "/app.js", "", {}, &response));
   EXPECT_EQ(response.status, 200u);
@@ -1560,9 +1567,28 @@ TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
   EXPECT_NE(response.body.find("handleSendOperatorMessage"),
             std::string::npos);
   EXPECT_NE(response.body.find("/api/messages"), std::string::npos);
+  EXPECT_NE(response.body.find("matchesMessageFilters"),
+            std::string::npos);
+  EXPECT_NE(response.body.find("applyMessageFilters"),
+            std::string::npos);
+  EXPECT_NE(response.body.find("clearMessageFilters"),
+            std::string::npos);
+  EXPECT_NE(response.body.find("No agent messages match the current filters."),
+            std::string::npos);
+  EXPECT_NE(response.body.find("renderSessionDetailAlerts"),
+            std::string::npos);
+  EXPECT_NE(response.body.find("appendRelatedAlertButtons"),
+            std::string::npos);
+  EXPECT_NE(response.body.find("locateAlert"), std::string::npos);
+  EXPECT_NE(response.body.find("focusTask"), std::string::npos);
+  EXPECT_NE(response.body.find("View session"), std::string::npos);
+  EXPECT_NE(response.body.find("View task"), std::string::npos);
 
   ASSERT_TRUE(HttpRequest(port_, "GET", "/app.css", "", {}, &response));
   EXPECT_EQ(response.status, 200u);
+  EXPECT_NE(response.body.find("highlighted-alert"), std::string::npos);
+  EXPECT_NE(response.body.find("highlighted-task"), std::string::npos);
+  EXPECT_NE(response.body.find("related-alerts"), std::string::npos);
 
   ASSERT_TRUE(HttpRequest(port_, "GET", "/api/machines", "", {}, &response));
   EXPECT_EQ(response.status, 401u);
