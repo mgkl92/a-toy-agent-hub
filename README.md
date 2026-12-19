@@ -141,6 +141,21 @@ Implemented and exercised by the black-box test suite:
   `git_push_rejected` events under synthetic machine `hub-git` and session
   `git:<repo>`, including parsed `machine_id` and `task_id` when the branch
   matches the convention. Existing unmanaged hooks are never overwritten.
+- Self-hosted forge integration (Gitea/Forgejo API subset): configure
+  `--forge-url URL`, `--forge-token TOKEN` and repeatable `--forge-repo
+  NAME=OWNER/REPO` together to enable pull requests for task branches. The
+  URL must be an origin (`http://` only for loopback hosts, `https://`
+  otherwise), and the token is sent only as an authorization header, never
+  logged or placed in URLs. `POST /api/tasks/{id}/pull-request` (optional
+  JSON `title` and `body`) creates one pull request from the task branch to
+  its base ref and stores the returned number, URL, title, branches and
+  `state` in the task's `pull_request` snapshot; duplicate, pending-branch,
+  unmapped-repo and forge failures return stable JSON errors. `POST
+  /api/tasks/{id}/pull-request/refresh` syncs `open`/`closed`/`merged` state
+  and records `merged_at_ms` on first observation. Task JSON always includes
+  `pull_request` (`null` until created), and changes emit WebUI `task`
+  notifications. The hub never merges or closes pull requests; merging stays
+  a manual forge action.
 - Hub-derived alerts persisted in the ledger and exposed at `GET /api/alerts`
   (active first, then resolved history, `limit` default 200 / max 500):
   `session_stuck` (active session idle past `--session-stuck-ms`, default
@@ -377,7 +392,9 @@ ledger events older than N milliseconds, default 604800000 (7 days), range
 0..31536000000, 0 disables), `--git-repo NAME=PATH` (bare
 repository whose managed `pre-receive` hook enforces push policy; repeatable),
 `--protected-branch NAME` (repeatable, defaults to `main` and `master`),
-`-h` / `--help`. With both TLS options the same listener serves HTTPS and
+`--forge-url URL`, `--forge-token TOKEN` and repeatable `--forge-repo
+NAME=OWNER/REPO` (forge pull requests; all three required together, omitting
+all disables the feature), `-h` / `--help`. With both TLS options the same listener serves HTTPS and
 WSS; without them it serves plain HTTP/WS for local development.
 
 The WebUI Activity panel accepts free-text search and machine/session/task
@@ -386,8 +403,10 @@ filters backed by the hub's FTS index, lists alerts from
 message, trigger count and details, and lists agent messages from
 `GET /api/messages`; live alert and message changes arrive over `/ws/ui` as
 `alert` and `agent_message` notifications. The Machines panel can revoke a
-worker token; the Tasks panel can create and cancel tasks; the Leases panel
-can revoke active leases; the Gates panel shows the proposed operation JSON
+worker token; the Tasks panel can create and cancel tasks, open and refresh
+pull requests (showing PR number, state, URL link and merge time), and export
+checkpoints; the Leases panel can revoke active leases; the Gates panel shows
+the proposed operation JSON
 with approve/deny controls. `GET /api/events` accepts `limit`, `machine_id`,
 `session_id`, `task_id` and `q`. Revocation persists across restarts and
 blocks reconnection with the same token; re-provisioning the machine with a
@@ -586,8 +605,8 @@ polls without re-injecting, and inbox failures never block the agent loop.
 - `src/protocol/` – shared protocol constants, JSON message parsing and
   frame builders.
 - `src/hub/` – hub executable, HTTP/WebSocket server, SQLite wrapper, ledger
-  store, managed git hooks/audit ingestion and the embedded WebUI assets
-  (`src/hub/web/`).
+  store, forge pull-request client, managed git hooks/audit ingestion and the
+  embedded WebUI assets (`src/hub/web/`).
 - `src/worker/` – worker executable, outbound WebSocket client, heartbeat and
   reconnect manager, durable event spool, loopback ingestion endpoint, task
   execution loop, process executor, git worktree manager and gate policy.

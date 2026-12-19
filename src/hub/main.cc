@@ -25,6 +25,7 @@
 #include "common/strings.h"
 #include "common/version.h"
 #include "hub/config.h"
+#include "hub/forge_client.h"
 #include "hub/git_hooks.h"
 #include "hub/http_server.h"
 #include "hub/store.h"
@@ -64,6 +65,12 @@ constexpr char kUsage[] =
     "repeatable\n"
     "  --protected-branch NAME  Branch protected from pushes; repeatable "
     "(default: main, master)\n"
+    "  --forge-url URL          Gitea/Forgejo origin, e.g. https://forge.example "
+    "(requires --forge-token and --forge-repo)\n"
+    "  --forge-token TOKEN      Token for forge pull request API (required with "
+    "--forge-url)\n"
+    "  --forge-repo NAME=OWNER/REPO  Map a hub repo to a forge repository; "
+    "repeatable\n"
     "  -h, --help               Show this help\n";
 
 bool IsValidRepoName(std::string_view value) {
@@ -239,6 +246,21 @@ bool ParseArgs(int argc, char** argv, HubConfig* config, bool* help,
         return false;
       }
       config->protected_branches.emplace_back(value);
+    } else if (argument == "--forge-url") {
+      config->forge.url = std::string(value);
+    } else if (argument == "--forge-token") {
+      config->forge.token = std::string(value);
+    } else if (argument == "--forge-repo") {
+      const std::size_t equals = value.find('=');
+      if (equals == std::string_view::npos || equals == 0 ||
+          equals + 1 >= value.size()) {
+        *error = "--forge-repo expects NAME=OWNER/REPO";
+        return false;
+      }
+      ForgeRepoConfig repo;
+      repo.name = std::string(value.substr(0, equals));
+      repo.owner_repo = std::string(value.substr(equals + 1));
+      config->forge.repos.push_back(std::move(repo));
     } else {
       *error = "unknown option: " + std::string(argument);
       return false;
@@ -254,6 +276,11 @@ bool ParseArgs(int argc, char** argv, HubConfig* config, bool* help,
   }
   if (config->tls_cert_path.empty() != config->tls_key_path.empty()) {
     *error = "--tls-cert and --tls-key must be provided together";
+    return false;
+  }
+  std::string forge_error;
+  if (!ValidateForgeConfig(config->forge, &forge_error)) {
+    *error = forge_error;
     return false;
   }
   config->operator_token_hash = common::Sha256Digest::Compute(operator_token);

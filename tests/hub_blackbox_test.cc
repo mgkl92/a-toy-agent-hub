@@ -10,6 +10,8 @@
 #include <fstream>
 #include <functional>
 #include <initializer_list>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -18,7 +20,14 @@
 #include <utility>
 #include <vector>
 
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/socket_base.hpp>
+#include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
 #include <boost/json.hpp>
+#include <boost/system/error_code.hpp>
 
 #include "common/crypto.h"
 #include "common/version.h"
@@ -39,6 +48,13 @@ using agent_hub::tests::WaitForTlsHealth;
 using agent_hub::tests::WriteTestTlsFiles;
 using agent_hub::tests::WsClient;
 namespace protocol = agent_hub::protocol;
+namespace asio = boost::asio;
+namespace beast = boost::beast;
+namespace http = beast::http;
+namespace json = boost::json;
+using ErrorCode = boost::system::error_code;
+using TcpSocket = asio::ip::tcp::socket;
+using TcpAcceptor = asio::ip::tcp::acceptor;
 
 constexpr char kOperatorToken[] = "test-operator-token";
 constexpr char kWorkerTokenA[] = "worker-token-a";
@@ -526,6 +542,236 @@ const boost::json::object* EventPayload(const boost::json::object& event) {
   return &payload->as_object();
 }
 
+class MockForgeServer {
+ public:
+  struct RequestRecord {
+    std::string method;
+    std::string target;
+    std::string authorization;
+    std::string body;
+  };
+
+  MockForgeServer() = default;
+  ~MockForgeServer() { Stop(); }
+  MockForgeServer(const MockForgeServer&) = delete;
+  MockForgeServer& operator=(const MockForgeServer&) = delete;
+
+  bool Start() {
+    ErrorCode ec;
+    const auto address = asio::ip::make_address("127.0.0.1", ec);
+    if (ec) {
+      return false;
+    }
+    const asio::ip::tcp::endpoint endpoint(address, 0);
+    acceptor_ = std::make_unique<TcpAcceptor>(io_);
+    acceptor_->open(endpoint.protocol(), ec);
+    if (ec) {
+      return false;
+    }
+    acceptor_->set_option(asio::socket_base::reuse_address(true), ec);
+    if (ec) {
+      return false;
+    }
+    acceptor_->bind(endpoint, ec);
+    if (ec) {
+      return false;
+    }
+    acceptor_->listen(asio::socket_base::max_listen_connections, ec);
+    if (ec) {
+      return false;
+    }
+    port_ = acceptor_->local_endpoint(ec).port();
+    if (ec || port_ == 0) {
+      return false;
+    }
+    DoAccept();
+    thread_ = std::thread([this]() { io_.run(); });
+    return true;
+  }
+
+  void Stop() {
+    if (stopped_) {
+      return;
+    }
+    stopped_ = true;
+    io_.stop();
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+    if (acceptor_) {
+      ErrorCode ec;
+      acceptor_->close(ec);
+      acceptor_.reset();
+    }
+  }
+
+  std::uint16_t port() const { return port_; }
+
+  void SetPullState(std::string state, bool merged) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pull_state_ = std::move(state);
+    merged_ = merged;
+  }
+
+  void SetCreateStatus(int status) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    create_status_ = status;
+  }
+
+  void SetGetStatus(int status) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    get_status_ = status;
+  }
+
+  std::vector<RequestRecord> Requests() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return requests_;
+  }
+
+ private:
+  void DoAccept() {
+    auto socket = std::make_shared<TcpSocket>(io_);
+    acceptor_->async_accept(*socket, [this, socket](ErrorCode ec) {
+      if (ec) {
+        return;
+      }
+      auto buffer = std::make_shared<beast::flat_buffer>();
+      auto request =
+          std::make_shared<http::request<http::string_body>>();
+      http::async_read(
+          *socket, *buffer, *request,
+          [this, socket, buffer, request](ErrorCode read_ec,
+                                          std::size_t bytes) {
+            (void)bytes;
+            if (read_ec) {
+              return;
+            }
+            auto response = std::make_shared<http::response<http::string_body>>(
+                Handle(*request));
+            http::async_write(
+                *socket, *response,
+                [socket, response](ErrorCode write_ec, std::size_t written) {
+                  (void)write_ec;
+                  (void)written;
+                  ErrorCode close_ec;
+                  socket->shutdown(TcpSocket::shutdown_both, close_ec);
+                  socket->close(close_ec);
+                });
+          });
+      DoAccept();
+    });
+  }
+
+  http::response<http::string_body> MakeMockResponse(
+      int status, const json::object& body,
+      const http::request<http::string_body>& request) {
+    http::response<http::string_body> response{
+        static_cast<http::status>(status), request.version()};
+    response.set(http::field::content_type, "application/json");
+    response.body() = json::serialize(body);
+    response.keep_alive(false);
+    response.prepare_payload();
+    return response;
+  }
+
+  http::response<http::string_body> MakeMockError(
+      int status, std::string message,
+      const http::request<http::string_body>& request) {
+    json::object body;
+    body["message"] = std::move(message);
+    return MakeMockResponse(status, body, request);
+  }
+
+  http::response<http::string_body> Handle(
+      const http::request<http::string_body>& request) {
+    RequestRecord record;
+    record.method = std::string(request.method_string());
+    record.target = std::string(request.target());
+    const auto auth_it = request.find(http::field::authorization);
+    if (auth_it != request.end()) {
+      record.authorization = std::string(auth_it->value());
+    }
+    record.body = request.body();
+    std::lock_guard<std::mutex> lock(mutex_);
+    requests_.push_back(record);
+    if (record.authorization != "token forge-secret-token") {
+      return MakeMockError(401, "unauthorized", request);
+    }
+    if (record.method == "POST" &&
+        record.target == "/api/v1/repos/owner/demo/pulls") {
+      if (create_status_ != 0) {
+        return MakeMockError(create_status_, "scripted forge error", request);
+      }
+      ErrorCode ec;
+      json::value parsed = json::parse(record.body, ec);
+      if (ec || !parsed.is_object()) {
+        return MakeMockError(400, "invalid json", request);
+      }
+      const json::object& object = parsed.as_object();
+      const json::value* title = object.if_contains("title");
+      const json::value* body = object.if_contains("body");
+      const json::value* head = object.if_contains("head");
+      const json::value* base = object.if_contains("base");
+      if (title == nullptr || !title->is_string() || body == nullptr ||
+          !body->is_string() || head == nullptr || !head->is_string() ||
+          base == nullptr || !base->is_string()) {
+        return MakeMockError(400, "invalid pull request fields", request);
+      }
+      last_title_ = std::string(title->as_string());
+      last_head_ = std::string(head->as_string());
+      last_base_ = std::string(base->as_string());
+      json::object response;
+      response["number"] = 17;
+      response["html_url"] = "https://forge.example/owner/demo/pulls/17";
+      response["state"] = "open";
+      response["merged"] = false;
+      response["title"] = last_title_;
+      json::object head_object;
+      head_object["ref"] = last_head_;
+      response["head"] = std::move(head_object);
+      json::object base_object;
+      base_object["ref"] = last_base_;
+      response["base"] = std::move(base_object);
+      return MakeMockResponse(201, response, request);
+    }
+    if (record.method == "GET" &&
+        record.target == "/api/v1/repos/owner/demo/pulls/17") {
+      if (get_status_ != 0) {
+        return MakeMockError(get_status_, "scripted forge error", request);
+      }
+      json::object response;
+      response["number"] = 17;
+      response["html_url"] = "https://forge.example/owner/demo/pulls/17";
+      response["state"] = pull_state_;
+      response["merged"] = merged_;
+      response["title"] = last_title_.empty() ? "Forge task" : last_title_;
+      json::object head_object;
+      head_object["ref"] = last_head_.empty() ? "head" : last_head_;
+      response["head"] = std::move(head_object);
+      json::object base_object;
+      base_object["ref"] = last_base_.empty() ? "main" : last_base_;
+      response["base"] = std::move(base_object);
+      return MakeMockResponse(200, response, request);
+    }
+    return MakeMockError(404, "not found", request);
+  }
+
+  asio::io_context io_;
+  std::unique_ptr<TcpAcceptor> acceptor_;
+  std::thread thread_;
+  std::uint16_t port_ = 0;
+  bool stopped_ = false;
+  mutable std::mutex mutex_;
+  std::vector<RequestRecord> requests_;
+  std::string pull_state_ = "open";
+  bool merged_ = false;
+  int create_status_ = 0;
+  int get_status_ = 0;
+  std::string last_title_;
+  std::string last_head_;
+  std::string last_base_;
+};
+
 class HubBlackBoxTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -990,6 +1236,26 @@ class HubBlackBoxTest : public ::testing::Test {
     }
     *out = std::move(parsed).TakeValue();
     return true;
+  }
+
+  bool GetTaskJson(const std::string& cookie, std::int64_t task_id,
+                   boost::json::object* out) {
+    boost::json::value value;
+    if (!GetApiJson(cookie, "/api/tasks", &value) || !value.is_array()) {
+      return false;
+    }
+    for (const boost::json::value& item : value.get_array()) {
+      if (!item.is_object()) {
+        continue;
+      }
+      const boost::json::object& object = item.as_object();
+      const boost::json::value* id = object.if_contains("id");
+      if (id != nullptr && id->is_int64() && id->get_int64() == task_id) {
+        *out = object;
+        return true;
+      }
+    }
+    return false;
   }
 
   bool GetAlerts(const std::string& cookie,
@@ -4349,6 +4615,378 @@ TEST_F(HubBlackBoxTest, TlsBrowserWebSocketReceivesNotification) {
   EXPECT_EQ(StringField(notification, "machine_id"), "machine-a");
 }
 
+TEST_F(HubBlackBoxTest, ForgePullRequestLifecycleAndErrors) {
+  HttpResponse response;
+  const std::string disabled_cookie = LoginCookie();
+  ASSERT_FALSE(disabled_cookie.empty());
+  ASSERT_TRUE(PostApi(disabled_cookie, "/api/tasks/1/pull-request", "",
+                      &response));
+  EXPECT_EQ(response.status, 409u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "forge_not_configured");
+  ASSERT_TRUE(PostApi(
+      disabled_cookie, "/api/tasks/1/pull-request/refresh", "", &response));
+  EXPECT_EQ(response.status, 409u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "forge_not_configured");
+
+  MockForgeServer forge;
+  ASSERT_TRUE(forge.Start());
+  process_.Stop(false);
+  ResetHubStorage();
+  port_ = PickFreePort();
+  ASSERT_NE(port_, 0);
+  std::string error;
+  ASSERT_TRUE(StartHub(
+      port_, &error, kWorkerTokenA,
+      {"--forge-url", "http://127.0.0.1:" + std::to_string(forge.port()),
+       "--forge-token", "forge-secret-token", "--forge-repo",
+       "demo=owner/demo"}))
+      << error;
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+
+  WsClient worker;
+  ASSERT_TRUE(
+      ConnectAndRegisterWorker(&worker, kWorkerTokenA, "machine-a"));
+  std::int64_t task_id = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Forge task", "demo", {"os:linux"},
+                         {"src/**"}, &task_id));
+  ASSERT_TRUE(ClaimAndStart(&worker, task_id, "forge-session-1"));
+  std::int64_t retry_task_id = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Retry forge task", "demo",
+                         {"os:linux"}, {"src/**"}, &retry_task_id));
+  ASSERT_TRUE(
+      ClaimAndStart(&worker, retry_task_id, "forge-session-2"));
+  std::int64_t pending_task_id = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Pending forge task", "demo",
+                         {"os:linux"}, {"src/**"}, &pending_task_id));
+  std::int64_t unmapped_task_id = 0;
+  ASSERT_TRUE(CreateTask(cookie, "Unmapped forge task", "other",
+                         {"os:linux"}, {"src/**"}, &unmapped_task_id));
+
+  boost::json::object task_json;
+  ASSERT_TRUE(GetTaskJson(cookie, task_id, &task_json));
+  const boost::json::value* initial_pr = task_json.if_contains("pull_request");
+  ASSERT_NE(initial_pr, nullptr);
+  EXPECT_TRUE(initial_pr->is_null());
+
+  const std::string expected_branch =
+      "agent/machine-a-" + std::to_string(task_id);
+  const std::string expected_retry_branch =
+      "agent/machine-a-" + std::to_string(retry_task_id);
+  WsClient ui;
+  ASSERT_TRUE(ConnectUi(&ui, cookie));
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(task_id) +
+                          "/pull-request",
+                      "{\"title\":\"Forge PR\",\"body\":\"Custom body\"}",
+                      &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  EXPECT_EQ(response.body.find("forge-secret-token"), std::string::npos);
+  {
+    const boost::json::object body = ParseObject(response.body);
+    EXPECT_TRUE(BoolField(body, "ok"));
+    const boost::json::object pull = ObjectField(body, "pull_request");
+    EXPECT_EQ(IntField(pull, "number"), 17);
+    EXPECT_EQ(StringField(pull, "url"),
+              "https://forge.example/owner/demo/pulls/17");
+    EXPECT_EQ(StringField(pull, "state"), "open");
+    EXPECT_EQ(StringField(pull, "title"), "Forge PR");
+    EXPECT_EQ(StringField(pull, "head_branch"), expected_branch);
+    EXPECT_EQ(StringField(pull, "base_branch"), "main");
+    EXPECT_GT(IntField(pull, "created_at_ms"), 0);
+    EXPECT_GT(IntField(pull, "updated_at_ms"), 0);
+    const boost::json::value* merged = pull.if_contains("merged_at_ms");
+    ASSERT_NE(merged, nullptr);
+    EXPECT_TRUE(merged->is_null());
+    const boost::json::object task_object = ObjectField(body, "task");
+    const boost::json::object task_pull =
+        ObjectField(task_object, "pull_request");
+    EXPECT_EQ(IntField(task_pull, "number"), 17);
+  }
+  boost::json::object notification;
+  ASSERT_TRUE(RecvNotificationOfType(&ui, "task", &notification));
+  EXPECT_EQ(IntField(notification, "task_id"), task_id);
+
+  const std::vector<MockForgeServer::RequestRecord> create_requests =
+      forge.Requests();
+  ASSERT_EQ(create_requests.size(), 1u);
+  EXPECT_EQ(create_requests[0].method, "POST");
+  EXPECT_EQ(create_requests[0].target,
+            "/api/v1/repos/owner/demo/pulls");
+  EXPECT_EQ(create_requests[0].authorization, "token forge-secret-token");
+  {
+    const boost::json::object create_body =
+        ParseObject(create_requests[0].body);
+    EXPECT_EQ(StringField(create_body, "title"), "Forge PR");
+    EXPECT_EQ(StringField(create_body, "body"), "Custom body");
+    EXPECT_EQ(StringField(create_body, "head"), expected_branch);
+    EXPECT_EQ(StringField(create_body, "base"), "main");
+  }
+  EXPECT_EQ(ReadFileOrEmpty(log_path_).find("forge-secret-token"),
+            std::string::npos);
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(task_id) +
+                          "/pull-request",
+                      "", &response));
+  EXPECT_EQ(response.status, 409u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "pull_request_exists");
+  EXPECT_EQ(forge.Requests().size(), 1u);
+
+  ASSERT_TRUE(GetTaskJson(cookie, task_id, &task_json));
+  {
+    const boost::json::object task_pull =
+        ObjectField(task_json, "pull_request");
+    EXPECT_EQ(StringField(task_pull, "state"), "open");
+    EXPECT_EQ(IntField(task_pull, "number"), 17);
+  }
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(task_id) +
+                          "/pull-request/refresh",
+                      "", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  {
+    const boost::json::object pull =
+        ObjectField(ParseObject(response.body), "pull_request");
+    EXPECT_EQ(StringField(pull, "state"), "open");
+  }
+  ASSERT_EQ(forge.Requests().size(), 2u);
+  EXPECT_EQ(forge.Requests()[1].method, "GET");
+  EXPECT_EQ(forge.Requests()[1].target,
+            "/api/v1/repos/owner/demo/pulls/17");
+  EXPECT_EQ(forge.Requests()[1].authorization, "token forge-secret-token");
+
+  forge.SetPullState("closed", false);
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(task_id) +
+                          "/pull-request/refresh",
+                      "", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  {
+    const boost::json::object pull =
+        ObjectField(ParseObject(response.body), "pull_request");
+    EXPECT_EQ(StringField(pull, "state"), "closed");
+    const boost::json::value* merged = pull.if_contains("merged_at_ms");
+    ASSERT_NE(merged, nullptr);
+    EXPECT_TRUE(merged->is_null());
+  }
+  ASSERT_TRUE(RecvNotificationOfType(&ui, "task", &notification));
+  EXPECT_EQ(IntField(notification, "task_id"), task_id);
+
+  forge.SetPullState("merged", true);
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(task_id) +
+                          "/pull-request/refresh",
+                      "", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  std::int64_t merged_at_ms = 0;
+  {
+    const boost::json::object pull =
+        ObjectField(ParseObject(response.body), "pull_request");
+    EXPECT_EQ(StringField(pull, "state"), "merged");
+    merged_at_ms = IntField(pull, "merged_at_ms");
+    EXPECT_GT(merged_at_ms, 0);
+  }
+  ASSERT_TRUE(RecvNotificationOfType(&ui, "task", &notification));
+  EXPECT_EQ(IntField(notification, "task_id"), task_id);
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(task_id) +
+                          "/pull-request/refresh",
+                      "", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  {
+    const boost::json::object pull =
+        ObjectField(ParseObject(response.body), "pull_request");
+    EXPECT_EQ(IntField(pull, "merged_at_ms"), merged_at_ms);
+  }
+
+  forge.SetGetStatus(503);
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(task_id) +
+                          "/pull-request/refresh",
+                      "", &response));
+  EXPECT_EQ(response.status, 502u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "forge_unavailable");
+  forge.SetGetStatus(404);
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(task_id) +
+                          "/pull-request/refresh",
+                      "", &response));
+  EXPECT_EQ(response.status, 404u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"), "not_found");
+  forge.SetGetStatus(0);
+  ASSERT_TRUE(GetTaskJson(cookie, task_id, &task_json));
+  {
+    const boost::json::object task_pull =
+        ObjectField(task_json, "pull_request");
+    EXPECT_EQ(StringField(task_pull, "state"), "merged");
+    EXPECT_EQ(IntField(task_pull, "merged_at_ms"), merged_at_ms);
+  }
+
+  forge.SetCreateStatus(401);
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(retry_task_id) +
+                          "/pull-request",
+                      "", &response));
+  EXPECT_EQ(response.status, 502u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "forge_unauthorized");
+  forge.SetCreateStatus(422);
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(retry_task_id) +
+                          "/pull-request",
+                      "", &response));
+  EXPECT_EQ(response.status, 409u);
+  {
+    const boost::json::object error_body = ParseObject(response.body);
+    EXPECT_EQ(StringField(error_body, "error"), "forge_rejected");
+    EXPECT_EQ(StringField(error_body, "message"), "scripted forge error");
+  }
+  ASSERT_TRUE(GetTaskJson(cookie, retry_task_id, &task_json));
+  EXPECT_TRUE(task_json.if_contains("pull_request")->is_null());
+  forge.SetCreateStatus(0);
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(retry_task_id) +
+                          "/pull-request",
+                      "{\"title\":\"Retry PR\"}", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  {
+    const boost::json::object pull =
+        ObjectField(ParseObject(response.body), "pull_request");
+    EXPECT_EQ(StringField(pull, "state"), "open");
+    EXPECT_EQ(StringField(pull, "title"), "Retry PR");
+    EXPECT_EQ(StringField(pull, "head_branch"), expected_retry_branch);
+    EXPECT_EQ(StringField(pull, "base_branch"), "main");
+    const std::string stored_body =
+        StringField(ParseObject(forge.Requests().back().body), "body");
+    EXPECT_NE(stored_body.find("Task #" + std::to_string(retry_task_id)),
+              std::string::npos);
+  }
+
+  const std::string invalid_path =
+      "/api/tasks/" + std::to_string(retry_task_id) + "/pull-request";
+  ASSERT_TRUE(PostApi(cookie, invalid_path, "{bad json", &response));
+  EXPECT_EQ(response.status, 400u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_json");
+  ASSERT_TRUE(
+      PostApi(cookie, invalid_path, "{\"title\":123}", &response));
+  EXPECT_EQ(response.status, 400u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_request");
+  ASSERT_TRUE(PostApi(cookie, invalid_path, "{\"title\":\"\"}", &response));
+  EXPECT_EQ(response.status, 400u);
+  ASSERT_TRUE(PostApi(cookie, invalid_path, "{\"body\":5}", &response));
+  EXPECT_EQ(response.status, 400u);
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(unmapped_task_id) +
+                          "/pull-request",
+                      "", &response));
+  EXPECT_EQ(response.status, 409u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "forge_not_configured");
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(pending_task_id) +
+                          "/pull-request",
+                      "", &response));
+  EXPECT_EQ(response.status, 409u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_state");
+  ASSERT_TRUE(PostApi(cookie, "/api/tasks/999999/pull-request", "",
+                      &response));
+  EXPECT_EQ(response.status, 404u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"), "not_found");
+  ASSERT_TRUE(PostApi(cookie, "/api/tasks/999999/pull-request/refresh", "",
+                      &response));
+  EXPECT_EQ(response.status, 404u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"), "not_found");
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/tasks/" + std::to_string(pending_task_id) +
+                          "/pull-request/refresh",
+                      "", &response));
+  EXPECT_EQ(response.status, 404u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"), "not_found");
+
+  for (const MockForgeServer::RequestRecord& request : forge.Requests()) {
+    EXPECT_EQ(request.authorization, "token forge-secret-token");
+    EXPECT_EQ(request.target.find("forge-secret-token"), std::string::npos);
+    EXPECT_EQ(request.body.find("forge-secret-token"), std::string::npos);
+  }
+}
+
+TEST(HubProcessTest, RejectsInvalidForgeConfiguration) {
+  ASSERT_FALSE(agent_hub::tests::g_hub_bin.empty())
+      << "pass --hub-bin=PATH (done by CTest)";
+  const std::string temp_dir = CreateTempDir();
+  ASSERT_FALSE(temp_dir.empty());
+  struct Case {
+    std::vector<std::string> extra;
+    std::string expected;
+  };
+  const std::vector<Case> cases = {
+      {{"--forge-url", "http://example.com:3000", "--forge-token",
+        "secret", "--forge-repo", "demo=owner/demo"},
+       "http is only allowed for loopback"},
+      {{"--forge-url", "ftp://127.0.0.1:3000", "--forge-token", "secret",
+        "--forge-repo", "demo=owner/demo"},
+       "URL scheme must be http or https"},
+      {{"--forge-url", "http://127.0.0.1:3000", "--forge-token", "secret"},
+       "required together"},
+      {{"--forge-url", "http://127.0.0.1:3000", "--forge-repo",
+        "demo=owner/demo"},
+       "required together"},
+      {{"--forge-url", "http://127.0.0.1:3000", "--forge-token", "secret",
+        "--forge-repo", "demo=owner"},
+       "invalid --forge-repo owner/repo"},
+      {{"--forge-url", "http://127.0.0.1:3000", "--forge-token", "secret",
+        "--forge-repo", "demo=owner/demo", "--forge-repo",
+        "demo=owner/other"},
+       "duplicate forge repo name"},
+      {{"--forge-url", "http://127.0.0.1:3000", "--forge-token",
+        "has space", "--forge-repo", "demo=owner/demo"},
+       "must not contain whitespace"},
+      {{"--forge-url", "http://127.0.0.1:3000", "--forge-token", "secret",
+        "--forge-repo", "missing-equals"},
+       "--forge-repo expects NAME=OWNER/REPO"},
+  };
+  for (std::size_t i = 0; i < cases.size(); ++i) {
+    const std::string log_path =
+        temp_dir + "/forge-invalid-" + std::to_string(i) + ".log";
+    std::vector<std::string> args = {
+        agent_hub::tests::g_hub_bin,
+        "--bind",
+        "127.0.0.1",
+        "--port",
+        std::to_string(PickFreePort()),
+        "--db",
+        temp_dir + "/forge-invalid-" + std::to_string(i) + ".sqlite3",
+        "--operator-token",
+        kOperatorToken,
+        "--worker-token",
+        std::string("machine-a=") + kWorkerTokenA,
+    };
+    args.insert(args.end(), cases[i].extra.begin(), cases[i].extra.end());
+    agent_hub::tests::ChildProcess process;
+    ASSERT_TRUE(process.Start(args, log_path));
+    int exit_code = -1;
+    ASSERT_TRUE(process.WaitForExit(std::chrono::seconds(5), &exit_code))
+        << ReadFileOrEmpty(log_path);
+    EXPECT_EQ(exit_code, 2) << ReadFileOrEmpty(log_path);
+    EXPECT_NE(ReadFileOrEmpty(log_path).find(cases[i].expected),
+              std::string::npos)
+        << ReadFileOrEmpty(log_path);
+  }
+  std::error_code ec;
+  std::filesystem::remove_all(temp_dir, ec);
+}
+
 TEST(HubProcessTest, RequiresTlsCertAndKeyTogether) {
   ASSERT_FALSE(agent_hub::tests::g_hub_bin.empty())
       << "pass --hub-bin=PATH (done by CTest)";
@@ -4462,6 +5100,9 @@ TEST(HubProcessTest, RejectsInvalidLimitsAndShowsHelp) {
     EXPECT_NE(help.find("--heartbeat-lost-ms"), std::string::npos);
     EXPECT_NE(help.find("--token-budget-tokens"), std::string::npos);
     EXPECT_NE(help.find("--event-retention-ms"), std::string::npos);
+    EXPECT_NE(help.find("--forge-url"), std::string::npos);
+    EXPECT_NE(help.find("--forge-token"), std::string::npos);
+    EXPECT_NE(help.find("--forge-repo"), std::string::npos);
   }
 
   struct Case {

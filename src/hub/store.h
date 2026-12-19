@@ -54,6 +54,28 @@ struct GitAuditEventResult {
   AcceptedEvent event;
 };
 
+struct PullRequestRecord {
+  std::int64_t number = 0;
+  std::string url;
+  std::string state;
+  std::string title;
+  std::string head_branch;
+  std::string base_branch;
+  std::int64_t created_at_ms = 0;
+  std::int64_t updated_at_ms = 0;
+  std::optional<std::int64_t> merged_at_ms;
+};
+
+boost::json::object PullRequestToJson(const PullRequestRecord& pull_request);
+
+struct PullRequestStateUpdate {
+  std::string url;
+  std::string state;
+  std::string title;
+  std::string head_branch;
+  std::string base_branch;
+};
+
 struct TaskRecord {
   std::int64_t id = 0;
   std::string title;
@@ -69,6 +91,7 @@ struct TaskRecord {
   std::string owner_session;
   std::int64_t created_at_ms = 0;
   std::int64_t updated_at_ms = 0;
+  std::optional<PullRequestRecord> pull_request;
 };
 
 boost::json::object TaskToJson(const TaskRecord& task);
@@ -256,6 +279,18 @@ class Store {
   // Coordination mutations. All transitions run as single-writer SQLite
   // transactions and report stable error codes on business-rule failures.
   void CreateTaskAsync(NewTask task, ResultCompletion<TaskRecord> complete);
+  void GetTaskAsync(std::int64_t task_id,
+                    ResultCompletion<TaskRecord> complete);
+  // Links a freshly created forge pull request to a task that already has a
+  // branch. A task can only have one associated pull request.
+  void CreatePullRequestAsync(std::int64_t task_id, std::int64_t number,
+                              std::string url, std::string title,
+                              std::string head_branch, std::string base_branch,
+                              ResultCompletion<TaskRecord> complete);
+  // Updates the stored pull request snapshot from forge state.
+  void RefreshPullRequestAsync(std::int64_t task_id,
+                               PullRequestStateUpdate update,
+                               ResultCompletion<TaskRecord> complete);
   void ClaimTaskAsync(std::string machine_id,
                       protocol::TaskClaimRequest request,
                       ResultCompletion<TaskRecord> complete);

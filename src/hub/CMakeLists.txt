@@ -31,6 +31,7 @@ add_custom_target(agent_hub_web_assets
 )
 
 add_executable(agent_hub_hub
+  forge_client.cc
   git_hooks.cc
   main.cc
   http_server.cc

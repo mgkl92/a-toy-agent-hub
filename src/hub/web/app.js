@@ -195,6 +195,27 @@ function appendMeta(parent, text) {
   parent.append(meta);
 }
 
+function appendPullRequest(parent, pr) {
+  const meta = document.createElement("div");
+  meta.className = "card-meta";
+  let text = "PR #" + pr.number + " [" + pr.state + "] ";
+  if (pr.merged_at_ms) {
+    text += "merged " + formatTime(pr.merged_at_ms) + " · ";
+  }
+  meta.append(document.createTextNode(text));
+  if (/^https?:\/\//.test(pr.url || "")) {
+    const link = document.createElement("a");
+    link.href = pr.url;
+    link.textContent = pr.url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    meta.append(link);
+  } else {
+    meta.append(document.createTextNode(pr.url || "-"));
+  }
+  parent.append(meta);
+}
+
 function renderLedgerList(panelId, items, emptyText, buildItem) {
   const panel = el(panelId);
   panel.replaceChildren();
@@ -339,6 +360,22 @@ function renderTasks(tasks) {
     if (task.execution_mode === "attach" && task.state === "pending") {
       addAction(entry, "New attach code", "secondary", async () => {
         await requestAttachCode(task.id);
+      });
+    }
+    if (task.pull_request) {
+      appendPullRequest(entry, task.pull_request);
+      addAction(entry, "Refresh PR", "secondary", async () => {
+        if (await postJson(
+          "/api/tasks/" + task.id + "/pull-request/refresh"
+        )) {
+          await refreshLedgerPanels();
+        }
+      });
+    } else if (task.branch) {
+      addAction(entry, "Create PR", "secondary", async () => {
+        if (await postJson("/api/tasks/" + task.id + "/pull-request")) {
+          await refreshLedgerPanels();
+        }
       });
     }
     if (task.owner_session) {
@@ -634,7 +671,11 @@ function renderSessionDetail() {
   taskInfo.textContent =
     "Task #" + task.id + " " + task.title + " [" + task.state + "]" +
     " · mode " + (task.execution_mode || "launch") +
-    " · branch " + (task.branch || "-");
+    " · branch " + (task.branch || "-") +
+    (task.pull_request
+      ? " · PR #" + task.pull_request.number +
+        " [" + task.pull_request.state + "]"
+      : "");
   controls.append(taskInfo);
   const form = document.createElement("form");
   form.className = "filters session-handoff-form";

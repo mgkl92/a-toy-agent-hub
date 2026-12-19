@@ -30,7 +30,7 @@ namespace {
 
 using ErrorCode = boost::system::error_code;
 
-constexpr int kSchemaVersion = 6;
+constexpr int kSchemaVersion = 7;
 constexpr int kMaxEventSnapshotLimit = 500;
 constexpr int kMaxAlertSnapshotLimit = 500;
 constexpr int kMaxAgentInboxPage = 100;
@@ -114,7 +114,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   owner_machine TEXT NOT NULL DEFAULT '',
   owner_session TEXT NOT NULL DEFAULT '',
   created_at_ms INTEGER NOT NULL,
-  updated_at_ms INTEGER NOT NULL
+  updated_at_ms INTEGER NOT NULL,
+  pull_request_json TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS leases (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -182,7 +183,14 @@ CREATE TABLE IF NOT EXISTS agent_messages (
 );
 CREATE INDEX IF NOT EXISTS agent_messages_target_idx
   ON agent_messages(to_machine_id, state, id);
-PRAGMA user_version = 6;
+PRAGMA user_version = 7;
+COMMIT;
+)SQL";
+
+constexpr char kMigrationV6ToV7Sql[] = R"SQL(
+BEGIN IMMEDIATE;
+ALTER TABLE tasks ADD COLUMN pull_request_json TEXT NOT NULL DEFAULT '';
+PRAGMA user_version = 7;
 COMMIT;
 )SQL";
 
@@ -559,6 +567,79 @@ common::Result<T> RollbackBusinessFailure(sqlite3* db, std::string code,
   return common::Result<T>::Failure(std::move(code), std::move(message));
 }
 
+boost::json::object BuildPullRequestJson(const PullRequestRecord& pull_request) {
+  boost::json::object object;
+  object["number"] = pull_request.number;
+  object["url"] = pull_request.url;
+  object["state"] = pull_request.state;
+  object["title"] = pull_request.title;
+  object["head_branch"] = pull_request.head_branch;
+  object["base_branch"] = pull_request.base_branch;
+  object["created_at_ms"] = pull_request.created_at_ms;
+  object["updated_at_ms"] = pull_request.updated_at_ms;
+  if (pull_request.merged_at_ms.has_value()) {
+    object["merged_at_ms"] = *pull_request.merged_at_ms;
+  } else {
+    object["merged_at_ms"] = nullptr;
+  }
+  return object;
+}
+
+std::string SerializeStoredPullRequest(const PullRequestRecord& pull_request) {
+  return protocol::SerializeJson(
+      boost::json::value(BuildPullRequestJson(pull_request)));
+}
+
+std::optional<PullRequestRecord> ParseStoredPullRequest(
+    std::string_view text) {
+  if (text.empty()) {
+    return std::nullopt;
+  }
+  auto parsed = protocol::ParseJson(text);
+  if (!parsed.ok() || !parsed.value().is_object()) {
+    return std::nullopt;
+  }
+  const boost::json::object& object = parsed.value().as_object();
+  const boost::json::value* number = object.if_contains("number");
+  const boost::json::value* url = object.if_contains("url");
+  const boost::json::value* state = object.if_contains("state");
+  if (number == nullptr || !number->is_int64() ||
+      number->get_int64() < 1 || url == nullptr || !url->is_string() ||
+      state == nullptr || !state->is_string()) {
+    return std::nullopt;
+  }
+  PullRequestRecord pull_request;
+  pull_request.number = number->get_int64();
+  pull_request.url = std::string(url->as_string());
+  pull_request.state = std::string(state->as_string());
+  auto read_string = [&object](const char* key) -> std::string {
+    const boost::json::value* value = object.if_contains(key);
+    if (value == nullptr || !value->is_string()) {
+      return {};
+    }
+    return std::string(value->as_string());
+  };
+  pull_request.title = read_string("title");
+  pull_request.head_branch = read_string("head_branch");
+  pull_request.base_branch = read_string("base_branch");
+  const boost::json::value* created = object.if_contains("created_at_ms");
+  if (created != nullptr && created->is_int64()) {
+    pull_request.created_at_ms = created->get_int64();
+  }
+  const boost::json::value* updated = object.if_contains("updated_at_ms");
+  if (updated != nullptr && updated->is_int64()) {
+    pull_request.updated_at_ms = updated->get_int64();
+  }
+  const boost::json::value* merged = object.if_contains("merged_at_ms");
+  if (merged != nullptr && !merged->is_null()) {
+    if (!merged->is_int64()) {
+      return std::nullopt;
+    }
+    pull_request.merged_at_ms = merged->get_int64();
+  }
+  return pull_request;
+}
+
 TaskRecord ReadTaskRow(SqliteStatement& stmt) {
   TaskRecord task;
   task.id = stmt.ColumnInt64(0);
@@ -575,6 +656,8 @@ TaskRecord ReadTaskRow(SqliteStatement& stmt) {
   task.created_at_ms = stmt.ColumnInt64(11);
   task.updated_at_ms = stmt.ColumnInt64(12);
   task.execution_mode = stmt.ColumnText(13);
+  task.pull_request =
+      ParseStoredPullRequest(stmt.ColumnText(14));
   return task;
 }
 
@@ -933,8 +1016,8 @@ bool LoadTaskById(sqlite3* db, std::int64_t task_id, TaskRecord* task,
       db,
       "SELECT id, title, goal, repo, base_ref, branch, "
       "required_capabilities_json, path_scope_json, state, owner_machine, "
-      "owner_session, created_at_ms, updated_at_ms, execution_mode "
-      "FROM tasks WHERE id = ?;",
+      "owner_session, created_at_ms, updated_at_ms, execution_mode, "
+      "pull_request_json FROM tasks WHERE id = ?;",
       ec);
   if (!stmt) {
     return false;
@@ -961,8 +1044,8 @@ bool LoadLatestTaskForSession(sqlite3* db, std::string_view machine_id,
       db,
       "SELECT id, title, goal, repo, base_ref, branch, "
       "required_capabilities_json, path_scope_json, state, owner_machine, "
-      "owner_session, created_at_ms, updated_at_ms, execution_mode "
-      "FROM tasks "
+      "owner_session, created_at_ms, updated_at_ms, execution_mode, "
+      "pull_request_json FROM tasks "
       "WHERE owner_machine = ? AND owner_session = ? "
       "ORDER BY id DESC LIMIT 1;",
       ec);
@@ -1087,6 +1170,10 @@ bool IsTerminalTaskState(std::string_view state) {
 
 }  // namespace
 
+boost::json::object PullRequestToJson(const PullRequestRecord& pull_request) {
+  return BuildPullRequestJson(pull_request);
+}
+
 boost::json::object TaskToJson(const TaskRecord& task) {
   boost::json::object object;
   object["id"] = task.id;
@@ -1104,6 +1191,11 @@ boost::json::object TaskToJson(const TaskRecord& task) {
   object["owner_session"] = task.owner_session;
   object["created_at_ms"] = task.created_at_ms;
   object["updated_at_ms"] = task.updated_at_ms;
+  if (task.pull_request.has_value()) {
+    object["pull_request"] = PullRequestToJson(*task.pull_request);
+  } else {
+    object["pull_request"] = nullptr;
+  }
   return object;
 }
 
@@ -1300,6 +1392,8 @@ bool Store::Migrate(std::string* error) {
       script = kMigrationV4ToV5Sql;
     } else if (current == 5) {
       script = kMigrationV5ToV6Sql;
+    } else if (current == 6) {
+      script = kMigrationV6ToV7Sql;
     }
     if (script == nullptr || !writer_db_.Exec(script, &exec_error)) {
       if (error != nullptr) {
@@ -2144,8 +2238,8 @@ void Store::SnapshotTasksAsync(SnapshotCompletion complete) {
             db,
             "SELECT id, title, goal, repo, base_ref, branch, "
             "required_capabilities_json, path_scope_json, state, owner_machine, "
-            "owner_session, created_at_ms, updated_at_ms, execution_mode "
-            "FROM tasks ORDER BY id DESC;",
+            "owner_session, created_at_ms, updated_at_ms, execution_mode, "
+            "pull_request_json FROM tasks ORDER BY id DESC;",
             [](SqliteStatement&) {},
             [](SqliteStatement& stmt) -> boost::json::value {
               boost::json::object object;
@@ -2164,6 +2258,14 @@ void Store::SnapshotTasksAsync(SnapshotCompletion complete) {
               object["created_at_ms"] = stmt.ColumnInt64(11);
               object["updated_at_ms"] = stmt.ColumnInt64(12);
               object["execution_mode"] = stmt.ColumnText(13);
+              auto pull_request =
+                  ParseStoredPullRequest(stmt.ColumnText(14));
+              if (pull_request.has_value()) {
+                object["pull_request"] =
+                    PullRequestToJson(*pull_request);
+              } else {
+                object["pull_request"] = nullptr;
+              }
               return boost::json::value(std::move(object));
             });
       },
@@ -3033,6 +3135,185 @@ void Store::CreateTaskAsync(NewTask task,
           return RollbackDbFailure<TaskRecord>(db, ec.message());
         }
         return common::Result<TaskRecord>::Success(std::move(created));
+      },
+      std::move(complete));
+}
+
+void Store::GetTaskAsync(std::int64_t task_id,
+                         ResultCompletion<TaskRecord> complete) {
+  SubmitDb<TaskRecord>(
+      [task_id](sqlite3* db) {
+        ErrorCode ec;
+        TaskRecord task;
+        bool found = false;
+        if (!LoadTaskById(db, task_id, &task, &found, &ec)) {
+          return common::Result<TaskRecord>::Failure(ec.message());
+        }
+        if (!found) {
+          return common::Result<TaskRecord>::Failure("task_not_found",
+                                                     "task not found");
+        }
+        return common::Result<TaskRecord>::Success(std::move(task));
+      },
+      std::move(complete));
+}
+
+void Store::CreatePullRequestAsync(std::int64_t task_id, std::int64_t number,
+                                   std::string url, std::string title,
+                                   std::string head_branch,
+                                   std::string base_branch,
+                                   ResultCompletion<TaskRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<TaskRecord>(
+      [task_id, number, url = std::move(url), title = std::move(title),
+       head_branch = std::move(head_branch),
+       base_branch = std::move(base_branch), now_ms](sqlite3* db) mutable {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<TaskRecord>::Failure(ec.message());
+        }
+        TaskRecord task;
+        bool found = false;
+        if (!LoadTaskById(db, task_id, &task, &found, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<TaskRecord>(
+              db, "task_not_found", "task not found");
+        }
+        if (task.pull_request.has_value()) {
+          return RollbackBusinessFailure<TaskRecord>(
+              db, "pull_request_exists",
+              "task already has a pull request");
+        }
+        if (task.branch.empty()) {
+          return RollbackBusinessFailure<TaskRecord>(
+              db, "invalid_state", "task has no branch yet");
+        }
+        PullRequestRecord pull_request;
+        pull_request.number = number;
+        pull_request.url = url;
+        pull_request.state = "open";
+        pull_request.title = title;
+        pull_request.head_branch = head_branch;
+        pull_request.base_branch = base_branch;
+        pull_request.created_at_ms = now_ms;
+        pull_request.updated_at_ms = now_ms;
+        const std::string stored =
+            SerializeStoredPullRequest(pull_request);
+        SqliteStatement update = PrepareOn(
+            db,
+            "UPDATE tasks SET pull_request_json = ?, updated_at_ms = ? "
+            "WHERE id = ?;",
+            &ec);
+        if (!update) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        update.BindText(1, stored);
+        update.BindInt64(2, now_ms);
+        update.BindInt64(3, task_id);
+        if (!CheckStep(update.Step(), SQLITE_DONE, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        if (sqlite3_changes(db) != 1) {
+          return RollbackDbFailure<TaskRecord>(
+              db, "task update did not affect a row");
+        }
+        TaskRecord updated;
+        if (!LoadTaskById(db, task_id, &updated, &found, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackDbFailure<TaskRecord>(db, "updated task not found");
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        return common::Result<TaskRecord>::Success(std::move(updated));
+      },
+      std::move(complete));
+}
+
+void Store::RefreshPullRequestAsync(std::int64_t task_id,
+                                    PullRequestStateUpdate update,
+                                    ResultCompletion<TaskRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<TaskRecord>(
+      [task_id, update = std::move(update),
+       now_ms](sqlite3* db) mutable {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<TaskRecord>::Failure(ec.message());
+        }
+        TaskRecord task;
+        bool found = false;
+        if (!LoadTaskById(db, task_id, &task, &found, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<TaskRecord>(
+              db, "task_not_found", "task not found");
+        }
+        if (!task.pull_request.has_value()) {
+          return RollbackBusinessFailure<TaskRecord>(
+              db, "pull_request_not_found",
+              "task has no pull request");
+        }
+        if (update.state != "open" && update.state != "closed" &&
+            update.state != "merged") {
+          return RollbackBusinessFailure<TaskRecord>(
+              db, "invalid_state", "invalid pull request state");
+        }
+        PullRequestRecord pull_request = *task.pull_request;
+        if (!update.url.empty()) {
+          pull_request.url = std::move(update.url);
+        }
+        if (!update.title.empty()) {
+          pull_request.title = std::move(update.title);
+        }
+        if (!update.head_branch.empty()) {
+          pull_request.head_branch = std::move(update.head_branch);
+        }
+        if (!update.base_branch.empty()) {
+          pull_request.base_branch = std::move(update.base_branch);
+        }
+        pull_request.state = update.state;
+        if (pull_request.state == "merged" &&
+            !pull_request.merged_at_ms.has_value()) {
+          pull_request.merged_at_ms = now_ms;
+        }
+        pull_request.updated_at_ms = now_ms;
+        const std::string stored =
+            SerializeStoredPullRequest(pull_request);
+        SqliteStatement statement = PrepareOn(
+            db,
+            "UPDATE tasks SET pull_request_json = ?, updated_at_ms = ? "
+            "WHERE id = ?;",
+            &ec);
+        if (!statement) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        statement.BindText(1, stored);
+        statement.BindInt64(2, now_ms);
+        statement.BindInt64(3, task_id);
+        if (!CheckStep(statement.Step(), SQLITE_DONE, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        if (sqlite3_changes(db) != 1) {
+          return RollbackDbFailure<TaskRecord>(
+              db, "task update did not affect a row");
+        }
+        TaskRecord updated;
+        if (!LoadTaskById(db, task_id, &updated, &found, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackDbFailure<TaskRecord>(db, "updated task not found");
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        return common::Result<TaskRecord>::Success(std::move(updated));
       },
       std::move(complete));
 }

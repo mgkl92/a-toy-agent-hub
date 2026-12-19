@@ -52,6 +52,7 @@
 #include "common/time.h"
 #include "common/version.h"
 #include "hub/config.h"
+#include "hub/forge_client.h"
 #include "hub/git_hooks.h"
 #include "hub/store.h"
 #include "index_html.h"
@@ -82,6 +83,9 @@ constexpr std::int64_t kSessionTtlMs = 12LL * 60 * 60 * 1000;
 constexpr std::size_t kMaxOutgoingFrames = 64;
 constexpr int kDefaultEventLimit = 200;
 constexpr int kMaxEventLimit = 500;
+constexpr std::size_t kMaxPullRequestTitleBytes = 256;
+constexpr std::size_t kMaxPullRequestBodyBytes = 64 * 1024;
+constexpr auto kForgeWaitTimeout = std::chrono::seconds(15);
 constexpr char kServerName[] = "agent-hub";
 constexpr char kSessionCookieName[] = "agent_hub_session";
 
@@ -249,6 +253,50 @@ http::response<http::string_body> MakeCheckpointFailureResponse(
                              request);
   }
   return MakeErrorResponse(http::status::bad_request, code, message, request);
+}
+
+http::response<http::string_body> MakeForgeFailureResponse(
+    std::string_view code, std::string_view message,
+    const http::request<http::string_body>& request,
+    std::string_view log_context) {
+  if (code.empty() || code == "store_error") {
+    LOG(ERROR) << log_context << ": " << message;
+    return MakeErrorResponse(http::status::internal_server_error,
+                             "store_error", log_context, request);
+  }
+  if (code == "task_not_found" || code == "pull_request_not_found") {
+    return MakeErrorResponse(http::status::not_found, "not_found",
+                             message.empty() ? "not found" : message,
+                             request);
+  }
+  if (code == "forge_not_found") {
+    return MakeErrorResponse(http::status::not_found, code, message,
+                             request);
+  }
+  if (code == "forge_not_configured" || code == "pull_request_exists" ||
+      code == "invalid_state" || code == "forge_rejected") {
+    return MakeErrorResponse(http::status::conflict, code, message, request);
+  }
+  if (code == "forge_timeout") {
+    return MakeErrorResponse(http::status::gateway_timeout, code, message,
+                             request);
+  }
+  if (code == "forge_unauthorized" || code == "forge_unavailable" ||
+      code == "invalid_forge_response") {
+    return MakeErrorResponse(http::status::bad_gateway, code, message,
+                             request);
+  }
+  return MakeErrorResponse(http::status::bad_request, code, message, request);
+}
+
+const ForgeRepoConfig* FindForgeRepo(const ForgeConfig& forge,
+                                     std::string_view name) {
+  for (const ForgeRepoConfig& repo : forge.repos) {
+    if (repo.name == name) {
+      return &repo;
+    }
+  }
+  return nullptr;
 }
 
 std::string ExtractCookie(const http::request<http::string_body>& request,
@@ -1646,6 +1694,10 @@ class HttpServer::Impl {
     for (const GitRepoConfig& repo : config_.git_repos) {
       git_audit_cursors_.push_back({repo, 0, 0});
     }
+    if (config_.forge.Enabled()) {
+      forge_client_ =
+          std::make_unique<ForgeClient>(io_, config_.forge);
+    }
   }
 
   bool Start(std::string* error);
@@ -1683,6 +1735,12 @@ class HttpServer::Impl {
       std::int64_t task_id,
       const http::request<http::string_body>& request);
   asio::awaitable<http::response<http::string_body>> HandleCancelTask(
+      std::int64_t task_id,
+      const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>> HandleCreatePullRequest(
+      std::int64_t task_id,
+      const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>> HandleRefreshPullRequest(
       std::int64_t task_id,
       const http::request<http::string_body>& request);
   asio::awaitable<http::response<http::string_body>> HandleRevokeLease(
@@ -1727,6 +1785,7 @@ class HttpServer::Impl {
   std::atomic<bool> stopping_{false};
   Store* store_;
   std::shared_ptr<Broadcaster> broadcaster_;
+  std::unique_ptr<ForgeClient> forge_client_;
   CookieSessions cookie_sessions_;
   std::shared_ptr<tcp::acceptor> acceptor_;
   std::shared_ptr<ssl::context> ssl_context_;
@@ -2562,6 +2621,261 @@ HttpServer::Impl::HandleCancelTask(
 }
 
 asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleCreatePullRequest(
+    std::int64_t task_id, const http::request<http::string_body>& request) {
+  if (!config_.forge.Enabled() || forge_client_ == nullptr) {
+    co_return MakeForgeFailureResponse(
+        "forge_not_configured", "forge integration is not configured",
+        request, "pull request creation failed");
+  }
+  std::string title_override;
+  bool has_title = false;
+  std::string body_override;
+  bool has_body = false;
+  if (!request.body().empty()) {
+    auto parsed = ParseJsonObject(request.body());
+    if (!parsed.ok()) {
+      co_return MakeErrorResponse(http::status::bad_request, "invalid_json",
+                                  parsed.error(), request);
+    }
+    const json::object& object = parsed.value();
+    if (const json::value* title = object.if_contains("title");
+        title != nullptr) {
+      if (!title->is_string() || title->as_string().empty()) {
+        co_return MakeErrorResponse(http::status::bad_request,
+                                    "invalid_request",
+                                    "title must be a non-empty string",
+                                    request);
+      }
+      if (title->as_string().size() > kMaxPullRequestTitleBytes) {
+        co_return MakeErrorResponse(http::status::bad_request,
+                                    "invalid_request",
+                                    "title is too long", request);
+      }
+      title_override = std::string(title->as_string());
+      has_title = true;
+    }
+    if (const json::value* body = object.if_contains("body");
+        body != nullptr) {
+      if (!body->is_string()) {
+        co_return MakeErrorResponse(http::status::bad_request,
+                                    "invalid_request",
+                                    "body must be a string", request);
+      }
+      if (body->as_string().size() > kMaxPullRequestBodyBytes) {
+        co_return MakeErrorResponse(http::status::bad_request,
+                                    "invalid_request",
+                                    "body is too long", request);
+      }
+      body_override = std::string(body->as_string());
+      has_body = true;
+    }
+  }
+  const Executor executor = co_await asio::this_coro::executor;
+  auto task_result = co_await RunAsync<TaskRecord>(
+      executor, [this, task_id](Store::ResultCompletion<TaskRecord> complete) {
+        store_->GetTaskAsync(task_id, std::move(complete));
+      });
+  if (!task_result.ok()) {
+    co_return MakeForgeFailureResponse(
+        task_result.error_code(), task_result.error(), request,
+        "pull request task lookup failed");
+  }
+  const TaskRecord& task = task_result.value();
+  const ForgeRepoConfig* repo_mapping =
+      FindForgeRepo(config_.forge, task.repo);
+  if (repo_mapping == nullptr) {
+    co_return MakeForgeFailureResponse(
+        "forge_not_configured",
+        "task repo is not mapped to a forge repository", request,
+        "pull request creation failed");
+  }
+  if (task.pull_request.has_value()) {
+    co_return MakeForgeFailureResponse(
+        "pull_request_exists", "task already has a pull request", request,
+        "pull request creation failed");
+  }
+  if (task.branch.empty()) {
+    co_return MakeForgeFailureResponse("invalid_state",
+                                       "task has no branch yet", request,
+                                       "pull request creation failed");
+  }
+  const std::string owner_repo = repo_mapping->owner_repo;
+  const std::string requested_title =
+      has_title ? title_override : task.title;
+  const std::string requested_base =
+      task.base_ref.empty() ? std::string("main") : task.base_ref;
+  ForgePullRequestCreate forge_request;
+  forge_request.title = requested_title;
+  forge_request.body =
+      has_body ? body_override
+               : "Task #" + std::to_string(task.id) + ": " + task.goal;
+  forge_request.head = task.branch;
+  forge_request.base = requested_base;
+  auto forge_result = co_await RunAsyncWithTimeout<ForgePullRequest>(
+      executor,
+      [client = forge_client_.get(), owner_repo, forge_request](
+          ForgePullRequestCompletion complete) mutable {
+        client->CreatePullRequest(owner_repo, std::move(forge_request),
+                                  std::move(complete));
+      },
+      kForgeWaitTimeout, "forge_timeout", "timed out waiting for forge");
+  if (!forge_result.ok()) {
+    LOG(WARNING) << "pull request creation failed: task_id=" << task_id
+                 << " code=" << forge_result.error_code()
+                 << " error=" << forge_result.error();
+    co_return MakeForgeFailureResponse(forge_result.error_code(),
+                                       forge_result.error(), request,
+                                       "pull request creation failed");
+  }
+  const ForgePullRequest created = forge_result.value();
+  if (created.state != "open") {
+    co_return MakeForgeFailureResponse(
+        "invalid_forge_response",
+        "forge created pull request is not open", request,
+        "pull request creation failed");
+  }
+  const std::string pr_title =
+      created.title.empty() ? requested_title : created.title;
+  const std::string head_branch =
+      created.head_branch.empty() ? task.branch : created.head_branch;
+  const std::string base_branch =
+      created.base_branch.empty() ? requested_base : created.base_branch;
+  const std::int64_t pr_number = created.number;
+  const std::string pr_url = created.url;
+  auto saved = co_await RunAsync<TaskRecord>(
+      executor,
+      [this, task_id, pr_number, pr_url, pr_title, head_branch, base_branch](
+          Store::ResultCompletion<TaskRecord> complete) mutable {
+        store_->CreatePullRequestAsync(
+            task_id, pr_number, std::move(pr_url), std::move(pr_title),
+            std::move(head_branch), std::move(base_branch),
+            std::move(complete));
+      });
+  if (!saved.ok()) {
+    LOG(WARNING) << "failed to link forge pull request: task_id=" << task_id
+                 << " pr=" << pr_number << " code=" << saved.error_code()
+                 << " error=" << saved.error();
+    co_return MakeForgeFailureResponse(saved.error_code(), saved.error(),
+                                       request,
+                                       "pull request linking failed");
+  }
+  const TaskRecord& updated = saved.value();
+  broadcaster_->NotifyTask(updated.id);
+  LOG(INFO) << "created pull request: task_id=" << updated.id
+            << " pr=" << pr_number << " url=" << pr_url;
+  json::object body;
+  body["ok"] = true;
+  if (updated.pull_request.has_value()) {
+    body["pull_request"] = PullRequestToJson(*updated.pull_request);
+  } else {
+    body["pull_request"] = nullptr;
+  }
+  body["task"] = TaskToJson(updated);
+  co_return MakeJsonResponse(http::status::ok,
+                             json::value(std::move(body)), request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleRefreshPullRequest(
+    std::int64_t task_id, const http::request<http::string_body>& request) {
+  if (!config_.forge.Enabled() || forge_client_ == nullptr) {
+    co_return MakeForgeFailureResponse(
+        "forge_not_configured", "forge integration is not configured",
+        request, "pull request refresh failed");
+  }
+  const Executor executor = co_await asio::this_coro::executor;
+  auto task_result = co_await RunAsync<TaskRecord>(
+      executor, [this, task_id](Store::ResultCompletion<TaskRecord> complete) {
+        store_->GetTaskAsync(task_id, std::move(complete));
+      });
+  if (!task_result.ok()) {
+    co_return MakeForgeFailureResponse(
+        task_result.error_code(), task_result.error(), request,
+        "pull request task lookup failed");
+  }
+  const TaskRecord& task = task_result.value();
+  if (!task.pull_request.has_value()) {
+    co_return MakeForgeFailureResponse(
+        "pull_request_not_found", "task has no pull request", request,
+        "pull request refresh failed");
+  }
+  const ForgeRepoConfig* repo_mapping =
+      FindForgeRepo(config_.forge, task.repo);
+  if (repo_mapping == nullptr) {
+    co_return MakeForgeFailureResponse(
+        "forge_not_configured",
+        "task repo is not mapped to a forge repository", request,
+        "pull request refresh failed");
+  }
+  const std::string owner_repo = repo_mapping->owner_repo;
+  const std::int64_t pr_number = task.pull_request->number;
+  auto forge_result = co_await RunAsyncWithTimeout<ForgePullRequest>(
+      executor,
+      [client = forge_client_.get(), owner_repo, pr_number](
+          ForgePullRequestCompletion complete) mutable {
+        client->GetPullRequest(owner_repo, pr_number, std::move(complete));
+      },
+      kForgeWaitTimeout, "forge_timeout", "timed out waiting for forge");
+  if (!forge_result.ok()) {
+    LOG(WARNING) << "pull request refresh failed: task_id=" << task_id
+                 << " pr=" << pr_number
+                 << " code=" << forge_result.error_code()
+                 << " error=" << forge_result.error();
+    co_return MakeForgeFailureResponse(forge_result.error_code(),
+                                       forge_result.error(), request,
+                                       "pull request refresh failed");
+  }
+  const ForgePullRequest current = forge_result.value();
+  PullRequestStateUpdate update;
+  update.url = current.url;
+  update.state = current.state;
+  update.title = current.title;
+  update.head_branch = current.head_branch;
+  update.base_branch = current.base_branch;
+  auto saved = co_await RunAsync<TaskRecord>(
+      executor,
+      [this, task_id, update = std::move(update)](
+          Store::ResultCompletion<TaskRecord> complete) mutable {
+        store_->RefreshPullRequestAsync(task_id, std::move(update),
+                                        std::move(complete));
+      });
+  if (!saved.ok()) {
+    co_return MakeForgeFailureResponse(saved.error_code(), saved.error(),
+                                       request, "pull request refresh failed");
+  }
+  const TaskRecord& updated = saved.value();
+  bool changed = false;
+  if (updated.pull_request.has_value()) {
+    const PullRequestRecord& before = *task.pull_request;
+    const PullRequestRecord& after = *updated.pull_request;
+    changed = before.number != after.number || before.url != after.url ||
+              before.state != after.state || before.title != after.title ||
+              before.head_branch != after.head_branch ||
+              before.base_branch != after.base_branch ||
+              before.merged_at_ms != after.merged_at_ms;
+  }
+  if (changed) {
+    broadcaster_->NotifyTask(updated.id);
+  }
+  LOG(INFO) << "refreshed pull request: task_id=" << updated.id
+            << " pr=" << pr_number
+            << " state=" << (updated.pull_request.has_value()
+                                  ? updated.pull_request->state
+                                  : std::string("missing"));
+  json::object body;
+  body["ok"] = true;
+  if (updated.pull_request.has_value()) {
+    body["pull_request"] = PullRequestToJson(*updated.pull_request);
+  } else {
+    body["pull_request"] = nullptr;
+  }
+  body["task"] = TaskToJson(updated);
+  co_return MakeJsonResponse(http::status::ok,
+                             json::value(std::move(body)), request);
+}
+
+asio::awaitable<http::response<http::string_body>>
 HttpServer::Impl::HandleRevokeLease(
     std::int64_t lease_id, const http::request<http::string_body>& request) {
   const Executor executor = co_await asio::this_coro::executor;
@@ -2961,6 +3275,28 @@ HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
       if (ParsePositiveId(MatchIdPath(path, "/api/tasks/", "/cancel"),
                           &task_id)) {
         co_return co_await HandleCancelTask(task_id, request);
+      }
+      co_return MakeErrorResponse(http::status::not_found, "not_found",
+                                  "task not found", request);
+    }
+    if (is_post && path.starts_with("/api/tasks/") &&
+        path.ends_with("/pull-request/refresh")) {
+      std::int64_t task_id = 0;
+      if (ParsePositiveId(
+              MatchIdPath(path, "/api/tasks/", "/pull-request/refresh"),
+              &task_id)) {
+        co_return co_await HandleRefreshPullRequest(task_id, request);
+      }
+      co_return MakeErrorResponse(http::status::not_found, "not_found",
+                                  "task not found", request);
+    }
+    if (is_post && path.starts_with("/api/tasks/") &&
+        path.ends_with("/pull-request")) {
+      std::int64_t task_id = 0;
+      if (ParsePositiveId(
+              MatchIdPath(path, "/api/tasks/", "/pull-request"),
+              &task_id)) {
+        co_return co_await HandleCreatePullRequest(task_id, request);
       }
       co_return MakeErrorResponse(http::status::not_found, "not_found",
                                   "task not found", request);

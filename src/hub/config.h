@@ -42,6 +42,19 @@ struct GitRepoConfig {
   std::string path;
 };
 
+struct ForgeRepoConfig {
+  std::string name;
+  std::string owner_repo;
+};
+
+struct ForgeConfig {
+  std::string url;
+  std::string token;
+  std::vector<ForgeRepoConfig> repos;
+
+  bool Enabled() const { return !url.empty(); }
+};
+
 struct HubConfig {
   std::string bind_address = "127.0.0.1";
   std::uint16_t port = 8787;
@@ -57,6 +70,7 @@ struct HubConfig {
   std::vector<WorkerCredential> worker_credentials;
   std::vector<GitRepoConfig> git_repos;
   std::vector<std::string> protected_branches = {"main", "master"};
+  ForgeConfig forge;
 };
 
 }  // namespace agent_hub::hub
