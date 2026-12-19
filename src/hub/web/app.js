@@ -6,6 +6,7 @@ const state = {
   maxActivityItems: 200,
   filters: { q: "", machine_id: "", session_id: "", task_id: "" },
   messageFilters: { state: "", machine: "", session: "", q: "" },
+  alertFilters: { state: "", type: "", machine: "", session: "", q: "" },
   tasks: [],
   sessions: [],
   alerts: [],
@@ -599,8 +600,76 @@ function locateAlert(alertId) {
   }
 }
 
+function matchesAlertFilters(alert, filters) {
+  if (!alert || typeof alert !== "object") {
+    return false;
+  }
+  if (filters.state && alert.state !== filters.state) {
+    return false;
+  }
+  if (filters.type && alert.type !== filters.type) {
+    return false;
+  }
+  const machine = String(alert.machine_id || "").toLowerCase();
+  if (filters.machine && !machine.includes(filters.machine)) {
+    return false;
+  }
+  const session = String(alert.session_id || "").toLowerCase();
+  if (filters.session && !session.includes(filters.session)) {
+    return false;
+  }
+  if (filters.q) {
+    const details =
+      alert.details === null || alert.details === undefined
+        ? ""
+        : JSON.stringify(alert.details) || "";
+    const haystack = [
+      alert.id,
+      alert.type,
+      alert.machine_id,
+      alert.session_id,
+      alert.task_id,
+      alert.branch,
+      alert.message,
+      details,
+    ]
+      .map((value) =>
+        value === null || value === undefined ? "" : String(value)
+      )
+      .join("\n")
+      .toLowerCase();
+    if (!haystack.includes(filters.q)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function applyAlertFilters() {
+  state.alertFilters = {
+    state: el("alert-filter-state").value,
+    type: el("alert-filter-type").value,
+    machine: el("alert-filter-machine").value.trim().toLowerCase(),
+    session: el("alert-filter-session").value.trim().toLowerCase(),
+    q: el("alert-filter-q").value.trim().toLowerCase(),
+  };
+  renderAlerts(state.alerts);
+}
+
+function clearAlertFilters() {
+  el("alert-filter-state").value = "";
+  el("alert-filter-type").value = "";
+  el("alert-filter-machine").value = "";
+  el("alert-filter-session").value = "";
+  el("alert-filter-q").value = "";
+  applyAlertFilters();
+}
+
 function renderAlerts(alerts) {
   state.alerts = Array.isArray(alerts) ? alerts : [];
+  const filtered = state.alerts.filter((alert) =>
+    matchesAlertFilters(alert, state.alertFilters)
+  );
   const list = el("alerts-list");
   list.replaceChildren();
   if (!state.alerts.length) {
@@ -610,7 +679,14 @@ function renderAlerts(alerts) {
     list.append(placeholder);
     return;
   }
-  for (const alert of state.alerts) {
+  if (!filtered.length) {
+    const placeholder = document.createElement("li");
+    placeholder.className = "placeholder";
+    placeholder.textContent = "No alerts match the current filters.";
+    list.append(placeholder);
+    return;
+  }
+  for (const alert of filtered) {
     list.append(makeAlertItem(alert));
   }
 }
@@ -1420,6 +1496,21 @@ async function boot() {
     el(id).addEventListener("change", applyMessageFilters);
   }
   el("message-filter-clear").addEventListener("click", clearMessageFilters);
+  el("alert-filter-form").addEventListener("submit", (event) => {
+    event.preventDefault();
+    applyAlertFilters();
+  });
+  for (const id of [
+    "alert-filter-state",
+    "alert-filter-type",
+    "alert-filter-machine",
+    "alert-filter-session",
+    "alert-filter-q",
+  ]) {
+    el(id).addEventListener("input", applyAlertFilters);
+    el(id).addEventListener("change", applyAlertFilters);
+  }
+  el("alert-filter-clear").addEventListener("click", clearAlertFilters);
   el("session-detail-message").addEventListener(
     "click",
     prefillMessageTarget

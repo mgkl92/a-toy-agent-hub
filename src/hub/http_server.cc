@@ -2438,6 +2438,25 @@ asio::awaitable<void> HttpServer::Impl::MaintenanceLoop() {
       LOG(INFO) << "pruned consumed agent messages: count="
                 << pruned_messages.value();
     }
+    const std::int64_t alert_retention_ms = config_.alert_retention_ms;
+    auto pruned_alerts = co_await RunAsync<int>(
+        executor,
+        [this, alert_retention_ms](Store::ResultCompletion<int> complete) {
+          store_->PruneAlertsAsync(common::NowMillis(), alert_retention_ms,
+                                   std::move(complete));
+        });
+    if (stopping_.load()) {
+      co_return;
+    }
+    if (!pruned_alerts.ok()) {
+      if (pruned_alerts.error_code().empty()) {
+        LOG(WARNING) << "alert retention sweep failed: "
+                     << pruned_alerts.error();
+      }
+    } else if (pruned_alerts.value() > 0) {
+      LOG(INFO) << "pruned resolved alerts: count="
+                << pruned_alerts.value();
+    }
     auto alerts = co_await RunAsync<std::vector<AlertRecord>>(
         executor,
         [this](Store::ResultCompletion<std::vector<AlertRecord>> complete) {

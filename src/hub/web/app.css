@@ -344,6 +344,10 @@ h3 {
   margin-bottom: 8px;
 }
 
+.alert-filters {
+  margin-bottom: 6px;
+}
+
 .selected-session td {
   background: rgba(47, 111, 235, 0.12);
 }

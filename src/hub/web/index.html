@@ -67,6 +67,29 @@
           <ul id="session-events-list" class="feed"></ul>
         </div>
         <h3>Alerts</h3>
+        <form id="alert-filter-form" class="filters alert-filters">
+          <select id="alert-filter-state" aria-label="Alert state">
+            <option value="">All states</option>
+            <option value="active">active</option>
+            <option value="resolved">resolved</option>
+          </select>
+          <select id="alert-filter-type" aria-label="Alert type">
+            <option value="">All types</option>
+            <option value="session_stuck">session_stuck</option>
+            <option value="heartbeat_lost">heartbeat_lost</option>
+            <option value="lease_conflict">lease_conflict</option>
+            <option value="branch_drift">branch_drift</option>
+            <option value="token_budget_exceeded">token_budget_exceeded</option>
+          </select>
+          <input id="alert-filter-machine" type="text"
+                 placeholder="Machine id" aria-label="Alert machine id">
+          <input id="alert-filter-session" type="text"
+                 placeholder="Session id" aria-label="Alert session id">
+          <input id="alert-filter-q" type="search"
+                 placeholder="Search alerts" aria-label="Search alerts">
+          <button id="alert-filter-clear" type="button"
+                  class="secondary">Clear</button>
+        </form>
         <ul id="alerts-list" class="feed alerts"></ul>
         <h3>Events</h3>
         <ul id="activity-list" class="feed"></ul>

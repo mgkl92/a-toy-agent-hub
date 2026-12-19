@@ -25,6 +25,10 @@ inline constexpr std::int64_t kDefaultMessageRetentionMs =
     7LL * 24 * 60 * 60 * 1000;
 inline constexpr std::int64_t kMaxMessageRetentionMs =
     365LL * 24 * 60 * 60 * 1000;
+inline constexpr std::int64_t kDefaultAlertRetentionMs =
+    7LL * 24 * 60 * 60 * 1000;
+inline constexpr std::int64_t kMaxAlertRetentionMs =
+    365LL * 24 * 60 * 60 * 1000;
 static_assert(kDefaultGateTtlMs == 300000,
               "--gate-ttl-ms usage text must match kDefaultGateTtlMs");
 static_assert(kDefaultSessionStuckMs == 300000,
@@ -37,6 +41,10 @@ static_assert(kDefaultEventRetentionMs == 604800000,
               "--event-retention-ms usage text must match default");
 static_assert(kDefaultMessageRetentionMs == 604800000,
               "--message-retention-ms usage text must match default");
+static_assert(kDefaultAlertRetentionMs == 604800000,
+              "--alert-retention-ms usage text must match default");
+static_assert(kMaxAlertRetentionMs == 31536000000,
+              "--alert-retention-ms usage text must match max");
 
 struct WorkerCredential {
   std::string machine_id;
@@ -73,6 +81,7 @@ struct HubConfig {
   std::int64_t token_budget_tokens = kDefaultTokenBudgetTokens;
   std::int64_t event_retention_ms = kDefaultEventRetentionMs;
   std::int64_t message_retention_ms = kDefaultMessageRetentionMs;
+  std::int64_t alert_retention_ms = kDefaultAlertRetentionMs;
   common::Sha256Digest operator_token_hash;
   std::vector<WorkerCredential> worker_credentials;
   std::vector<GitRepoConfig> git_repos;

@@ -61,19 +61,26 @@ Implemented and exercised by the black-box test suite:
   session's Message button prefills the target machine/session fields).
   Alerts offer `View session` and `View task` navigation, while session detail
   and task cards list related alerts that highlight and scroll to the matching
-  entry in the alerts list.
+  entry in the alerts list. Alerts can be filtered client-side by state, type,
+  machine/session substring and keyword (matching id, type, machine/session/task
+  id, branch, message and details JSON); filters persist across snapshot
+  refreshes and live `alert` notifications, and the list shows `No alerts match
+  the current filters.` when alerts exist but are all filtered out.
 - SQLite (vendored 3.55.0 amalgamation) in WAL mode with the full v1 schema,
   an FTS5 event index, one database worker thread behind a bounded queue,
   read-only snapshot connections and transactional startup migrations.
   Snapshot queries run on the database worker thread, never on the
   io_context, and all database handlers complete asynchronously. A steady
   timer runs the lease/gate expiry sweep, prunes events older than
-  `--event-retention-ms`, and deletes consumed agent messages whose
-  consumption time is older than `--message-retention-ms` asynchronously;
+  `--event-retention-ms`, deletes consumed agent messages whose consumption
+  time is older than `--message-retention-ms`, and deletes resolved alerts whose
+  resolution time is older than `--alert-retention-ms` asynchronously;
   event pruning removes full-text index entries while preserving session
   cursor/state/usage, alerts, tasks and checkpoints, and replayed events at or
   below the preserved session cursor stay acknowledged and ignored. Queued
-  and delivered agent messages are never pruned regardless of age.
+  and delivered agent messages are never pruned regardless of age. Active
+  alerts are never pruned regardless of age, and alert pruning emits no WebUI
+  notification; later `/api/alerts` snapshots simply omit removed rows.
 - The hub refuses to bind anywhere except loopback or Tailscale addresses,
   and handles termination signals by cancelling timers/sockets, closing live
   connections, draining queued database work and exiting cleanly; a second
@@ -194,10 +201,12 @@ Implemented and exercised by the black-box test suite:
   carries `id`, `type`, `state`, `machine_id`, `session_id`, `task_id`,
   `branch`, `message`, `details`, `trigger_count`, `first_triggered_at_ms`,
   `last_triggered_at_ms` and `resolved_at_ms`. Repeated triggers update one
-  active alert per `(type, dedupe_key)`; resolved alerts remain as history.
-  Alert changes are broadcast on maintenance sweeps (coalesced per alert) as
-  WebUI `alert` notifications carrying `alert_id` and refresh the Activity
-  panel alerts list.
+  active alert per `(type, dedupe_key)`; resolved alerts remain as history
+  until past `--alert-retention-ms` (default 604800000, 0 disables; only
+  resolved alerts with a non-null resolution time older than the window are
+  deleted, and active alerts are never pruned). Alert changes are broadcast on
+  maintenance sweeps (coalesced per alert) as WebUI `alert` notifications
+  carrying `alert_id` and refresh the Activity panel alerts list.
 - Attach mode: tasks created with `"execution_mode": "attach"` get a
   one-time attach code (returned at creation, rotatable with `POST
   /api/tasks/{task_id}/attach-code`, stored only as a hash). A worker's
@@ -416,7 +425,10 @@ default 1000000, range 1..1000000000000), `--event-retention-ms N` (delete
 ledger events older than N milliseconds, default 604800000 (7 days), range
 0..31536000000, 0 disables), `--message-retention-ms N` (delete consumed
 agent messages whose consumption time is older than N milliseconds, default
-604800000 (7 days), range 0..31536000000, 0 disables), `--git-repo NAME=PATH` (bare
+604800000 (7 days), range 0..31536000000, 0 disables), `--alert-retention-ms N`
+(delete resolved alerts whose resolution time is older than N milliseconds,
+default 604800000 (7 days), range 0..31536000000, 0 disables; active alerts
+are never pruned), `--git-repo NAME=PATH` (bare
 repository whose managed `pre-receive` hook enforces push policy; repeatable),
 `--protected-branch NAME` (repeatable, defaults to `main` and `master`),
 `--forge-url URL`, `--forge-token TOKEN` and repeatable `--forge-repo
@@ -431,7 +443,12 @@ count and details. Alerts with a machine/session target offer `View session`
 (selecting the session and scrolling the detail panel into view) and alerts
 with a task offer `View task` (highlighting and scrolling to the task card).
 Session detail and task cards show related alerts, each with a button that
-highlights and scrolls to the alert in the alerts list. Agent messages from
+highlights and scrolls to the alert in the alerts list. Alerts can be filtered
+client-side by state, type, machine/session substring and keyword (matching
+id, type, machine/session/task id, branch, message and details JSON); filters
+persist across snapshot refreshes and live `alert` notifications, and the list
+shows `No alerts match the current filters.` when alerts exist but are all
+filtered out. Agent messages from
 `GET /api/messages` show sender/target sessions, state and timestamps and can
 be filtered client-side by state, machine/session (matching sender or target)
 and keyword; filters persist across snapshot refreshes and live

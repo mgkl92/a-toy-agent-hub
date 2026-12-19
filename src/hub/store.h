@@ -337,6 +337,11 @@ class Store {
   void PruneAgentMessagesAsync(std::int64_t now_ms,
                                std::int64_t retention_ms,
                                ResultCompletion<int> complete);
+  // Deletes resolved alerts whose resolution time is older than retention_ms.
+  // Active alerts are never pruned. retention_ms <= 0 disables pruning.
+  // Returns the number removed.
+  void PruneAlertsAsync(std::int64_t now_ms, std::int64_t retention_ms,
+                        ResultCompletion<int> complete);
 
   // Loads a task's owning session events for a worker-side handoff export.
   void PrepareCheckpointExportAsync(

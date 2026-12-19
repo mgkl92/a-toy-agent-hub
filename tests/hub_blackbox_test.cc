@@ -1327,6 +1327,31 @@ class HubBlackBoxTest : public ::testing::Test {
     }
   }
 
+  bool WaitForAlertAbsent(const std::string& cookie,
+                          std::int64_t alert_id,
+                          std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      std::vector<boost::json::object> alerts;
+      if (GetAlerts(cookie, &alerts)) {
+        bool found = false;
+        for (const boost::json::object& alert : alerts) {
+          if (IntField(alert, "id") == alert_id) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          return true;
+        }
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+  }
+
   bool WaitForOnlineMachine(const std::string& cookie,
                             const std::string& machine_id,
                             std::chrono::milliseconds timeout,
@@ -1578,6 +1603,13 @@ TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
   EXPECT_NE(response.body.find("message-filter-session"), std::string::npos);
   EXPECT_NE(response.body.find("message-filter-q"), std::string::npos);
   EXPECT_NE(response.body.find("message-filter-clear"), std::string::npos);
+  EXPECT_NE(response.body.find("alert-filter-form"), std::string::npos);
+  EXPECT_NE(response.body.find("alert-filter-state"), std::string::npos);
+  EXPECT_NE(response.body.find("alert-filter-type"), std::string::npos);
+  EXPECT_NE(response.body.find("alert-filter-machine"), std::string::npos);
+  EXPECT_NE(response.body.find("alert-filter-session"), std::string::npos);
+  EXPECT_NE(response.body.find("alert-filter-q"), std::string::npos);
+  EXPECT_NE(response.body.find("alert-filter-clear"), std::string::npos);
   EXPECT_NE(response.body.find("session-detail-message"), std::string::npos);
   EXPECT_NE(response.body.find("session-detail-alerts"), std::string::npos);
 
@@ -1603,6 +1635,12 @@ TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
             std::string::npos);
   EXPECT_NE(response.body.find("No agent messages match the current filters."),
             std::string::npos);
+  EXPECT_NE(response.body.find("matchesAlertFilters"),
+            std::string::npos);
+  EXPECT_NE(response.body.find("applyAlertFilters"), std::string::npos);
+  EXPECT_NE(response.body.find("clearAlertFilters"), std::string::npos);
+  EXPECT_NE(response.body.find("No alerts match the current filters."),
+            std::string::npos);
   EXPECT_NE(response.body.find("renderSessionDetailAlerts"),
             std::string::npos);
   EXPECT_NE(response.body.find("appendRelatedAlertButtons"),
@@ -1617,6 +1655,7 @@ TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
   EXPECT_NE(response.body.find("highlighted-alert"), std::string::npos);
   EXPECT_NE(response.body.find("highlighted-task"), std::string::npos);
   EXPECT_NE(response.body.find("related-alerts"), std::string::npos);
+  EXPECT_NE(response.body.find("alert-filters"), std::string::npos);
 
   ASSERT_TRUE(HttpRequest(port_, "GET", "/api/machines", "", {}, &response));
   EXPECT_EQ(response.status, 401u);
@@ -2476,6 +2515,153 @@ TEST_F(HubBlackBoxTest, MessageRetentionZeroDisablesPruning) {
   ASSERT_TRUE(WaitForMessageState(cookie, message_id, "consumed",
                                   std::chrono::seconds(1), &retained));
   EXPECT_EQ(StringField(retained, "body"), "do not prune");
+}
+
+TEST_F(HubBlackBoxTest, AlertRetentionPrunesResolvedAlertsOnly) {
+  process_.Stop(false);
+  ResetHubStorage();
+  port_ = PickFreePort();
+  ASSERT_NE(port_, 0);
+  std::string error;
+  ASSERT_TRUE(StartHub(port_, &error, kWorkerTokenA,
+                       {"--alert-retention-ms", "2000",
+                        "--session-stuck-ms", "200",
+                        "--heartbeat-lost-ms", "86400000"}))
+      << error;
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  WsClient worker;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker, kWorkerTokenA, "machine-a"));
+  auto send_event = [&worker](const std::string& session, std::int64_t seq) {
+    boost::json::object payload;
+    payload["note"] = "alert retention";
+    boost::json::object ack;
+    if (!RequestJson(
+            &worker, MakeEventFrame(session, seq, "tool_call", payload),
+            &ack)) {
+      return false;
+    }
+    return StringField(ack, "type") == "cursor_ack";
+  };
+  auto alert_matches = [](const std::string& session, const char* state) {
+    return [session, state](const boost::json::object& alert) {
+      return HasStringField(alert, "type", "session_stuck") &&
+             HasStringField(alert, "state", state) &&
+             HasStringField(alert, "session_id", session);
+    };
+  };
+  auto alert_id_matches = [](std::int64_t alert_id, const char* state) {
+    return [alert_id, state](const boost::json::object& alert) {
+      return IntField(alert, "id") == alert_id &&
+             HasStringField(alert, "state", state);
+    };
+  };
+
+  ASSERT_TRUE(send_event("active-session", 1));
+  boost::json::object active_alert;
+  ASSERT_TRUE(WaitForAlert(cookie,
+                           alert_matches("active-session", "active"),
+                           std::chrono::seconds(3), &active_alert));
+  const std::int64_t active_id = IntField(active_alert, "id");
+
+  ASSERT_TRUE(send_event("old-session", 1));
+  boost::json::object old_alert;
+  ASSERT_TRUE(WaitForAlert(cookie, alert_matches("old-session", "active"),
+                           std::chrono::seconds(3), &old_alert));
+  const std::int64_t old_id = IntField(old_alert, "id");
+  ASSERT_TRUE(send_event("old-session", 2));
+  ASSERT_TRUE(WaitForAlert(cookie,
+                           alert_id_matches(old_id, "resolved"),
+                           std::chrono::seconds(2)));
+
+  ASSERT_TRUE(WaitForAlertAbsent(cookie, old_id,
+                                 std::chrono::seconds(6)))
+      << ReadFileOrEmpty(log_path_);
+  ASSERT_TRUE(WaitForAlert(cookie,
+                           alert_id_matches(active_id, "active"),
+                           std::chrono::seconds(2)));
+
+  ASSERT_TRUE(send_event("fresh-session", 1));
+  boost::json::object fresh_alert;
+  ASSERT_TRUE(WaitForAlert(cookie, alert_matches("fresh-session", "active"),
+                           std::chrono::seconds(3), &fresh_alert));
+  const std::int64_t fresh_id = IntField(fresh_alert, "id");
+  ASSERT_TRUE(send_event("fresh-session", 2));
+  boost::json::object fresh_resolved;
+  ASSERT_TRUE(WaitForAlert(cookie,
+                           alert_id_matches(fresh_id, "resolved"),
+                           std::chrono::seconds(2), &fresh_resolved));
+  EXPECT_GT(IntField(fresh_resolved, "resolved_at_ms"), 0);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  boost::json::object fresh_survivor;
+  ASSERT_TRUE(WaitForAlert(cookie,
+                           alert_id_matches(fresh_id, "resolved"),
+                           std::chrono::seconds(1), &fresh_survivor));
+  EXPECT_GT(IntField(fresh_survivor, "resolved_at_ms"), 0);
+  ASSERT_TRUE(WaitForAlert(cookie,
+                           alert_id_matches(active_id, "active"),
+                           std::chrono::seconds(1)));
+}
+
+TEST_F(HubBlackBoxTest, AlertRetentionZeroDisablesPruning) {
+  process_.Stop(false);
+  ResetHubStorage();
+  port_ = PickFreePort();
+  ASSERT_NE(port_, 0);
+  std::string error;
+  ASSERT_TRUE(StartHub(port_, &error, kWorkerTokenA,
+                       {"--alert-retention-ms", "0",
+                        "--session-stuck-ms", "200",
+                        "--heartbeat-lost-ms", "86400000"}))
+      << error;
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  WsClient worker;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker, kWorkerTokenA, "machine-a"));
+  auto send_event = [&worker](const std::string& session, std::int64_t seq) {
+    boost::json::object payload;
+    payload["note"] = "disabled alert retention";
+    boost::json::object ack;
+    if (!RequestJson(
+            &worker, MakeEventFrame(session, seq, "tool_call", payload),
+            &ack)) {
+      return false;
+    }
+    return StringField(ack, "type") == "cursor_ack";
+  };
+  ASSERT_TRUE(send_event("disabled-session", 1));
+  boost::json::object stuck_alert;
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [](const boost::json::object& alert) {
+        return HasStringField(alert, "type", "session_stuck") &&
+               HasStringField(alert, "state", "active") &&
+               HasStringField(alert, "session_id", "disabled-session");
+      },
+      std::chrono::seconds(3), &stuck_alert));
+  const std::int64_t alert_id = IntField(stuck_alert, "id");
+  ASSERT_TRUE(send_event("disabled-session", 2));
+  boost::json::object resolved_alert;
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [alert_id](const boost::json::object& alert) {
+        return IntField(alert, "id") == alert_id &&
+               HasStringField(alert, "state", "resolved");
+      },
+      std::chrono::seconds(2), &resolved_alert));
+  EXPECT_GT(IntField(resolved_alert, "resolved_at_ms"), 0);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(2600));
+  boost::json::object retained;
+  ASSERT_TRUE(WaitForAlert(
+      cookie,
+      [alert_id](const boost::json::object& alert) {
+        return IntField(alert, "id") == alert_id &&
+               HasStringField(alert, "state", "resolved");
+      },
+      std::chrono::seconds(1), &retained));
+  EXPECT_GT(IntField(retained, "resolved_at_ms"), 0);
 }
 
 TEST_F(HubBlackBoxTest, MachineRevocationDisconnectsAndPersists) {
@@ -5324,6 +5510,7 @@ TEST(HubProcessTest, RejectsInvalidLimitsAndShowsHelp) {
     EXPECT_NE(help.find("--token-budget-tokens"), std::string::npos);
     EXPECT_NE(help.find("--event-retention-ms"), std::string::npos);
     EXPECT_NE(help.find("--message-retention-ms"), std::string::npos);
+    EXPECT_NE(help.find("--alert-retention-ms"), std::string::npos);
     EXPECT_NE(help.find("--forge-url"), std::string::npos);
     EXPECT_NE(help.find("--forge-token"), std::string::npos);
     EXPECT_NE(help.find("--forge-repo"), std::string::npos);
@@ -5349,6 +5536,10 @@ TEST(HubProcessTest, RejectsInvalidLimitsAndShowsHelp) {
       {"--message-retention-ms", "31536000001"},
       {"--message-retention-ms", "abc"},
       {"--message-retention-ms", "1.5"},
+      {"--alert-retention-ms", "-1"},
+      {"--alert-retention-ms", "31536000001"},
+      {"--alert-retention-ms", "abc"},
+      {"--alert-retention-ms", "1.5"},
   };
   for (const Case& test_case : cases) {
     const std::string log_path = temp_dir + "/invalid.log";
@@ -5389,6 +5580,7 @@ TEST(HubProcessTest, RejectsInvalidLimitsAndShowsHelp) {
          "--operator-token", kOperatorToken, "--worker-token",
          std::string("machine-a=") + kWorkerTokenA, "--event-retention-ms",
          valid_retention_values[i], "--message-retention-ms",
+         valid_retention_values[i], "--alert-retention-ms",
          valid_retention_values[i]},
         log_path));
     const bool healthy = WaitForHealth(port, std::chrono::seconds(5));
