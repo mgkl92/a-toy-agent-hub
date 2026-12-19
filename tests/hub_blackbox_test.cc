@@ -1224,6 +1224,34 @@ class HubBlackBoxTest : public ::testing::Test {
     }
   }
 
+  bool WaitForMessageAbsent(const std::string& cookie,
+                            std::int64_t message_id,
+                            std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      boost::json::value value;
+      const bool have_snapshot =
+          GetApiJson(cookie, "/api/messages", &value) && value.is_array();
+      if (have_snapshot) {
+        bool found = false;
+        for (const boost::json::value& item : value.get_array()) {
+          if (item.is_object() &&
+              IntField(item.as_object(), "id") == message_id) {
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          return true;
+        }
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+
   bool GetApiJson(const std::string& cookie, const std::string& target,
                   boost::json::value* out) {
     HttpResponse response;
@@ -2285,6 +2313,169 @@ TEST_F(HubBlackBoxTest, EventRetentionZeroDisablesPruning) {
   ASSERT_TRUE(GetApi(cookie, "/api/events?q=disabled", &response));
   ASSERT_EQ(response.status, 200u);
   EXPECT_EQ(ParseArray(response.body).size(), 1u);
+}
+
+TEST_F(HubBlackBoxTest, MessageRetentionPrunesConsumedMessagesOnly) {
+  process_.Stop(false);
+  ResetHubStorage();
+  port_ = PickFreePort();
+  ASSERT_NE(port_, 0);
+  std::string error;
+  ASSERT_TRUE(StartHub(port_, &error, kWorkerTokenA,
+                       {"--message-retention-ms", "2000"}))
+      << error;
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartWorker("run"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  HttpResponse response;
+  auto post_message = [&](const std::string& machine,
+                          const std::string& session,
+                          const std::string& body,
+                          std::int64_t* message_id) {
+    boost::json::object payload;
+    payload["target_machine_id"] = machine;
+    payload["target_session_id"] = session;
+    payload["body"] = body;
+    if (!PostApi(cookie, "/api/messages", protocol::SerializeJson(payload),
+                 &response) ||
+        response.status != 200u) {
+      return false;
+    }
+    const boost::json::object envelope = ParseObject(response.body);
+    *message_id = IntField(ObjectField(envelope, "message"), "id");
+    return *message_id > 0;
+  };
+
+  const std::string auth = std::string("Bearer ") + kIngestToken;
+  auto ack_message = [&](const std::string& session,
+                         std::int64_t message_id) {
+    boost::json::object ack_body;
+    ack_body["session_id"] = session;
+    ack_body["message_id"] = message_id;
+    HttpResponse ack_response;
+    return HttpRequest(worker_ingest_port_, "POST", "/inbox/ack",
+                       protocol::SerializeJson(ack_body),
+                       {{"Authorization", auth},
+                        {"Content-Type", "application/json"}},
+                       &ack_response) &&
+           ack_response.status == 200u;
+  };
+
+  std::int64_t consumed_id = 0;
+  ASSERT_TRUE(post_message("machine-a", "retention-session",
+                           "consumed old", &consumed_id));
+  ASSERT_TRUE(WaitForMessageState(cookie, consumed_id, "delivered",
+                                  std::chrono::seconds(5)));
+  ASSERT_TRUE(ack_message("retention-session", consumed_id));
+  ASSERT_TRUE(WaitForMessageState(cookie, consumed_id, "consumed",
+                                  std::chrono::seconds(2)));
+
+  std::int64_t delivered_id = 0;
+  ASSERT_TRUE(post_message("machine-a", "retention-session",
+                           "delivered survivor", &delivered_id));
+  ASSERT_TRUE(WaitForMessageState(cookie, delivered_id, "delivered",
+                                  std::chrono::seconds(5)));
+  WsClient worker_b;
+  ASSERT_TRUE(ConnectAndRegisterWorker(&worker_b, kWorkerTokenB,
+                                       "machine-b"));
+  std::int64_t queued_id = 0;
+  ASSERT_TRUE(post_message("machine-b", "offline-session",
+                           "queued survivor", &queued_id));
+  ASSERT_TRUE(WaitForMessageState(cookie, queued_id, "queued",
+                                  std::chrono::seconds(2)));
+
+  ASSERT_TRUE(WaitForMessageAbsent(cookie, consumed_id,
+                                   std::chrono::seconds(6)))
+      << ReadFileOrEmpty(log_path_);
+  boost::json::object delivered_survivor;
+  ASSERT_TRUE(WaitForMessageState(cookie, delivered_id, "delivered",
+                                  std::chrono::seconds(1),
+                                  &delivered_survivor));
+  EXPECT_EQ(StringField(delivered_survivor, "body"),
+            "delivered survivor");
+  boost::json::object queued_survivor;
+  ASSERT_TRUE(WaitForMessageState(cookie, queued_id, "queued",
+                                  std::chrono::seconds(1),
+                                  &queued_survivor));
+  EXPECT_EQ(StringField(queued_survivor, "body"), "queued survivor");
+
+  std::int64_t fresh_consumed_id = 0;
+  ASSERT_TRUE(post_message("machine-a", "retention-session",
+                           "fresh consumed", &fresh_consumed_id));
+  ASSERT_TRUE(WaitForMessageState(cookie, fresh_consumed_id, "delivered",
+                                  std::chrono::seconds(5)));
+  ASSERT_TRUE(ack_message("retention-session", fresh_consumed_id));
+  ASSERT_TRUE(WaitForMessageState(cookie, fresh_consumed_id, "consumed",
+                                  std::chrono::seconds(2)));
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  boost::json::object fresh_consumed;
+  ASSERT_TRUE(WaitForMessageState(cookie, fresh_consumed_id, "consumed",
+                                  std::chrono::seconds(1),
+                                  &fresh_consumed));
+  EXPECT_EQ(StringField(fresh_consumed, "body"), "fresh consumed");
+  ASSERT_TRUE(WaitForMessageState(cookie, delivered_id, "delivered",
+                                  std::chrono::seconds(1)));
+  ASSERT_TRUE(WaitForMessageState(cookie, queued_id, "queued",
+                                  std::chrono::seconds(1)));
+}
+
+TEST_F(HubBlackBoxTest, MessageRetentionZeroDisablesPruning) {
+  process_.Stop(false);
+  ResetHubStorage();
+  port_ = PickFreePort();
+  ASSERT_NE(port_, 0);
+  std::string error;
+  ASSERT_TRUE(StartHub(port_, &error, kWorkerTokenA,
+                       {"--message-retention-ms", "0"}))
+      << error;
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartWorker("run"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  boost::json::object payload;
+  payload["target_machine_id"] = "machine-a";
+  payload["target_session_id"] = "disabled-retention-session";
+  payload["body"] = "do not prune";
+  HttpResponse response;
+  ASSERT_TRUE(PostApi(cookie, "/api/messages",
+                      protocol::SerializeJson(payload), &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const std::int64_t message_id = IntField(
+      ObjectField(ParseObject(response.body), "message"), "id");
+  ASSERT_GT(message_id, 0);
+  ASSERT_TRUE(WaitForMessageState(cookie, message_id, "delivered",
+                                  std::chrono::seconds(5)));
+  boost::json::object ack_body;
+  ack_body["session_id"] = "disabled-retention-session";
+  ack_body["message_id"] = message_id;
+  ASSERT_TRUE(HttpRequest(
+      worker_ingest_port_, "POST", "/inbox/ack",
+      protocol::SerializeJson(ack_body),
+      {{"Authorization", std::string("Bearer ") + kIngestToken},
+       {"Content-Type", "application/json"}},
+      &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  ASSERT_TRUE(WaitForMessageState(cookie, message_id, "consumed",
+                                  std::chrono::seconds(2)));
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+  boost::json::object retained;
+  ASSERT_TRUE(WaitForMessageState(cookie, message_id, "consumed",
+                                  std::chrono::seconds(1), &retained));
+  EXPECT_EQ(StringField(retained, "body"), "do not prune");
 }
 
 TEST_F(HubBlackBoxTest, MachineRevocationDisconnectsAndPersists) {
@@ -5132,6 +5323,7 @@ TEST(HubProcessTest, RejectsInvalidLimitsAndShowsHelp) {
     EXPECT_NE(help.find("--heartbeat-lost-ms"), std::string::npos);
     EXPECT_NE(help.find("--token-budget-tokens"), std::string::npos);
     EXPECT_NE(help.find("--event-retention-ms"), std::string::npos);
+    EXPECT_NE(help.find("--message-retention-ms"), std::string::npos);
     EXPECT_NE(help.find("--forge-url"), std::string::npos);
     EXPECT_NE(help.find("--forge-token"), std::string::npos);
     EXPECT_NE(help.find("--forge-repo"), std::string::npos);
@@ -5153,6 +5345,10 @@ TEST(HubProcessTest, RejectsInvalidLimitsAndShowsHelp) {
       {"--event-retention-ms", "31536000001"},
       {"--event-retention-ms", "abc"},
       {"--event-retention-ms", "1.5"},
+      {"--message-retention-ms", "-1"},
+      {"--message-retention-ms", "31536000001"},
+      {"--message-retention-ms", "abc"},
+      {"--message-retention-ms", "1.5"},
   };
   for (const Case& test_case : cases) {
     const std::string log_path = temp_dir + "/invalid.log";
@@ -5192,6 +5388,7 @@ TEST(HubProcessTest, RejectsInvalidLimitsAndShowsHelp) {
              ".sqlite3",
          "--operator-token", kOperatorToken, "--worker-token",
          std::string("machine-a=") + kWorkerTokenA, "--event-retention-ms",
+         valid_retention_values[i], "--message-retention-ms",
          valid_retention_values[i]},
         log_path));
     const bool healthy = WaitForHealth(port, std::chrono::seconds(5));

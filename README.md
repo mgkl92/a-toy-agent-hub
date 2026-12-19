@@ -67,11 +67,13 @@ Implemented and exercised by the black-box test suite:
   read-only snapshot connections and transactional startup migrations.
   Snapshot queries run on the database worker thread, never on the
   io_context, and all database handlers complete asynchronously. A steady
-  timer runs the lease/gate expiry sweep and prunes events older than
-  `--event-retention-ms` asynchronously; pruning removes full-text index
-  entries while preserving session cursor/state/usage, alerts, tasks and
-  checkpoints, and replayed events at or below the preserved session cursor
-  stay acknowledged and ignored.
+  timer runs the lease/gate expiry sweep, prunes events older than
+  `--event-retention-ms`, and deletes consumed agent messages whose
+  consumption time is older than `--message-retention-ms` asynchronously;
+  event pruning removes full-text index entries while preserving session
+  cursor/state/usage, alerts, tasks and checkpoints, and replayed events at or
+  below the preserved session cursor stay acknowledged and ignored. Queued
+  and delivered agent messages are never pruned regardless of age.
 - The hub refuses to bind anywhere except loopback or Tailscale addresses,
   and handles termination signals by cancelling timers/sockets, closing live
   connections, draining queued database work and exiting cleanly; a second
@@ -412,7 +414,9 @@ alert and offline threshold, default 15000, range 1..86400000),
 `--token-budget-tokens N` (reported per-session token budget alert threshold,
 default 1000000, range 1..1000000000000), `--event-retention-ms N` (delete
 ledger events older than N milliseconds, default 604800000 (7 days), range
-0..31536000000, 0 disables), `--git-repo NAME=PATH` (bare
+0..31536000000, 0 disables), `--message-retention-ms N` (delete consumed
+agent messages whose consumption time is older than N milliseconds, default
+604800000 (7 days), range 0..31536000000, 0 disables), `--git-repo NAME=PATH` (bare
 repository whose managed `pre-receive` hook enforces push policy; repeatable),
 `--protected-branch NAME` (repeatable, defaults to `main` and `master`),
 `--forge-url URL`, `--forge-token TOKEN` and repeatable `--forge-repo
@@ -583,10 +587,13 @@ The inbox returns up to 100 delivered unconsumed messages in id order;
 acknowledging marks the message `consumed` with a timestamp, is idempotent,
 and returns the consumed record (`{ok, message}`). Messages that are still
 queued cannot be consumed (`409 invalid_state`), and acknowledgements for
-another session or unknown id return `404 message_not_found`. The Kilocode
-VS Code adapter uses these same loopback endpoints: `Agent Hub: Send Message`
-posts to `/messages`, and `Agent Hub: Inbox` copies a selected message body
-to the clipboard before acknowledging it through `/inbox/ack`.
+another session or unknown id return `404 message_not_found`. Consumed
+messages whose consumption time is older than `--message-retention-ms`
+(default 604800000, `0` disables) are deleted by maintenance sweeps; queued
+and delivered unconsumed messages are never pruned. The Kilocode VS Code
+adapter uses these same loopback endpoints: `Agent Hub: Send Message` posts
+to `/messages`, and `Agent Hub: Inbox` copies a selected message body to the
+clipboard before acknowledging it through `/inbox/ack`.
 
 ## Pi extension
 

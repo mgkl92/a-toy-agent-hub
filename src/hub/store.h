@@ -331,6 +331,12 @@ class Store {
   // retention_ms <= 0 disables pruning. Returns the number removed.
   void PruneEventsAsync(std::int64_t now_ms, std::int64_t retention_ms,
                         ResultCompletion<int> complete);
+  // Deletes consumed agent messages whose consumption time is older than
+  // retention_ms. Queued and delivered messages are never pruned.
+  // retention_ms <= 0 disables pruning. Returns the number removed.
+  void PruneAgentMessagesAsync(std::int64_t now_ms,
+                               std::int64_t retention_ms,
+                               ResultCompletion<int> complete);
 
   // Loads a task's owning session events for a worker-side handoff export.
   void PrepareCheckpointExportAsync(
