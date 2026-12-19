@@ -3788,7 +3788,7 @@ TEST_F(HubBlackBoxTest, GateExpiresAsDenied) {
   ASSERT_NE(port_, 0);
   std::string error_text;
   ASSERT_TRUE(StartHub(port_, &error_text, kWorkerTokenA,
-                       {"--gate-ttl-ms", "150"}))
+                       {"--gate-ttl-ms", "1000"}))
       << error_text;
   const std::string cookie = LoginCookie();
   ASSERT_FALSE(cookie.empty());
