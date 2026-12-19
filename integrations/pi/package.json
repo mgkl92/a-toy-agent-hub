@@ -1,0 +1,16 @@
+{
+  "name": "pi-agent-hub",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Pi extension that reports session activity to a self-hosted Agent Hub worker and consumes agent messages, with a Pi Web panel card.",
+  "keywords": [
+    "pi-package",
+    "pi-web"
+  ],
+  "pi": {
+    "extensions": [
+      "./agent-hub.ts"
+    ]
+  }
+}

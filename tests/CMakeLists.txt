@@ -86,4 +86,13 @@ if(AGENT_HUB_NODE_EXECUTABLE)
     )
     set_tests_properties(pi_extension PROPERTIES TIMEOUT 30)
   endif()
+  add_test(
+    NAME kilocode_extension
+    COMMAND "${AGENT_HUB_NODE_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/kilocode_extension_test.mjs"
+            "${PROJECT_SOURCE_DIR}/integrations/kilocode"
+            "$<TARGET_FILE:agent_hub_hub>"
+            "$<TARGET_FILE:agent_hub_worker>"
+  )
+  set_tests_properties(kilocode_extension PROPERTIES TIMEOUT 45)
 endif()

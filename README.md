@@ -99,19 +99,32 @@ Implemented and exercised by the black-box test suite:
   marks a delivered message consumed idempotently (`agent_message_consume` /
   `agent_message_consumed`). Authenticated `GET /healthz` reports local
   readiness. Non-loopback ingest bind addresses are rejected.
-- Pi extension (`integrations/pi/agent-hub.ts`) for the worker's loopback
-  endpoint: posts session lifecycle (`session_start`, `session_info_changed`,
-  `session_compact`, `agent_start`, `agent_settled`, `session_shutdown`), tool
-  (`tool_call`, `tool_result`) and `usage` events using a bounded asynchronous
-  queue. Configuration comes from `AGENT_HUB_INGEST_URL`,
-  `AGENT_HUB_INGEST_TOKEN` and optional `AGENT_HUB_SESSION_ID` (set by the
-  worker for launch-mode tasks); non-loopback URLs or a missing token disable
-  reporting without affecting pi, and the local JSONL transcript is never
-  touched. While a session is active the extension also polls the worker's
-  session inbox, injects each delivered message into pi with
-  `pi.sendMessage` (`customType: "agent-hub-message"`, `display: true`,
-  `deliverAs: "steer"`, `triggerTurn: true`), and acknowledges it only after
-  injection succeeds.
+- Pi package (`integrations/pi/`) for the worker's loopback endpoint:
+  `agent-hub.ts` posts session lifecycle (`session_start`,
+  `session_info_changed`, `session_compact`, `agent_start`,
+  `agent_settled`, `session_shutdown`), tool (`tool_call`, `tool_result`) and
+  `usage` events using a bounded asynchronous queue. Configuration comes from
+  `AGENT_HUB_INGEST_URL`, `AGENT_HUB_INGEST_TOKEN` and optional
+  `AGENT_HUB_SESSION_ID` (set by the worker for launch-mode tasks);
+  non-loopback URLs or a missing token disable reporting without affecting
+  pi, and the local JSONL transcript is never touched. While a session is
+  active the extension also polls the worker's session inbox, injects each
+  delivered message into pi with `pi.sendMessage` (`customType:
+  "agent-hub-message"`, `display: true`, `deliverAs: "steer"`,
+  `triggerTurn: true`), and acknowledges it only after injection succeeds.
+- Pi Web panel card (`integrations/pi/web/agent-hub-card.ts`): the
+  `/agent-hub` command opens a right-panel card in Pi Web (and a plain
+  terminal fallback in the Pi CLI) showing configuration/status and recent
+  inbound messages, with a form that sends agent messages through the
+  extension's loopback `/messages` call. The card is a self-contained
+  sandboxed module with no network access; the bearer token stays in the
+  extension.
+- Kilocode VS Code adapter (`integrations/kilocode/`): commands to save the
+  ingest token in VS Code SecretStorage, attach the current kilocode session
+  to an attach task through loopback `POST /attach`, and report task summaries
+  as `task_summary` events through loopback `POST /events`. Loopback URL and
+  bearer token checks match the Pi extension; it never parses kilocode's
+  internal storage or controls its process.
 - Worker task execution loop (enabled by `--runtime-command` in `run` mode):
   polls the next eligible task with `task_claim`, advances it to `running`,
   acquires/renews/releases its path-scope leases, creates or reuses a per-task
@@ -361,10 +374,10 @@ worker service entry redirects stdout/stderr to
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs the same black-box and pi extension tests on
-Linux, macOS and Windows (MinGW-w64 via MSYS2), installs each platform
-package, and uploads it as a workflow artifact. Linux additionally runs an
-ASan/UBSan build, a clang-tidy job over `src/*.cc`, and a lightweight
+`.github/workflows/ci.yml` runs the same black-box, pi extension and kilocode
+adapter tests on Linux, macOS and Windows (MinGW-w64 via MSYS2), installs each
+platform package, and uploads it as a workflow artifact. Linux additionally
+runs an ASan/UBSan build, a clang-tidy job over `src/*.cc`, and a lightweight
 `linux-repo-hygiene` job that bootstraps the pre-commit hook and runs the
 checker and shell self-test on a fresh Linux checkout.
 
@@ -537,8 +550,17 @@ another session or unknown id return `404 message_not_found`.
 
 ## Pi extension
 
-Copy `integrations/pi/agent-hub.ts` to `~/.pi/agent/extensions/agent-hub.ts`
-(or a project's `.pi/extensions/`) and point it at a running worker:
+Install `integrations/pi/` as a local pi package from the repository root:
+
+```bash
+pi install ./integrations/pi
+```
+
+Alternatively copy the whole folder into `~/.pi/agent/extensions/` or a
+project's `.pi/extensions/`; copying only `agent-hub.ts` still works for the
+CLI, but the Pi Web `/agent-hub` card needs `package.json` and
+`web/agent-hub-card.ts` beside it. Then point the extension at a running
+worker:
 
 ```bash
 export AGENT_HUB_INGEST_URL=http://127.0.0.1:8788
@@ -588,6 +610,63 @@ displayed `agent-hub-message` custom message (steer, trigger a turn), then
 acknowledged with `POST /inbox/ack`. Failed acknowledgements retry on later
 polls without re-injecting, and inbox failures never block the agent loop.
 
+### Pi Web panel
+
+Run `/agent-hub` in an interactive pi session. In the Pi CLI the command
+opens a plain terminal panel that shows status, worker origin, session id,
+recent inbound messages and send status; press `q` or Esc to close. In Pi Web
+the same command claims a right-panel web card (`pi-web/v1/claim-ui`) that
+shows the same state and adds a form to send a message to another session:
+
+- Target machine, target session and message body are required; the extension
+  validates them and posts `{session_id, target_machine_id,
+  target_session_id, body}` to the worker loopback `/messages` endpoint with a
+  2 s timeout.
+- Recent inbound messages injected by the inbox consumer (up to 20, body
+  truncated to 500 characters) are listed newest first with sender and time.
+- When `AGENT_HUB_INGEST_TOKEN` is missing or the URL is not a loopback origin,
+  the panel opens disabled and shows the reason instead of sending.
+- The web card is self-contained with no imports and no network access; all
+  network calls stay in the pi extension, the bearer token never appears in
+  the card's props or UI text, and the card follows Pi Web theme variables.
+
+## Kilocode VS Code adapter
+
+`integrations/kilocode/` is a plain VS Code extension (no build step) that
+acts as a thin operator-invoked bridge for a kilocode session running in VS
+Code or Remote-SSH. It never reads kilocode's internal storage or controls
+its process. Copy the folder into the VS Code extensions directory of the
+machine running the extension host (on Remote-SSH that is the remote host),
+for example `~/.vscode/extensions/agent-hub-kilocode-0.1.0` (on Windows
+`%USERPROFILE%\.vscode\extensions\agent-hub-kilocode-0.1.0`), or launch VS
+Code with `--extensionDevelopmentPath=/path/to/integrations/kilocode` and
+reload. Its commands are:
+
+- **Agent Hub: Set Ingest Token** stores the worker ingest token in VS Code
+  SecretStorage; leaving the input empty clears it. The token is also read
+  from `AGENT_HUB_INGEST_TOKEN`; it is never stored in settings.
+- **Agent Hub: Attach Session** prompts for a session id the first time (then
+  remembers it in workspace state) and a password-masked attach code, and
+  calls the worker loopback `POST /attach` with `{attach_code, session_id,
+  runtime, label}`. The worker binds the session to the pending attach task,
+  records the session row with runtime `kilocode` by default, and the task
+  branch is `agent/<machine_id>-<task_id>`.
+- **Agent Hub: Report Task Summary** prompts for a summary (1..16384
+  characters) and posts `{session_id, event_type: "task_summary", payload:
+  {runtime, summary, label?}}` to loopback `/events`, so the summary appears
+  in the hub's session timeline and full-text search.
+
+Settings (`agentHub.ingestUrl` default `http://127.0.0.1:8788`,
+`agentHub.sessionId`, `agentHub.runtime` default `kilocode`, `agentHub.label`
+default the workspace folder name) can be overridden with
+`AGENT_HUB_INGEST_URL`, `AGENT_HUB_SESSION_ID`, `AGENT_HUB_LABEL` and
+`AGENT_HUB_INGEST_TOKEN`. The ingest URL must be an `http://` loopback origin
+(`127.0.0.0/8`, `localhost` or `[::1]`) with no credentials, path, query or
+fragment. Every loopback request uses `Authorization: Bearer <token>` with a
+2 s timeout and surfaces failures as VS Code error notifications without
+logging the token. The adapter does not poll the inbox or forward arbitrary
+transcript events.
+
 ## Repository layout
 
 - `.github/workflows/ci.yml` - Linux/macOS/Windows CI matrix, ASan/UBSan,
@@ -596,9 +675,12 @@ polls without re-injecting, and inbox failures never block the agent loop.
   script.
 - `packaging/` - OS service installers for systemd, launchd and Windows SCM.
 - `scripts/` - repository hygiene checker and setup script.
-- `integrations/pi/` – pi extension that forwards session lifecycle, tool
-  and usage events to the worker loopback endpoint and consumes the session's
-  agent message inbox.
+- `integrations/pi/` – pi package with the extension that forwards session
+  lifecycle, tool and usage events to the worker loopback endpoint, consumes
+  the session's agent message inbox, and provides the `/agent-hub` terminal
+  panel and Pi Web card.
+- `integrations/kilocode/` – thin VS Code extension for operator-invoked
+  attach-task binding and task-summary reporting.
 - `src/common/` – logging, crypto helpers (SHA-256, RNG, constant-time
   compare), clock, path-glob validation/overlap, Boost exception
   termination hooks.

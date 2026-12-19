@@ -22,6 +22,17 @@ const extensionModule = await import(
 );
 const factory = extensionModule.default;
 assert.equal(typeof factory, "function");
+const cardModule = await import(
+  pathToFileURL(
+    path.resolve(
+      path.dirname(path.resolve(extensionPath)),
+      "web",
+      "agent-hub-card.ts"
+    )
+  ).href
+);
+const cardFactory = cardModule.default;
+assert.equal(typeof cardFactory, "function");
 
 const envKeys = [
   "AGENT_HUB_INGEST_URL",
@@ -260,8 +271,12 @@ async function fetchSessions(hub) {
 function createFakePi() {
   const handlers = new Map();
   const sentMessages = [];
+  const commands = new Map();
+  const emittedEvents = [];
   return {
     sentMessages,
+    commands,
+    emittedEvents,
     api: {
       on(name, handler) {
         const list = handlers.get(name) ?? [];
@@ -271,6 +286,17 @@ function createFakePi() {
       },
       sendMessage(message, options) {
         sentMessages.push({ message, options });
+      },
+      registerCommand(name, spec) {
+        commands.set(name, spec);
+      },
+      events: {
+        emit(name, payload) {
+          emittedEvents.push({ name, payload });
+        },
+        on() {
+          return () => {};
+        },
       },
     },
     async emit(name, event, ctx) {
@@ -288,8 +314,15 @@ function createFakeContext({
   throwOnContextUsage = false,
 } = {}) {
   const notifications = [];
+  const customControls = {
+    calls: 0,
+    renderCount: 0,
+    lastComponent: null,
+    closeLast: null,
+  };
   return {
     notifications,
+    customControls,
     ctx: {
       cwd: "/repo",
       hasUI,
@@ -304,6 +337,28 @@ function createFakeContext({
       ui: {
         notify(message, type) {
           notifications.push({ message, type });
+        },
+        custom(factory) {
+          customControls.calls += 1;
+          let resolveDone;
+          const done = new Promise((resolve) => {
+            resolveDone = resolve;
+          });
+          const tui = {
+            requestRender() {
+              customControls.renderCount += 1;
+            },
+          };
+          const component = factory(tui, {}, {}, resolveDone);
+          customControls.lastComponent = component;
+          customControls.closeLast = () => {
+            if (component && typeof component.handleInput === "function") {
+              component.handleInput("q");
+            } else {
+              resolveDone();
+            }
+          };
+          return done;
         },
       },
       getContextUsage: () => {
@@ -688,6 +743,153 @@ async function runInboxScenario(hub, ingestPort, spoolPath) {
   }
 }
 
+async function runPanelScenario(hub, ingestPort, spoolPath) {
+  setEnv({
+    AGENT_HUB_INGEST_URL: `http://127.0.0.1:${ingestPort}`,
+    AGENT_HUB_INGEST_TOKEN: "test-ingest-token",
+    AGENT_HUB_SESSION_ID: "panel-session",
+  });
+  let workerProcess = null;
+  try {
+    workerProcess = await startWorker(hub.wsUrl, ingestPort, spoolPath);
+    const fake = createFakePi();
+    factory(fake.api);
+    const command = fake.commands.get("agent-hub");
+    assert.ok(command);
+    assert.equal(typeof command.handler, "function");
+    const { ctx, customControls } = createFakeContext({
+      hasUI: true,
+      localSessionId: "pi-local-panel",
+    });
+    await fake.emit(
+      "session_start",
+      { type: "session_start", reason: "startup" },
+      ctx
+    );
+    await waitForEvents(hub, "panel-session", 1);
+
+    const commandPromise = command.handler("", ctx);
+    const claim = await waitFor(
+      () =>
+        fake.emittedEvents.find(
+          (item) => item.name === "pi-web/v1/claim-ui"
+        ),
+      2000,
+      "pi-web ui claim"
+    );
+    assert.equal(claim.payload.entry, "./web/agent-hub-card.ts");
+    assert.equal(claim.payload.placement, "panel");
+    assert.equal(typeof claim.payload.props, "function");
+    assert.equal(typeof claim.payload.onMessage, "function");
+    let state = claim.payload.props();
+    assert.equal(state.enabled, true);
+    assert.equal(state.ingest_url, `http://127.0.0.1:${ingestPort}`);
+    assert.equal(state.session_id, "panel-session");
+    assert.deepEqual(state.messages, []);
+    assert.equal(state.status.kind, "idle");
+    assert.equal(customControls.calls, 1);
+    assert.ok(customControls.lastComponent);
+
+    const sendResponse = await fetch(
+      `http://127.0.0.1:${ingestPort}/messages`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-ingest-token",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          session_id: "sender-session",
+          target_machine_id: "machine-a",
+          target_session_id: "panel-session",
+          body: "hello panel card",
+        }),
+      }
+    );
+    assert.equal(sendResponse.status, 200);
+    const inbound = await sendResponse.json();
+    await waitFor(
+      () => fake.sentMessages.length >= 1,
+      10000,
+      "panel message injection"
+    );
+    state = await waitFor(
+      () => {
+        const current = claim.payload.props();
+        return current.messages.length === 1 ? current : null;
+      },
+      5000,
+      "panel recent message"
+    );
+    assert.equal(state.messages[0].id, inbound.message.id);
+    assert.equal(state.messages[0].from_machine_id, "machine-a");
+    assert.equal(state.messages[0].from_session_id, "sender-session");
+    assert.equal(state.messages[0].body, "hello panel card");
+    const rendered = customControls.lastComponent.render(100).join("\n");
+    assert.match(rendered, /hello panel card/);
+    assert.match(rendered, /panel-session/);
+
+    await claim.payload.onMessage({
+      type: "send",
+      target_machine_id: "",
+      target_session_id: "panel-session",
+      body: "missing target",
+    });
+    state = await waitFor(
+      () => {
+        const current = claim.payload.props();
+        return current.status.kind === "error" ? current : null;
+      },
+      2000,
+      "panel validation error"
+    );
+    assert.match(state.status.text, /required/i);
+
+    await claim.payload.onMessage({
+      type: "send",
+      target_machine_id: "machine-a",
+      target_session_id: "echo-session",
+      body: "hello from panel",
+    });
+    state = await waitFor(
+      () => {
+        const current = claim.payload.props();
+        return current.status.kind === "ok" ? current : null;
+      },
+      5000,
+      "panel message send"
+    );
+    assert.match(state.status.text, /queued/i);
+    const messagesResponse = await fetch(`${hub.url}/api/messages`, {
+      headers: { Cookie: hub.cookie },
+    });
+    assert.equal(messagesResponse.status, 200);
+    const messages = await messagesResponse.json();
+    const outbound = messages.find(
+      (item) =>
+        item.to_machine_id === "machine-a" &&
+        item.to_session_id === "echo-session"
+    );
+    assert.ok(outbound);
+    assert.equal(outbound.body, "hello from panel");
+    assert.equal(outbound.from_machine_id, "machine-a");
+    assert.equal(outbound.from_session_id, "panel-session");
+    assert.notEqual(outbound.state, "consumed");
+
+    customControls.closeLast();
+    await commandPromise;
+
+    await fake.emit(
+      "session_shutdown",
+      { type: "session_shutdown", reason: "quit" },
+      ctx
+    );
+    await waitForEvents(hub, "panel-session", 3);
+  } finally {
+    await stopProcess(workerProcess);
+  }
+}
+
 async function runLocalSessionScenario(hub, ingestPort, spoolPath) {
   setEnv({
     AGENT_HUB_INGEST_URL: `http://127.0.0.1:${ingestPort}`,
@@ -876,6 +1078,178 @@ async function runInboxAckRetryScenario() {
   }
 }
 
+class FakeElement {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.className = "";
+    this.textContent = "";
+    this.children = [];
+    this.parentNode = null;
+    this.hidden = false;
+    this.disabled = false;
+    this.value = "";
+    this.type = "";
+    this.placeholder = "";
+    this.autocomplete = "";
+    this.spellcheck = false;
+    this.rows = 0;
+    this.listeners = new Map();
+    this.attributes = new Map();
+  }
+  appendChild(child) {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+  append(...nodes) {
+    for (const node of nodes) this.appendChild(node);
+  }
+  removeChild(child) {
+    const index = this.children.indexOf(child);
+    if (index >= 0) this.children.splice(index, 1);
+    child.parentNode = null;
+    return child;
+  }
+  remove() {
+    if (this.parentNode) this.parentNode.removeChild(this);
+  }
+  get firstChild() {
+    return this.children.length > 0 ? this.children[0] : null;
+  }
+  addEventListener(type, listener) {
+    const list = this.listeners.get(type) ?? [];
+    list.push(listener);
+    this.listeners.set(type, list);
+  }
+  dispatch(type, event) {
+    for (const listener of this.listeners.get(type) ?? []) {
+      listener(event);
+    }
+  }
+  setAttribute(name, value) {
+    this.attributes.set(name, String(value));
+  }
+  allText() {
+    let text = this.textContent;
+    for (const child of this.children) text += "\n" + child.allText();
+    return text;
+  }
+  findAll(tag) {
+    const matches = [];
+    const wanted = tag.toUpperCase();
+    for (const child of this.children) {
+      if (child.tagName === wanted) matches.push(child);
+      matches.push(...child.findAll(tag));
+    }
+    return matches;
+  }
+}
+
+async function runWebCardScenario() {
+  const previousDocument = globalThis.document;
+  const head = new FakeElement("head");
+  globalThis.document = {
+    head,
+    createElement(tag) {
+      return new FakeElement(tag);
+    },
+  };
+  try {
+    const sent = [];
+    let cancelled = false;
+    const container = new FakeElement("div");
+    const initial = {
+      el: container,
+      props: {
+        enabled: false,
+        ingest_url: "http://127.0.0.1:8788",
+        session_id: "s1",
+        reason: "ingest token missing",
+        messages: [],
+        status: { kind: "idle", text: "" },
+      },
+      send(message) {
+        sent.push(message);
+        return true;
+      },
+      cancel() {
+        cancelled = true;
+        return true;
+      },
+    };
+    const instance = cardFactory(initial);
+    assert.equal(container.children.length, 1);
+    const root = container.children[0];
+    let text = root.allText();
+    assert.match(text, /ingest token missing/);
+    assert.match(text, /Disabled/);
+    assert.match(text, /No messages received/);
+    const sendButton = root
+      .findAll("button")
+      .find((button) => button.textContent === "Send message");
+    assert.ok(sendButton);
+    assert.equal(sendButton.disabled, true);
+
+    instance.update({
+      ...initial,
+      props: {
+        enabled: true,
+        ingest_url: "http://127.0.0.1:8788",
+        session_id: "s1",
+        reason: "",
+        messages: [
+          {
+            id: 9,
+            from_machine_id: "machine-b",
+            from_session_id: "sender-session",
+            body: "hello web card",
+            created_at_ms: 1234,
+          },
+        ],
+        status: { kind: "ok", text: "Message queued (#9)." },
+      },
+    });
+    text = root.allText();
+    assert.match(text, /Enabled/);
+    assert.match(text, /hello web card/);
+    assert.match(text, /Message queued/);
+    const inputs = root.findAll("input");
+    const bodyInput = root.findAll("textarea")[0];
+    assert.equal(inputs.length, 2);
+    assert.ok(bodyInput);
+    assert.equal(inputs[0].disabled, false);
+    assert.equal(sendButton.disabled, false);
+    inputs[0].value = "machine-b";
+    inputs[1].value = "target-session";
+    bodyInput.value = "outbound body";
+    root.findAll("form")[0].dispatch("submit", { preventDefault() {} });
+    assert.deepEqual(sent, [
+      {
+        type: "send",
+        target_machine_id: "machine-b",
+        target_session_id: "target-session",
+        body: "outbound body",
+      },
+    ]);
+    const closeButton = root
+      .findAll("button")
+      .find((button) => button.textContent === "Close");
+    assert.ok(closeButton);
+    closeButton.dispatch("click", {});
+    assert.equal(cancelled, true);
+    assert.equal(head.children.length, 1);
+    instance.dispose();
+    assert.equal(head.children.length, 0);
+  } finally {
+    if (previousDocument === undefined) {
+      delete globalThis.document;
+    } else {
+      globalThis.document = previousDocument;
+    }
+  }
+}
+
 async function runDisabledScenarios() {
   setEnv({
     AGENT_HUB_INGEST_URL: "http://127.0.0.1:8788",
@@ -891,6 +1265,22 @@ async function runDisabledScenarios() {
   );
   assert.equal(missingCtx.notifications.length, 1);
   assert.equal(missingCtx.notifications[0].type, "warning");
+  const missingCommand = missingToken.commands.get("agent-hub");
+  assert.ok(missingCommand);
+  const missingPanelPromise = missingCommand.handler("", missingCtx.ctx);
+  const missingClaim = await waitFor(
+    () =>
+      missingToken.emittedEvents.find(
+        (item) => item.name === "pi-web/v1/claim-ui"
+      ),
+    2000,
+    "disabled pi-web ui claim"
+  );
+  const missingPanel = missingClaim.payload.props();
+  assert.equal(missingPanel.enabled, false);
+  assert.match(missingPanel.reason, /AGENT_HUB_INGEST_TOKEN/);
+  missingCtx.customControls.closeLast();
+  await missingPanelPromise;
 
   const originalError = console.error;
   const logged = [];
@@ -946,6 +1336,7 @@ async function runDisabledScenarios() {
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-hub-pi-"));
 let hub = null;
 try {
+  await runWebCardScenario();
   await runDisabledScenarios();
   await runInboxAckRetryScenario();
   hub = await startHub(tempDir);
@@ -956,6 +1347,9 @@ try {
   const inboxIngestPort = await pickFreePort();
   const inboxSpoolPath = path.join(tempDir, "worker-inbox.spool");
   await runInboxScenario(hub, inboxIngestPort, inboxSpoolPath);
+  const panelIngestPort = await pickFreePort();
+  const panelSpoolPath = path.join(tempDir, "worker-panel.spool");
+  await runPanelScenario(hub, panelIngestPort, panelSpoolPath);
   console.log("pi extension tests passed");
 } finally {
   for (const key of envKeys) {

@@ -1,0 +1,58 @@
+{
+  "name": "agent-hub-kilocode",
+  "displayName": "Agent Hub for Kilocode",
+  "description": "Thin adapter that attaches a Kilocode VS Code session to an Agent Hub attach task and reports task summaries through the worker loopback API.",
+  "version": "0.1.0",
+  "private": true,
+  "publisher": "a-toy-agent-hub",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onCommand:agentHub.attachSession",
+    "onCommand:agentHub.reportTaskSummary",
+    "onCommand:agentHub.setIngestToken"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "agentHub.attachSession",
+        "title": "Agent Hub: Attach Session"
+      },
+      {
+        "command": "agentHub.reportTaskSummary",
+        "title": "Agent Hub: Report Task Summary"
+      },
+      {
+        "command": "agentHub.setIngestToken",
+        "title": "Agent Hub: Set Ingest Token"
+      }
+    ],
+    "configuration": {
+      "title": "Agent Hub",
+      "properties": {
+        "agentHub.ingestUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8788",
+          "description": "Loopback worker ingest URL. AGENT_HUB_INGEST_URL overrides this setting."
+        },
+        "agentHub.sessionId": {
+          "type": "string",
+          "default": "",
+          "description": "Agent Hub session ID for this workspace. AGENT_HUB_SESSION_ID overrides this setting."
+        },
+        "agentHub.runtime": {
+          "type": "string",
+          "default": "kilocode",
+          "description": "Runtime name reported when attaching the session."
+        },
+        "agentHub.label": {
+          "type": "string",
+          "default": "",
+          "description": "Optional session label shown in Agent Hub; defaults to the workspace folder name."
+        }
+      }
+    }
+  }
+}

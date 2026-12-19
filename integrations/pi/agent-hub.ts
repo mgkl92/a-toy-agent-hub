@@ -47,6 +47,10 @@ const INBOX_POLL_INTERVAL_MS = 500;
 const INBOX_REQUEST_TIMEOUT_MS = 2000;
 const MAX_TRACKED_MESSAGE_IDS = 512;
 const AGENT_MESSAGE_CUSTOM_TYPE = "agent-hub-message";
+const PANEL_RECENT_MESSAGE_LIMIT = 20;
+const PANEL_MESSAGE_BODY_CHARS = 500;
+const PANEL_REQUEST_TIMEOUT_MS = 2000;
+const MAX_OUTGOING_MESSAGE_CHARS = 65536;
 
 const MAX_ARG_STRING_CHARS = 1024;
 const MAX_ARG_DEPTH = 4;
@@ -58,6 +62,21 @@ const MAX_TOOL_RESULT_CHARS = 8192;
 type JsonRecord = Record<string, unknown>;
 type DeliveryOutcome = "ok" | "drop" | "retry";
 type UsageKind = "assistant" | "tool_result" | "compaction";
+type PanelStatusKind = "idle" | "ok" | "error" | "sending";
+
+interface PanelStatus {
+  kind: PanelStatusKind;
+  text: string;
+}
+
+interface PanelState {
+  enabled: boolean;
+  ingest_url: string;
+  session_id: string;
+  reason: string;
+  messages: JsonRecord[];
+  status: { kind: PanelStatusKind; text: string };
+}
 
 interface QueuedEvent {
   session_id: string;
@@ -543,6 +562,77 @@ class EventShipper {
   }
 }
 
+function fitTerminalLine(text: string, width: number): string {
+  const limit = Number.isFinite(width) && width > 0 ? Math.floor(width) : 80;
+  if (text.length <= limit) {
+    return text;
+  }
+  if (limit <= 1) {
+    return text.slice(0, limit);
+  }
+  return text.slice(0, limit - 1) + "...";
+}
+
+class TerminalAgentHubPanel {
+  private readonly getState_: () => PanelState;
+  private readonly onClose_: () => void;
+
+  constructor(
+    _theme: unknown,
+    getState: () => PanelState,
+    onClose: () => void
+  ) {
+    this.getState_ = getState;
+    this.onClose_ = onClose;
+  }
+
+  handleInput(data: string): void {
+    if (data === "q" || data === "\x1b") {
+      this.onClose_();
+    }
+  }
+
+  render(width: number): string[] {
+    const state = this.getState_();
+    const lines: string[] = [
+      "Agent Hub",
+      "status: " + (state.enabled ? "enabled" : "disabled"),
+    ];
+    if (!state.enabled && state.reason.length > 0) {
+      lines.push(state.reason);
+    }
+    lines.push("url: " + (state.ingest_url || "-"));
+    lines.push("session: " + (state.session_id || "-"));
+    if (state.status.text.length > 0) {
+      lines.push("panel: " + state.status.text);
+    }
+    lines.push("recent messages:");
+    if (state.messages.length === 0) {
+      lines.push("  (none)");
+    } else {
+      for (const message of state.messages) {
+        const id = typeof message.id === "number" ? message.id : "?";
+        const fromMachine =
+          typeof message.from_machine_id === "string"
+            ? message.from_machine_id
+            : "?";
+        const fromSession =
+          typeof message.from_session_id === "string"
+            ? message.from_session_id
+            : "?";
+        const body = typeof message.body === "string" ? message.body : "";
+        lines.push(`  #${id} ${fromMachine}/${fromSession}: ${body}`);
+      }
+    }
+    lines.push(
+      "Use /agent-hub in Pi Web for the interactive send panel. Press q or Esc to close."
+    );
+    return lines.map((line) => fitTerminalLine(line, width));
+  }
+
+  invalidate(): void {}
+}
+
 function formatAgentMessageContent(message: JsonRecord): string {
   const id = typeof message.id === "number" ? message.id : "?";
   const fromMachine =
@@ -563,6 +653,7 @@ class InboxConsumer {
   private readonly ackUrl_: string;
   private readonly token_: string;
   private readonly sessionId_: string;
+  private readonly onInjected_: ((message: JsonRecord) => void) | undefined;
   private timer_: ReturnType<typeof setInterval> | null = null;
   private disposed_ = false;
   private polling_ = false;
@@ -574,7 +665,8 @@ class InboxConsumer {
     pi: ExtensionAPI,
     baseUrl: string,
     token: string,
-    sessionId: string
+    sessionId: string,
+    onInjected?: (message: JsonRecord) => void
   ) {
     this.pi_ = pi;
     this.inboxUrl_ =
@@ -582,6 +674,7 @@ class InboxConsumer {
     this.ackUrl_ = baseUrl + "/inbox/ack";
     this.token_ = token;
     this.sessionId_ = sessionId;
+    this.onInjected_ = onInjected;
   }
 
   start(): void {
@@ -727,6 +820,7 @@ class InboxConsumer {
       }
       this.injectionFailureReported_ = false;
       this.injectedIds_.add(messageId);
+      this.onInjected_?.(message);
       if (this.injectedIds_.size > MAX_TRACKED_MESSAGE_IDS) {
         const oldest = this.injectedIds_.values().next().value;
         if (oldest !== undefined) {
@@ -780,6 +874,184 @@ export default function agentHubExtension(pi: ExtensionAPI): void {
   let sessionId = "";
   let shipper: EventShipper | null = null;
   let inbox: InboxConsumer | null = null;
+  let activeBaseUrl = "";
+  let activeConfiguredUrl = "";
+  let activeToken = "";
+  let activeSessionId = "";
+  let disabledReason = "";
+  let recentMessages: JsonRecord[] = [];
+  let panelStatus: PanelStatus = { kind: "idle", text: "" };
+  let panelRedraw: (() => void) | null = null;
+
+  function recordInboundMessage(message: JsonRecord): void {
+    const id = typeof message.id === "number" ? message.id : 0;
+    if (id <= 0) {
+      return;
+    }
+    for (const existing of recentMessages) {
+      if (existing.id === id) {
+        return;
+      }
+    }
+    const entry: JsonRecord = {
+      id,
+      body: truncateText(
+        typeof message.body === "string" ? message.body : "",
+        PANEL_MESSAGE_BODY_CHARS
+      ),
+    };
+    addStringField(entry, "from_machine_id", message.from_machine_id);
+    addStringField(entry, "from_session_id", message.from_session_id);
+    addNumberField(entry, "created_at_ms", message.created_at_ms);
+    recentMessages.unshift(entry);
+    while (recentMessages.length > PANEL_RECENT_MESSAGE_LIMIT) {
+      recentMessages.pop();
+    }
+    panelRedraw?.();
+  }
+
+  function currentPanelState(): PanelState {
+    return {
+      enabled:
+        activeBaseUrl.length > 0 &&
+        activeToken.length > 0 &&
+        activeSessionId.length > 0 &&
+        typeof fetch === "function",
+      ingest_url:
+        activeBaseUrl.length > 0 ? activeBaseUrl : activeConfiguredUrl,
+      session_id: activeSessionId,
+      reason: disabledReason,
+      messages: recentMessages.slice(0, PANEL_RECENT_MESSAGE_LIMIT),
+      status: { kind: panelStatus.kind, text: panelStatus.text },
+    };
+  }
+
+  function setPanelStatus(kind: PanelStatusKind, text: string): void {
+    panelStatus = { kind, text };
+    if (panelRedraw !== null) {
+      panelRedraw();
+    }
+  }
+
+  async function handlePanelMessage(message: unknown): Promise<void> {
+    const record = asRecord(message);
+    if (record === null || record.type !== "send") {
+      return;
+    }
+    if (
+      activeBaseUrl.length === 0 ||
+      activeToken.length === 0 ||
+      activeSessionId.length === 0 ||
+      typeof fetch !== "function"
+    ) {
+      setPanelStatus(
+        "error",
+        disabledReason.length > 0 ? disabledReason : "agent-hub is not configured"
+      );
+      return;
+    }
+    const targetMachineId =
+      typeof record.target_machine_id === "string"
+        ? record.target_machine_id.trim()
+        : "";
+    const targetSessionId =
+      typeof record.target_session_id === "string"
+        ? record.target_session_id.trim()
+        : "";
+    const body = typeof record.body === "string" ? record.body : "";
+    if (
+      targetMachineId.length === 0 ||
+      targetSessionId.length === 0 ||
+      body.trim().length === 0
+    ) {
+      setPanelStatus(
+        "error",
+        "Target machine, target session and message body are required."
+      );
+      return;
+    }
+    if (body.length > MAX_OUTGOING_MESSAGE_CHARS) {
+      setPanelStatus("error", "Message body is too long.");
+      return;
+    }
+    setPanelStatus(
+      "sending",
+      `Sending to ${targetMachineId}/${targetSessionId}...`
+    );
+    const controller = new AbortController();
+    const timeout = setTimeout(
+      () => controller.abort(),
+      PANEL_REQUEST_TIMEOUT_MS
+    );
+    const maybeUnref = timeout as unknown as { unref?: () => void };
+    if (typeof maybeUnref.unref === "function") {
+      maybeUnref.unref();
+    }
+    try {
+      const response = await fetch(activeBaseUrl + "/messages", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${activeToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          session_id: activeSessionId,
+          target_machine_id: targetMachineId,
+          target_session_id: targetSessionId,
+          body,
+        }),
+        signal: controller.signal,
+      });
+      const text = await response.text();
+      let payload: JsonRecord | null = null;
+      try {
+        payload = asRecord(JSON.parse(text));
+      } catch {
+        payload = null;
+      }
+      if (response.ok) {
+        const queued =
+          payload !== null ? asRecord(payload.message) : null;
+        const queuedId =
+          queued !== null && typeof queued.id === "number" ? queued.id : null;
+        setPanelStatus(
+          "ok",
+          queuedId !== null
+            ? `Message queued (#${queuedId}).`
+            : "Message queued."
+        );
+      } else {
+        const code =
+          payload !== null && typeof payload.code === "string"
+            ? payload.code
+            : payload !== null && typeof payload.error === "string"
+              ? payload.error
+              : "";
+        const messageText =
+          payload !== null && typeof payload.message === "string"
+            ? payload.message
+            : "";
+        let detail = `HTTP ${response.status}`;
+        if (messageText.length > 0 && code.length > 0) {
+          detail = `${messageText} (${code})`;
+        } else if (messageText.length > 0) {
+          detail = messageText;
+        } else if (code.length > 0) {
+          detail = code;
+        }
+        setPanelStatus("error", `Send failed: ${detail}`);
+      }
+    } catch {
+      setPanelStatus(
+        "error",
+        controller.signal.aborted
+          ? "Send failed: request timed out"
+          : "Send failed: request failed"
+      );
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
 
   function initialize(ctx: ExtensionContext): boolean {
     if (initialized) {
@@ -788,26 +1060,32 @@ export default function agentHubExtension(pi: ExtensionAPI): void {
     initialized = true;
     const token = process.env.AGENT_HUB_INGEST_TOKEN ?? "";
     const rawUrl = (process.env.AGENT_HUB_INGEST_URL ?? "").trim();
-    const baseUrl = normalizeIngestUrl(
-      rawUrl.length > 0 ? rawUrl : DEFAULT_INGEST_URL
-    );
+    const configuredUrl =
+      rawUrl.length > 0 ? rawUrl : DEFAULT_INGEST_URL;
+    const baseUrl = normalizeIngestUrl(configuredUrl);
     const override = (process.env.AGENT_HUB_SESSION_ID ?? "").trim();
     const resolvedSessionId =
       override.length > 0 ? override : ctx.sessionManager.getSessionId();
+    activeConfiguredUrl = configuredUrl;
+    activeBaseUrl = baseUrl ?? "";
+    activeToken = token;
+    activeSessionId = resolvedSessionId;
+    disabledReason = "";
     if (
       token.length === 0 ||
       baseUrl === null ||
       resolvedSessionId.length === 0 ||
       typeof fetch !== "function"
     ) {
+      const message =
+        token.length === 0
+          ? "agent-hub: AGENT_HUB_INGEST_TOKEN is not set; pi session events are not reported"
+          : baseUrl === null
+            ? "agent-hub: AGENT_HUB_INGEST_URL must be an http loopback origin"
+            : "agent-hub: event reporting is unavailable; pi session events are not reported";
+      disabledReason = message;
       if (!disabledNotified) {
         disabledNotified = true;
-        const message =
-          token.length === 0
-            ? "agent-hub: AGENT_HUB_INGEST_TOKEN is not set; pi session events are not reported"
-            : baseUrl === null
-              ? "agent-hub: AGENT_HUB_INGEST_URL must be an http loopback origin"
-              : "agent-hub: event reporting is unavailable; pi session events are not reported";
         if (ctx.hasUI) {
           ctx.ui.notify(message, "warning");
         } else {
@@ -819,7 +1097,13 @@ export default function agentHubExtension(pi: ExtensionAPI): void {
     sessionId = resolvedSessionId;
     shipper = new EventShipper(baseUrl, token);
     if (inbox === null) {
-      inbox = new InboxConsumer(pi, baseUrl, token, resolvedSessionId);
+      inbox = new InboxConsumer(
+        pi,
+        baseUrl,
+        token,
+        resolvedSessionId,
+        recordInboundMessage
+      );
       inbox.start();
     }
     return true;
@@ -859,6 +1143,14 @@ export default function agentHubExtension(pi: ExtensionAPI): void {
     stopInbox();
     initialized = false;
     sessionId = "";
+    activeBaseUrl = "";
+    activeConfiguredUrl = "";
+    activeToken = "";
+    activeSessionId = "";
+    disabledReason = "";
+    recentMessages = [];
+    panelStatus = { kind: "idle", text: "" };
+    panelRedraw = null;
   }
 
   pi.on("session_start", (event, ctx) => {
@@ -958,4 +1250,45 @@ export default function agentHubExtension(pi: ExtensionAPI): void {
     shipper = null;
     resetSession();
   });
+
+  if (typeof pi.registerCommand === "function") {
+    pi.registerCommand("agent-hub", {
+      description:
+        "Open the Agent Hub session panel (interactive message card in Pi Web)",
+      handler: async (_args: string, ctx: ExtensionContext) => {
+        initialize(ctx);
+        if (!ctx.hasUI || ctx.mode !== "tui") {
+          if (ctx.hasUI) {
+            ctx.ui.notify(
+              "Agent Hub panel needs an interactive session.",
+              "warning"
+            );
+          }
+          return;
+        }
+        if (panelRedraw !== null) {
+          ctx.ui.notify("Agent Hub panel is already open.", "info");
+          return;
+        }
+        panelStatus = { kind: "idle", text: "" };
+        await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {
+          panelRedraw = () => tui.requestRender();
+          if (pi.events && typeof pi.events.emit === "function") {
+            pi.events.emit("pi-web/v1/claim-ui", {
+              entry: "./web/agent-hub-card.ts",
+              placement: "panel",
+              props: currentPanelState,
+              onMessage: (message: unknown) => {
+                void handlePanelMessage(message);
+              },
+            });
+          }
+          return new TerminalAgentHubPanel(theme, currentPanelState, () =>
+            done()
+          );
+        });
+        panelRedraw = null;
+      },
+    });
+  }
 }
