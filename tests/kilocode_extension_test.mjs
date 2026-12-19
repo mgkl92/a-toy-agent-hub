@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import { createRequire } from "node:module";
 import net from "node:net";
 import os from "node:os";
@@ -33,6 +34,34 @@ assert.equal(client.normalizeLoopbackOrigin("https://127.0.0.1:8788"), null);
 assert.equal(client.normalizeLoopbackOrigin("http://example.com:8788"), null);
 assert.equal(client.normalizeLoopbackOrigin("http://user:pw@127.0.0.1:8788"), null);
 assert.equal(client.normalizeLoopbackOrigin(""), null);
+
+{
+  const body = "x".repeat(300 * 1024);
+  const server = http.createServer((request, response) => {
+    assert.equal(request.url, "/inbox?session_id=big%20session");
+    response.setHeader("Content-Type", "application/json");
+    response.end(
+      JSON.stringify({
+        ok: true,
+        session_id: "big session",
+        messages: [{ id: 1, body }],
+      })
+    );
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const port = server.address().port;
+    const inbox = await client.fetchInbox({
+      baseUrl: `http://127.0.0.1:${port}`,
+      token: "test-token",
+      sessionId: "big session",
+    });
+    assert.equal(inbox.messages.length, 1);
+    assert.equal(inbox.messages[0].body.length, body.length);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
 
 const envKeys = [
   "AGENT_HUB_INGEST_URL",
@@ -297,6 +326,37 @@ async function fetchEvents(hub, sessionId) {
   return events.sort((first, second) => first.seq - second.seq);
 }
 
+async function postOperatorMessage(hub, targetSessionId, body) {
+  const response = await fetch(`${hub.url}/api/messages`, {
+    method: "POST",
+    headers: {
+      Cookie: hub.cookie,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      target_machine_id: "machine-a",
+      target_session_id: targetSessionId,
+      body,
+    }),
+  });
+  assert.equal(response.status, 200);
+  const payload = await response.json();
+  assert.ok(payload.message);
+  return payload.message;
+}
+
+async function waitForMessageState(hub, messageId, expectedState) {
+  return waitFor(
+    async () => {
+      const messages = await hubGet(hub, "/api/messages");
+      const message = messages.find((item) => item.id === messageId);
+      return message && message.state === expectedState ? message : null;
+    },
+    10000,
+    `message #${messageId} state ${expectedState}`
+  );
+}
+
 function createFakeVscode() {
   const state = {
     config: {
@@ -304,17 +364,30 @@ function createFakeVscode() {
       sessionId: "",
       runtime: "kilocode",
       label: "",
+      inboxPollMs: 250,
     },
     inputs: [],
     inputPrompts: [],
+    quickPickPrompts: [],
+    quickPickHandler: null,
+    clipboardText: "",
     infoMessages: [],
     errorMessages: [],
     commands: new Map(),
     secrets: new Map(),
     workspaceState: new Map(),
     workspaceFolders: [{ name: "kilocode-demo" }],
+    statusBarItem: null,
   };
   const vscode = {
+    StatusBarAlignment: { Left: 1, Right: 2 },
+    env: {
+      clipboard: {
+        async writeText(text) {
+          state.clipboardText = text;
+        },
+      },
+    },
     workspace: {
       workspaceFolders: state.workspaceFolders,
       getConfiguration(section) {
@@ -325,6 +398,9 @@ function createFakeVscode() {
           },
         };
       },
+      onDidChangeConfiguration() {
+        return { dispose() {} };
+      },
     },
     window: {
       showInputBox(options) {
@@ -332,6 +408,35 @@ function createFakeVscode() {
         const value =
           state.inputs.length > 0 ? state.inputs.shift() : undefined;
         return Promise.resolve(value);
+      },
+      showQuickPick(items, options) {
+        state.quickPickPrompts.push({ items, options });
+        const value =
+          typeof state.quickPickHandler === "function"
+            ? state.quickPickHandler(items)
+            : undefined;
+        return Promise.resolve(value);
+      },
+      createStatusBarItem() {
+        const item = {
+          text: "",
+          tooltip: "",
+          command: "",
+          visible: false,
+          disposed: false,
+          show() {
+            this.visible = true;
+          },
+          hide() {
+            this.visible = false;
+          },
+          dispose() {
+            this.disposed = true;
+            this.visible = false;
+          },
+        };
+        state.statusBarItem = item;
+        return item;
       },
       showInformationMessage(message) {
         state.infoMessages.push(message);
@@ -450,7 +555,9 @@ try {
     [
       "agentHub.attachSession",
       "agentHub.reportTaskSummary",
+      "agentHub.sendMessage",
       "agentHub.setIngestToken",
+      "agentHub.showInbox",
     ]
   );
 
@@ -595,6 +702,125 @@ try {
   assert.equal(state.errorMessages.length, errorsBeforeRemote + 1);
   assert.match(state.errorMessages.at(-1), /loopback origin/);
   process.env.AGENT_HUB_INGEST_URL = `http://127.0.0.1:${ingestPort}`;
+
+  await waitFor(
+    () =>
+      state.statusBarItem &&
+      state.statusBarItem.visible === true &&
+      state.statusBarItem.text === "Agent Hub: inbox",
+    3000,
+    "status bar showing empty inbox"
+  );
+  const infoBeforeEmptyInbox = state.infoMessages.length;
+  const errorsBeforeMessaging = state.errorMessages.length;
+  state.quickPickHandler = (items) => items[0];
+  await state.commands.get("agentHub.showInbox")();
+  assert.equal(state.quickPickPrompts.length, 0);
+  assert.equal(state.infoMessages.length, infoBeforeEmptyInbox + 1);
+  assert.match(
+    state.infoMessages.at(-1),
+    /no delivered messages for session kilocode-session-1/
+  );
+  assert.equal(state.errorMessages.length, errorsBeforeMessaging);
+
+  const inboundBody = "please rerun the tests and report back";
+  const inbound = await postOperatorMessage(
+    hub,
+    "kilocode-session-1",
+    inboundBody
+  );
+  await waitForMessageState(hub, inbound.id, "delivered");
+  await waitFor(
+    () =>
+      state.statusBarItem &&
+      state.statusBarItem.text === "Agent Hub: 1 message",
+    3000,
+    "status bar showing one delivered message"
+  );
+  const infoBeforeInbox = state.infoMessages.length;
+  state.quickPickHandler = (items) =>
+    items.find((item) => item.messageId === inbound.id);
+  await state.commands.get("agentHub.showInbox")();
+  assert.equal(state.quickPickPrompts.length, 1);
+  const inboxPrompt = state.quickPickPrompts[0];
+  assert.equal(inboxPrompt.items.length, 1);
+  assert.match(
+    inboxPrompt.items[0].label,
+    new RegExp(`#${inbound.id} hub/operator`)
+  );
+  assert.equal(inboxPrompt.items[0].messageBody, inboundBody);
+  assert.equal(state.clipboardText, inboundBody);
+  assert.equal(state.infoMessages.length, infoBeforeInbox + 1);
+  assert.match(
+    state.infoMessages.at(-1),
+    new RegExp(`copied message #${inbound.id} and marked it consumed`)
+  );
+  await waitForMessageState(hub, inbound.id, "consumed");
+  await waitFor(
+    () =>
+      state.statusBarItem &&
+      state.statusBarItem.text === "Agent Hub: inbox",
+    3000,
+    "status bar empty after ack"
+  );
+  assert.equal(state.errorMessages.length, errorsBeforeMessaging);
+
+  const cancelled = await postOperatorMessage(
+    hub,
+    "kilocode-session-1",
+    "leave this message unread"
+  );
+  await waitForMessageState(hub, cancelled.id, "delivered");
+  await waitFor(
+    () =>
+      state.statusBarItem &&
+      state.statusBarItem.text === "Agent Hub: 1 message",
+    3000,
+    "status bar showing unread message before cancel"
+  );
+  const infoBeforeCancel = state.infoMessages.length;
+  state.quickPickHandler = () => undefined;
+  await state.commands.get("agentHub.showInbox")();
+  assert.equal(state.clipboardText, inboundBody);
+  assert.equal(state.infoMessages.length, infoBeforeCancel);
+  assert.equal(state.statusBarItem.text, "Agent Hub: 1 message");
+  const stillDelivered = await waitForMessageState(
+    hub,
+    cancelled.id,
+    "delivered"
+  );
+  assert.equal(stillDelivered.consumed_at_ms, null);
+
+  const infoBeforeSend = state.infoMessages.length;
+  const promptsBeforeSend = state.inputPrompts.length;
+  state.quickPickHandler = (items) => items[0];
+  state.inputs.push("machine-a", "echo-session-2", "hello from kilocode");
+  await state.commands.get("agentHub.sendMessage")();
+  assert.equal(state.inputPrompts.length, promptsBeforeSend + 3);
+  assert.equal(state.errorMessages.length, errorsBeforeMessaging);
+  assert.equal(state.infoMessages.length, infoBeforeSend + 1);
+  assert.match(
+    state.infoMessages.at(-1),
+    /queued message #\d+ to machine-a\/echo-session-2/
+  );
+  const outbound = await waitFor(
+    async () => {
+      const messages = await hubGet(hub, "/api/messages");
+      return messages.find(
+        (item) =>
+          item.to_machine_id === "machine-a" &&
+          item.to_session_id === "echo-session-2" &&
+          item.body === "hello from kilocode"
+      );
+    },
+    5000,
+    "outbound kilocode agent message"
+  );
+  assert.equal(outbound.from_machine_id, "machine-a");
+  assert.equal(outbound.from_session_id, "kilocode-session-1");
+
+  extension.deactivate();
+  assert.equal(state.statusBarItem.disposed, true);
 
   console.log("kilocode extension tests passed");
 } finally {

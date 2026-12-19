@@ -5,7 +5,9 @@ const http = require("node:http");
 const DEFAULT_INGEST_URL = "http://127.0.0.1:8788";
 const REQUEST_TIMEOUT_MS = 2000;
 const MAX_RESPONSE_BYTES = 256 * 1024;
+const MAX_INBOX_RESPONSE_BYTES = 48 * 1024 * 1024;
 const MAX_SUMMARY_CHARS = 16384;
+const MAX_MESSAGE_BODY_BYTES = 65536;
 
 class AgentHubClientError extends Error {
   constructor(message, options) {
@@ -34,6 +36,13 @@ function isLoopbackHostname(host) {
     }
   }
   return true;
+}
+
+function isValidMachineId(value) {
+  if (typeof value !== "string" || value.length === 0 || value[0] === ".") {
+    return false;
+  }
+  return /^[A-Za-z0-9._-]+$/.test(value);
 }
 
 function normalizeLoopbackOrigin(raw) {
@@ -93,6 +102,11 @@ function requestJson(options) {
     typeof settings.timeoutMs === "number" && settings.timeoutMs > 0
       ? settings.timeoutMs
       : REQUEST_TIMEOUT_MS;
+  const maxResponseBytes =
+    typeof settings.maxResponseBytes === "number" &&
+    settings.maxResponseBytes > 0
+      ? settings.maxResponseBytes
+      : MAX_RESPONSE_BYTES;
   const parsedOrigin = new URL(origin);
   const hostname =
     parsedOrigin.hostname.startsWith("[") &&
@@ -142,7 +156,7 @@ function requestJson(options) {
           let total = 0;
           response.on("data", (chunk) => {
             total += chunk.length;
-            if (total <= MAX_RESPONSE_BYTES) {
+            if (total <= maxResponseBytes) {
               chunks.push(chunk);
             }
           });
@@ -154,7 +168,7 @@ function requestJson(options) {
             );
           });
           response.on("end", () => {
-            if (total > MAX_RESPONSE_BYTES) {
+            if (total > maxResponseBytes) {
               finishReject(
                 new AgentHubClientError("worker response is too large")
               );
@@ -315,13 +329,113 @@ async function reportTaskSummary(options) {
   return requireOkBody(response, "event");
 }
 
+async function sendAgentMessage(options) {
+  const settings = options || {};
+  const sessionId =
+    typeof settings.sessionId === "string" ? settings.sessionId.trim() : "";
+  if (sessionId.length === 0) {
+    throw new AgentHubClientError("session ID is required");
+  }
+  const targetMachineId =
+    typeof settings.targetMachineId === "string"
+      ? settings.targetMachineId.trim()
+      : "";
+  if (!isValidMachineId(targetMachineId)) {
+    throw new AgentHubClientError("target machine ID is invalid");
+  }
+  const targetSessionId =
+    typeof settings.targetSessionId === "string"
+      ? settings.targetSessionId.trim()
+      : "";
+  if (targetSessionId.length === 0) {
+    throw new AgentHubClientError("target session ID is required");
+  }
+  const body = typeof settings.body === "string" ? settings.body : "";
+  if (body.length === 0) {
+    throw new AgentHubClientError("message body is required");
+  }
+  if (Buffer.byteLength(body, "utf8") > MAX_MESSAGE_BODY_BYTES) {
+    throw new AgentHubClientError(
+      `message body is too long (max ${MAX_MESSAGE_BODY_BYTES} bytes)`
+    );
+  }
+  const response = await requestJson({
+    baseUrl: settings.baseUrl,
+    token: settings.token,
+    method: "POST",
+    path: "/messages",
+    body: {
+      session_id: sessionId,
+      target_machine_id: targetMachineId,
+      target_session_id: targetSessionId,
+      body,
+    },
+    timeoutMs: settings.timeoutMs,
+  });
+  return requireOkBody(response, "message");
+}
+
+async function fetchInbox(options) {
+  const settings = options || {};
+  const sessionId =
+    typeof settings.sessionId === "string" ? settings.sessionId.trim() : "";
+  if (sessionId.length === 0) {
+    throw new AgentHubClientError("session ID is required");
+  }
+  const response = await requestJson({
+    baseUrl: settings.baseUrl,
+    token: settings.token,
+    method: "GET",
+    path: "/inbox?session_id=" + encodeURIComponent(sessionId),
+    timeoutMs: settings.timeoutMs,
+    maxResponseBytes: MAX_INBOX_RESPONSE_BYTES,
+  });
+  const body = requireOkBody(response, "inbox");
+  if (!Array.isArray(body.messages)) {
+    throw new AgentHubClientError(
+      "worker returned an invalid inbox response"
+    );
+  }
+  return body;
+}
+
+async function ackInboxMessage(options) {
+  const settings = options || {};
+  const sessionId =
+    typeof settings.sessionId === "string" ? settings.sessionId.trim() : "";
+  if (sessionId.length === 0) {
+    throw new AgentHubClientError("session ID is required");
+  }
+  const messageId = settings.messageId;
+  if (!Number.isInteger(messageId) || messageId <= 0) {
+    throw new AgentHubClientError("message ID must be a positive integer");
+  }
+  const response = await requestJson({
+    baseUrl: settings.baseUrl,
+    token: settings.token,
+    method: "POST",
+    path: "/inbox/ack",
+    body: {
+      session_id: sessionId,
+      message_id: messageId,
+    },
+    timeoutMs: settings.timeoutMs,
+  });
+  return requireOkBody(response, "inbox ack");
+}
+
 module.exports = {
   AgentHubClientError,
   DEFAULT_INGEST_URL,
+  MAX_MESSAGE_BODY_BYTES,
   MAX_SUMMARY_CHARS,
+  ackInboxMessage,
   attachSession,
+  fetchInbox,
   isLoopbackHostname,
+  isValidMachineId,
   normalizeLoopbackOrigin,
   reportTaskSummary,
   requestJson,
+  sendAgentMessage,
 };

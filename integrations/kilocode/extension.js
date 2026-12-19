@@ -3,14 +3,26 @@
 const vscode = require("vscode");
 const {
   DEFAULT_INGEST_URL,
+  MAX_MESSAGE_BODY_BYTES,
   MAX_SUMMARY_CHARS,
+  ackInboxMessage,
   attachSession,
+  fetchInbox,
+  isValidMachineId,
   normalizeLoopbackOrigin,
   reportTaskSummary,
+  sendAgentMessage,
 } = require("./client.js");
 
 const SECRET_TOKEN_KEY = "agentHub.ingestToken";
 const WORKSPACE_SESSION_KEY = "agentHub.sessionId";
+const DEFAULT_INBOX_POLL_MS = 5000;
+const MIN_INBOX_POLL_MS = 250;
+const INBOX_PREVIEW_CHARS = 500;
+
+let activeContext = null;
+let inboxPollTimer = null;
+let statusBarItem = null;
 
 function workspaceLabel() {
   const folders = vscode.workspace.workspaceFolders;
@@ -160,6 +172,151 @@ async function resolveSessionId(context, config, title) {
   return promptForSessionId(context, config, title);
 }
 
+function isConfigured(config) {
+  return (
+    config.baseUrl !== null &&
+    config.token.length > 0 &&
+    config.sessionId.length > 0
+  );
+}
+
+function truncatePreview(text, limit) {
+  if (text.length <= limit) {
+    return text;
+  }
+  return text.slice(0, Math.max(0, limit - 3)) + "...";
+}
+
+function formatInboxTime(ms) {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) {
+    return "";
+  }
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) {
+    return "";
+  }
+  return date.toLocaleTimeString();
+}
+
+function inboxPollIntervalMs() {
+  const config = vscode.workspace.getConfiguration("agentHub");
+  const configured = Number(config.get("inboxPollMs"));
+  if (!Number.isFinite(configured) || configured < 0) {
+    return DEFAULT_INBOX_POLL_MS;
+  }
+  if (configured === 0) {
+    return 0;
+  }
+  return Math.max(MIN_INBOX_POLL_MS, Math.floor(configured));
+}
+
+function ensureStatusBarItem() {
+  if (
+    statusBarItem === null &&
+    vscode.window &&
+    typeof vscode.window.createStatusBarItem === "function"
+  ) {
+    const alignment =
+      vscode.StatusBarAlignment &&
+      vscode.StatusBarAlignment.Right !== undefined
+        ? vscode.StatusBarAlignment.Right
+        : 2;
+    statusBarItem = vscode.window.createStatusBarItem(alignment, 100);
+    statusBarItem.command = "agentHub.showInbox";
+  }
+  return statusBarItem;
+}
+
+function hideStatusBarItem() {
+  const item = ensureStatusBarItem();
+  if (item && typeof item.hide === "function") {
+    item.hide();
+  }
+}
+
+function updateStatusBarCount(count) {
+  const item = ensureStatusBarItem();
+  if (item === null) {
+    return;
+  }
+  item.command = "agentHub.showInbox";
+  if (count > 0) {
+    item.text = `Agent Hub: ${count} message${count === 1 ? "" : "s"}`;
+    item.tooltip = "Agent Hub delivered messages waiting; click to review";
+  } else {
+    item.text = "Agent Hub: inbox";
+    item.tooltip = "Agent Hub inbox is empty";
+  }
+  if (typeof item.show === "function") {
+    item.show();
+  }
+}
+
+async function refreshInboxStatus(context) {
+  const item = ensureStatusBarItem();
+  if (item === null) {
+    return null;
+  }
+  try {
+    const config = await getEffectiveConfig(context);
+    if (!isConfigured(config)) {
+      hideStatusBarItem();
+      return null;
+    }
+    const inbox = await fetchInbox({
+      baseUrl: config.baseUrl,
+      token: config.token,
+      sessionId: config.sessionId,
+    });
+    const messages = Array.isArray(inbox.messages) ? inbox.messages : [];
+    updateStatusBarCount(messages.length);
+    return inbox;
+  } catch (error) {
+    const message =
+      error && typeof error.message === "string" && error.message.length > 0
+        ? error.message
+        : "request failed";
+    item.command = "agentHub.showInbox";
+    item.text = "Agent Hub: offline";
+    item.tooltip = `Agent Hub: ${message}`;
+    if (typeof item.show === "function") {
+      item.show();
+    }
+    return null;
+  }
+}
+
+function clearInboxPoll() {
+  if (inboxPollTimer !== null) {
+    clearTimeout(inboxPollTimer);
+    inboxPollTimer = null;
+  }
+}
+
+function scheduleInboxPoll(context) {
+  clearInboxPoll();
+  if (activeContext !== context) {
+    return;
+  }
+  const interval = inboxPollIntervalMs();
+  if (interval === 0) {
+    return;
+  }
+  inboxPollTimer = setTimeout(async () => {
+    inboxPollTimer = null;
+    if (activeContext !== context) {
+      return;
+    }
+    await refreshInboxStatus(context);
+    if (activeContext === context) {
+      scheduleInboxPoll(context);
+    }
+  }, interval);
+  if (typeof inboxPollTimer.unref === "function") {
+    inboxPollTimer.unref();
+  }
+}
+
 async function attachSessionCommand(context) {
   const config = await getEffectiveConfig(context);
   const baseUrl = requireReady(config);
@@ -245,6 +402,163 @@ async function reportTaskSummaryCommand(context) {
   );
 }
 
+async function sendMessageCommand(context) {
+  const config = await getEffectiveConfig(context);
+  const baseUrl = requireReady(config);
+  const sessionId = await resolveSessionId(
+    context,
+    config,
+    "Send agent message"
+  );
+  if (sessionId === null) {
+    return;
+  }
+  const targetMachineId = await vscode.window.showInputBox({
+    title: "Send agent message",
+    prompt: "Target machine ID",
+    ignoreFocusOut: true,
+    validateInput(input) {
+      const trimmed = String(input || "").trim();
+      if (trimmed.length === 0) {
+        return "Target machine ID is required";
+      }
+      if (!isValidMachineId(trimmed)) {
+        return "Machine ID may only contain letters, digits, '.', '_' and '-' and must not start with '.'";
+      }
+      return undefined;
+    },
+  });
+  if (typeof targetMachineId !== "string") {
+    return;
+  }
+  const targetSessionId = await vscode.window.showInputBox({
+    title: "Send agent message",
+    prompt: "Target session ID",
+    ignoreFocusOut: true,
+    validateInput(input) {
+      return String(input || "").trim().length === 0
+        ? "Target session ID is required"
+        : undefined;
+    },
+  });
+  if (typeof targetSessionId !== "string") {
+    return;
+  }
+  const messageBody = await vscode.window.showInputBox({
+    title: "Send agent message",
+    prompt: "Message body for the target session",
+    placeHolder: "What should the target session know?",
+    ignoreFocusOut: true,
+    validateInput(input) {
+      const text = String(input || "");
+      if (text.trim().length === 0) {
+        return "Message body is required";
+      }
+      if (Buffer.byteLength(text, "utf8") > MAX_MESSAGE_BODY_BYTES) {
+        return `Message body is too long (max ${MAX_MESSAGE_BODY_BYTES} bytes)`;
+      }
+      return undefined;
+    },
+  });
+  if (typeof messageBody !== "string") {
+    return;
+  }
+  const trimmedMachineId = targetMachineId.trim();
+  const trimmedSessionId = targetSessionId.trim();
+  const result = await sendAgentMessage({
+    baseUrl,
+    token: config.token,
+    sessionId,
+    targetMachineId: trimmedMachineId,
+    targetSessionId: trimmedSessionId,
+    body: messageBody,
+  });
+  const messageId =
+    result.message && typeof result.message.id === "number"
+      ? result.message.id
+      : null;
+  vscode.window.showInformationMessage(
+    messageId !== null
+      ? `Agent Hub: queued message #${messageId} to ${trimmedMachineId}/${trimmedSessionId}.`
+      : `Agent Hub: queued message to ${trimmedMachineId}/${trimmedSessionId}.`
+  );
+}
+
+async function showInboxCommand(context) {
+  const config = await getEffectiveConfig(context);
+  const baseUrl = requireReady(config);
+  const sessionId = await resolveSessionId(context, config, "Agent Hub inbox");
+  if (sessionId === null) {
+    return;
+  }
+  const inbox = await fetchInbox({
+    baseUrl,
+    token: config.token,
+    sessionId,
+  });
+  const messages = Array.isArray(inbox.messages) ? inbox.messages : [];
+  updateStatusBarCount(messages.length);
+  if (messages.length === 0) {
+    vscode.window.showInformationMessage(
+      `Agent Hub: no delivered messages for session ${sessionId}.`
+    );
+    return;
+  }
+  const items = messages.map((message) => {
+    const id =
+      message && Number.isInteger(message.id) && message.id > 0
+        ? message.id
+        : 0;
+    const fromMachine =
+      message && typeof message.from_machine_id === "string"
+        ? message.from_machine_id
+        : "unknown";
+    const fromSession =
+      message && typeof message.from_session_id === "string"
+        ? message.from_session_id
+        : "unknown";
+    const body = message && typeof message.body === "string" ? message.body : "";
+    const created = formatInboxTime(message && message.created_at_ms);
+    return {
+      label: `#${id} ${fromMachine}/${fromSession}`,
+      description: created,
+      detail: truncatePreview(body, INBOX_PREVIEW_CHARS),
+      messageId: id,
+      messageBody: body,
+    };
+  });
+  const selected = await vscode.window.showQuickPick(items, {
+    title: "Agent Hub inbox",
+    placeHolder: "Select a message to copy and mark consumed",
+    ignoreFocusOut: true,
+    matchOnDetail: true,
+  });
+  if (!selected) {
+    return;
+  }
+  if (!Number.isInteger(selected.messageId) || selected.messageId <= 0) {
+    throw new Error("message ID is invalid");
+  }
+  if (
+    !vscode.env ||
+    !vscode.env.clipboard ||
+    typeof vscode.env.clipboard.writeText !== "function"
+  ) {
+    throw new Error("VS Code clipboard is unavailable");
+  }
+  await vscode.env.clipboard.writeText(selected.messageBody);
+  await ackInboxMessage({
+    baseUrl,
+    token: config.token,
+    sessionId,
+    messageId: selected.messageId,
+  });
+  vscode.window.showInformationMessage(
+    `Agent Hub: copied message #${selected.messageId} and marked it consumed.`
+  );
+  await refreshInboxStatus(context);
+}
+
 async function setIngestTokenCommand(context) {
   const token = await vscode.window.showInputBox({
     title: "Agent Hub ingest token",
@@ -266,6 +580,7 @@ async function setIngestTokenCommand(context) {
       await context.secrets.delete(SECRET_TOKEN_KEY);
     }
     vscode.window.showInformationMessage("Agent Hub: cleared ingest token.");
+    await refreshInboxStatus(context);
     return;
   }
   if (
@@ -277,6 +592,7 @@ async function setIngestTokenCommand(context) {
   }
   await context.secrets.store(SECRET_TOKEN_KEY, trimmed);
   vscode.window.showInformationMessage("Agent Hub: ingest token saved.");
+  await refreshInboxStatus(context);
 }
 
 function runCommand(context, action) {
@@ -294,6 +610,9 @@ function runCommand(context, action) {
 }
 
 function activate(context) {
+  clearInboxPoll();
+  activeContext = context || null;
+  ensureStatusBarItem();
   const subscriptions = [
     vscode.commands.registerCommand(
       "agentHub.attachSession",
@@ -304,6 +623,14 @@ function activate(context) {
       runCommand(context, reportTaskSummaryCommand)
     ),
     vscode.commands.registerCommand(
+      "agentHub.sendMessage",
+      runCommand(context, sendMessageCommand)
+    ),
+    vscode.commands.registerCommand(
+      "agentHub.showInbox",
+      runCommand(context, showInboxCommand)
+    ),
+    vscode.commands.registerCommand(
       "agentHub.setIngestToken",
       runCommand(context, setIngestTokenCommand)
     ),
@@ -311,9 +638,38 @@ function activate(context) {
   if (context && Array.isArray(context.subscriptions)) {
     context.subscriptions.push(...subscriptions);
   }
+  if (
+    vscode.workspace &&
+    typeof vscode.workspace.onDidChangeConfiguration === "function"
+  ) {
+    const listener = vscode.workspace.onDidChangeConfiguration((event) => {
+      if (
+        !event ||
+        typeof event.affectsConfiguration !== "function" ||
+        event.affectsConfiguration("agentHub")
+      ) {
+        scheduleInboxPoll(context);
+        void refreshInboxStatus(context);
+      }
+    });
+    if (listener && context && Array.isArray(context.subscriptions)) {
+      context.subscriptions.push(listener);
+    }
+  }
+  void refreshInboxStatus(context);
+  scheduleInboxPoll(context);
 }
 
-function deactivate() {}
+function deactivate() {
+  activeContext = null;
+  clearInboxPoll();
+  if (statusBarItem !== null) {
+    if (typeof statusBarItem.dispose === "function") {
+      statusBarItem.dispose();
+    }
+    statusBarItem = null;
+  }
+}
 
 module.exports = {
   activate,

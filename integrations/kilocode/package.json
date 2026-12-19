@@ -1,7 +1,7 @@
 {
   "name": "agent-hub-kilocode",
   "displayName": "Agent Hub for Kilocode",
-  "description": "Thin adapter that attaches a Kilocode VS Code session to an Agent Hub attach task and reports task summaries through the worker loopback API.",
+  "description": "Thin adapter that attaches a Kilocode VS Code session to an Agent Hub attach task, reports task summaries, and sends or reviews agent messages through the worker loopback API.",
   "version": "0.1.0",
   "private": true,
   "publisher": "a-toy-agent-hub",
@@ -12,6 +12,8 @@
   "activationEvents": [
     "onCommand:agentHub.attachSession",
     "onCommand:agentHub.reportTaskSummary",
+    "onCommand:agentHub.sendMessage",
+    "onCommand:agentHub.showInbox",
     "onCommand:agentHub.setIngestToken"
   ],
   "contributes": {
@@ -23,6 +25,14 @@
       {
         "command": "agentHub.reportTaskSummary",
         "title": "Agent Hub: Report Task Summary"
+      },
+      {
+        "command": "agentHub.sendMessage",
+        "title": "Agent Hub: Send Message"
+      },
+      {
+        "command": "agentHub.showInbox",
+        "title": "Agent Hub: Inbox"
       },
       {
         "command": "agentHub.setIngestToken",
@@ -51,6 +61,12 @@
           "type": "string",
           "default": "",
           "description": "Optional session label shown in Agent Hub; defaults to the workspace folder name."
+        },
+        "agentHub.inboxPollMs": {
+          "type": "integer",
+          "default": 5000,
+          "minimum": 0,
+          "description": "Background inbox polling interval in milliseconds; 0 disables polling and values below 250 are raised to 250."
         }
       }
     }

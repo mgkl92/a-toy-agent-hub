@@ -124,10 +124,13 @@ Implemented and exercised by the black-box test suite:
   extension.
 - Kilocode VS Code adapter (`integrations/kilocode/`): commands to save the
   ingest token in VS Code SecretStorage, attach the current kilocode session
-  to an attach task through loopback `POST /attach`, and report task summaries
-  as `task_summary` events through loopback `POST /events`. Loopback URL and
-  bearer token checks match the Pi extension; it never parses kilocode's
-  internal storage or controls its process.
+  to an attach task through loopback `POST /attach`, report task summaries as
+  `task_summary` events through loopback `POST /events`, send agent messages
+  through loopback `POST /messages`, and review/consume delivered inbox
+  messages through `GET /inbox` and `POST /inbox/ack`. A status bar item polls
+  the inbox while configured and shows the delivered message count. Loopback
+  URL and bearer token checks match the Pi extension; it never parses
+  kilocode's internal storage or controls its process.
 - Worker task execution loop (enabled by `--runtime-command` in `run` mode):
   polls the next eligible task with `task_claim`, advances it to `running`,
   acquires/renews/releases its path-scope leases, creates or reuses a per-task
@@ -569,7 +572,10 @@ The inbox returns up to 100 delivered unconsumed messages in id order;
 acknowledging marks the message `consumed` with a timestamp, is idempotent,
 and returns the consumed record (`{ok, message}`). Messages that are still
 queued cannot be consumed (`409 invalid_state`), and acknowledgements for
-another session or unknown id return `404 message_not_found`.
+another session or unknown id return `404 message_not_found`. The Kilocode
+VS Code adapter uses these same loopback endpoints: `Agent Hub: Send Message`
+posts to `/messages`, and `Agent Hub: Inbox` copies a selected message body
+to the clipboard before acknowledging it through `/inbox/ack`.
 
 ## Pi extension
 
@@ -678,17 +684,34 @@ reload. Its commands are:
   characters) and posts `{session_id, event_type: "task_summary", payload:
   {runtime, summary, label?}}` to loopback `/events`, so the summary appears
   in the hub's session timeline and full-text search.
+- **Agent Hub: Send Message** prompts for a target machine id, target session
+  id and message body (UTF-8 at most 65536 bytes), then posts
+  `{session_id, target_machine_id, target_session_id, body}` to loopback
+  `/messages` using the current session id as the sender.
+- **Agent Hub: Inbox** fetches delivered unconsumed messages from loopback
+  `GET /inbox?session_id=...`. With no messages it shows an informational
+  notification; otherwise it opens a Quick Pick with sender, time and a
+  body preview (up to 500 characters). Selecting a message copies its full
+  body to the VS Code clipboard and only then acknowledges it through
+  `POST /inbox/ack`; cancelling leaves it delivered and unconsumed.
+
+While the base URL, token and session id are configured, a status bar item
+polls the inbox at `agentHub.inboxPollMs` (default 5000 ms, minimum 250 ms,
+`0` disables background polling), shows `Agent Hub: N messages` or
+`Agent Hub: inbox` when empty, switches to `Agent Hub: offline` with the
+latest error in its tooltip when polling fails, and opens the inbox when
+clicked.
 
 Settings (`agentHub.ingestUrl` default `http://127.0.0.1:8788`,
 `agentHub.sessionId`, `agentHub.runtime` default `kilocode`, `agentHub.label`
-default the workspace folder name) can be overridden with
-`AGENT_HUB_INGEST_URL`, `AGENT_HUB_SESSION_ID`, `AGENT_HUB_LABEL` and
-`AGENT_HUB_INGEST_TOKEN`. The ingest URL must be an `http://` loopback origin
-(`127.0.0.0/8`, `localhost` or `[::1]`) with no credentials, path, query or
-fragment. Every loopback request uses `Authorization: Bearer <token>` with a
-2 s timeout and surfaces failures as VS Code error notifications without
-logging the token. The adapter does not poll the inbox or forward arbitrary
-transcript events.
+default the workspace folder name, `agentHub.inboxPollMs` default 5000) can be
+overridden with `AGENT_HUB_INGEST_URL`, `AGENT_HUB_SESSION_ID`,
+`AGENT_HUB_LABEL` and `AGENT_HUB_INGEST_TOKEN`. The ingest URL must be an
+`http://` loopback origin (`127.0.0.0/8`, `localhost` or `[::1]`) with no
+credentials, path, query or fragment. Every loopback request uses
+`Authorization: Bearer <token>` with a 2 s timeout and surfaces failures as
+VS Code error notifications without logging the token. The adapter never
+forwards arbitrary transcript events.
 
 ## Repository layout
 
@@ -703,7 +726,8 @@ transcript events.
   the session's agent message inbox, and provides the `/agent-hub` terminal
   panel and Pi Web card.
 - `integrations/kilocode/` – thin VS Code extension for operator-invoked
-  attach-task binding and task-summary reporting.
+  attach-task binding, task-summary reporting, agent message sending and
+  inbox review/consumption.
 - `src/common/` – logging, crypto helpers (SHA-256, RNG, constant-time
   compare), clock, path-glob validation/overlap, Boost exception
   termination hooks.
