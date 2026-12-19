@@ -349,6 +349,13 @@ class Store {
   void SendAgentMessageAsync(
       std::string machine_id, protocol::AgentMessageSendRequest request,
       ResultCompletion<protocol::AgentMessage> complete);
+  // Persists an operator-originated message from the reserved hub/operator
+  // identity to a target machine session. The target machine must be
+  // registered; only the target session row is created on demand.
+  void SendOperatorMessageAsync(
+      std::string target_machine_id, std::string target_session_id,
+      std::string body,
+      ResultCompletion<protocol::AgentMessage> complete);
   // Returns queued messages addressed to a machine for push on reconnect.
   void PendingAgentMessagesForMachineAsync(
       std::string machine_id,

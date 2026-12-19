@@ -172,13 +172,19 @@ input[type="password"],
 input[type="text"],
 input[type="search"],
 input[type="number"],
-select {
+select,
+textarea {
   background: var(--bg);
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 8px 10px;
   min-width: 260px;
+  font: inherit;
+}
+
+textarea {
+  resize: vertical;
 }
 
 .filters {
@@ -197,9 +203,28 @@ select {
 }
 
 .stack-form input,
-.stack-form select {
+.stack-form select,
+.stack-form textarea {
   min-width: 0;
   width: 100%;
+}
+
+.message-target-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.stack-form .message-target-row input {
+  width: auto;
+  flex: 1 1 180px;
+}
+
+.message-send-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .card-list {
@@ -332,6 +357,11 @@ h3 {
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 6px;
+}
+
+.session-detail-actions {
+  display: flex;
+  gap: 6px;
 }
 
 .session-handoff-form {

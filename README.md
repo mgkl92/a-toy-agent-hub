@@ -15,8 +15,9 @@ Implemented and exercised by the black-box test suite:
   snapshots for machines, sessions, events, tasks, leases, gates,
   checkpoints, alerts and agent messages (`GET /api/messages`). Event
   snapshots support `limit`, `machine_id`, `session_id`,
-  `task_id` and FTS5 full-text `q` filters; `POST
-  /api/machines/{machine_id}/revoke` revokes a worker token.
+  `task_id` and FTS5 full-text `q` filters; `POST /api/messages` queues an
+  operator-originated message from `hub/operator` to a target machine/session,
+  and `POST /api/machines/{machine_id}/revoke` revokes a worker token.
 - Coordination API and state machines on the single-writer ledger:
   `POST /api/tasks` creates a pending task, `POST /api/tasks/{id}/cancel`
   cancels it and releases its leases, `POST /api/leases/{id}/revoke` revokes an
@@ -54,7 +55,9 @@ Implemented and exercised by the black-box test suite:
   expose a rotatable attach code, checkpoints can be exported from the
   selected task/session and imported onto a chosen machine, and agent
   messages show sender/target sessions with queued/delivered/consumed state
-  and delivery/consumption timestamps.
+  and delivery/consumption timestamps, and the Agent messages form sends an
+  operator message directly through `POST /api/messages` (a selected
+  session's Message button prefills the target machine/session fields).
 - SQLite (vendored 3.55.0 amalgamation) in WAL mode with the full v1 schema,
   an FTS5 event index, one database worker thread behind a bounded queue,
   read-only snapshot connections and transactional startup migrations.
@@ -413,9 +416,11 @@ WSS; without them it serves plain HTTP/WS for local development.
 The WebUI Activity panel accepts free-text search and machine/session/task
 filters backed by the hub's FTS index, lists alerts from
 `GET /api/alerts` (active first, then resolved history) with type, target,
-message, trigger count and details, and lists agent messages from
-`GET /api/messages`; live alert and message changes arrive over `/ws/ui` as
-`alert` and `agent_message` notifications. The Machines panel can revoke a
+message, trigger count and details, lists agent messages from
+`GET /api/messages`, and sends operator messages through a form that posts
+`POST /api/messages`; selecting a session offers a Message button that
+prefills the target machine/session fields. Live alert and message changes
+arrive over `/ws/ui` as `alert` and `agent_message` notifications. The Machines panel can revoke a
 worker token; the Tasks panel can create and cancel tasks, open and refresh
 pull requests (showing PR number, state, URL link and merge time), and export
 checkpoints; the Leases panel can revoke active leases; the Gates panel shows
@@ -529,6 +534,24 @@ to the target worker, which spools an `agent_message` event under the target
 session so normal replay and acknowledgement deliver it. The hub marks the
 message delivered only when the target session's event is accepted; queued
 messages for an offline machine are pushed after its next `hello`.
+
+Operators can also send a message from the authenticated hub API or WebUI
+without a worker loopback token. The sender is recorded as `hub/operator`;
+no synthetic sender machine or session row is created, and Pi inbox injection
+labels it as coming from `hub/operator`:
+
+```bash
+curl -X POST http://127.0.0.1:8787/api/messages \
+  -H "Cookie: agent_hub_session=<cookie>" \
+  -H 'Content-Type: application/json' \
+  -d '{"target_machine_id":"machine-b","target_session_id":"target-session","body":"please review the pull request"}'
+```
+
+The response is `{ok, message}` with the queued record (body at most 65536
+bytes). Malformed JSON returns `400 invalid_json`, other field validation
+errors return `400 invalid_request`, an unknown target machine returns `404
+machine_not_found`, and missing/invalid operator authentication returns
+`401 unauthorized`.
 
 Delivered messages can be fetched and explicitly consumed through the same
 loopback endpoint and bearer token:

@@ -21,6 +21,9 @@ inline constexpr std::size_t kMaxAgentMessageBodyBytes = 64 * 1024;
 inline constexpr std::string_view kCorrelationIdField = "correlation_id";
 inline constexpr std::string_view kExecutionModeLaunch = "launch";
 inline constexpr std::string_view kExecutionModeAttach = "attach";
+// Reserved sender identity for operator-originated agent messages.
+inline constexpr std::string_view kHubOperatorMachineId = "hub";
+inline constexpr std::string_view kHubOperatorSessionId = "operator";
 
 // Message type discriminators shared by hub, workers, the WebUI and tests.
 namespace message_type {

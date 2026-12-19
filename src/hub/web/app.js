@@ -51,6 +51,29 @@ function showHandoffStatus(message) {
   line.hidden = !message;
 }
 
+function showMessageStatus(message) {
+  const line = el("message-status");
+  if (!line) {
+    return;
+  }
+  line.textContent = message || "";
+}
+
+function prefillMessageTarget() {
+  const selected = state.selectedSession;
+  if (!selected) {
+    return;
+  }
+  el("message-target-machine").value = selected.machine_id;
+  el("message-target-session").value = selected.session_id;
+  showMessageStatus("");
+  const body = el("message-body");
+  if (typeof body.scrollIntoView === "function") {
+    body.scrollIntoView({ block: "nearest" });
+  }
+  body.focus();
+}
+
 async function api(path, options = {}) {
   return fetch(path, { credentials: "same-origin", ...options });
 }
@@ -537,7 +560,27 @@ function taskForSession(session) {
   );
 }
 
+function renderSessionTargetOptions() {
+  const list = el("session-id-list");
+  if (!list) {
+    return;
+  }
+  list.replaceChildren();
+  const seen = new Set();
+  for (const session of state.sessions) {
+    if (!session || !session.session_id || seen.has(session.session_id)) {
+      continue;
+    }
+    seen.add(session.session_id);
+    const option = document.createElement("option");
+    option.value = session.session_id;
+    option.label = session.machine_id || "";
+    list.append(option);
+  }
+}
+
 function renderSessions() {
+  renderSessionTargetOptions();
   const panel = el("sessions-panel");
   panel.replaceChildren();
   if (!state.sessions.length) {
@@ -1109,6 +1152,35 @@ function parseCommaList(text) {
     .filter(Boolean);
 }
 
+async function handleSendOperatorMessage(event) {
+  event.preventDefault();
+  showMessageStatus("");
+  const targetMachine = el("message-target-machine").value.trim();
+  const targetSession = el("message-target-session").value.trim();
+  const body = el("message-body").value;
+  if (!targetMachine || !targetSession || !body.trim()) {
+    showActionError(
+      "Target machine, target session and message body are required"
+    );
+    return;
+  }
+  const result = await postJson("/api/messages", {
+    target_machine_id: targetMachine,
+    target_session_id: targetSession,
+    body: body,
+  });
+  if (!result) {
+    return;
+  }
+  const message = result.message || {};
+  el("message-body").value = "";
+  showMessageStatus(
+    "Queued message #" + message.id + " to " + targetMachine + "/" +
+      targetSession + "."
+  );
+  await Promise.all([refreshMessages(), refreshSessions()]);
+}
+
 async function handleCreateTask(event) {
   event.preventDefault();
   const task = {
@@ -1141,6 +1213,13 @@ async function boot() {
     handleActivityFilterSubmit
   );
   el("create-task-form").addEventListener("submit", handleCreateTask);
+  el("message-send-form").addEventListener("submit", (event) => {
+    handleSendOperatorMessage(event).catch((error) => console.error(error));
+  });
+  el("session-detail-message").addEventListener(
+    "click",
+    prefillMessageTarget
+  );
   el("session-detail-close").addEventListener("click", () => {
     state.selectedSession = null;
     renderSessions();

@@ -1542,6 +1542,9 @@ TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
   EXPECT_NE(response.body.find("session-detail"), std::string::npos);
   EXPECT_NE(response.body.find("checkpoints-panel"), std::string::npos);
   EXPECT_NE(response.body.find("attach-code-panel"), std::string::npos);
+  EXPECT_NE(response.body.find("message-send-form"), std::string::npos);
+  EXPECT_NE(response.body.find("message-target-machine"), std::string::npos);
+  EXPECT_NE(response.body.find("session-detail-message"), std::string::npos);
 
   ASSERT_TRUE(HttpRequest(port_, "GET", "/app.js", "", {}, &response));
   EXPECT_EQ(response.status, 200u);
@@ -1554,6 +1557,9 @@ TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
   EXPECT_NE(response.body.find("showAttachCode"), std::string::npos);
   EXPECT_NE(response.body.find("exportCheckpoint"), std::string::npos);
   EXPECT_NE(response.body.find("importCheckpoint"), std::string::npos);
+  EXPECT_NE(response.body.find("handleSendOperatorMessage"),
+            std::string::npos);
+  EXPECT_NE(response.body.find("/api/messages"), std::string::npos);
 
   ASSERT_TRUE(HttpRequest(port_, "GET", "/app.css", "", {}, &response));
   EXPECT_EQ(response.status, 200u);
@@ -7159,6 +7165,186 @@ TEST_F(HubBlackBoxTest, AgentMessageQueuesAndDeliversThroughWorkerIngest) {
   ASSERT_TRUE(worker_b.Recv(&frame));
   EXPECT_TRUE(WaitForMessageState(cookie, second_id, "delivered",
                                   std::chrono::seconds(5)));
+}
+
+TEST_F(HubBlackBoxTest, OperatorMessagesQueuePushDeliverAndConsume) {
+  ASSERT_TRUE(StartWorker("run"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(5)))
+      << ReadFileOrEmpty(worker_log_path_);
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  WsClient ui;
+  ASSERT_TRUE(ConnectUi(&ui, cookie));
+
+  boost::json::object valid_body;
+  valid_body["target_machine_id"] = "machine-a";
+  valid_body["target_session_id"] = "operator-session";
+  valid_body["body"] = "hello from operator";
+
+  HttpResponse response;
+  ASSERT_TRUE(HttpRequest(port_, "POST", "/api/messages",
+                          protocol::SerializeJson(valid_body),
+                          {{"Content-Type", "application/json"}}, &response));
+  EXPECT_EQ(response.status, 401u);
+
+  ASSERT_TRUE(PostApi(cookie, "/api/messages", "{", &response));
+  EXPECT_EQ(response.status, 400u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_json");
+
+  auto post_operator = [&](const boost::json::object& body) {
+    return PostApi(cookie, "/api/messages", protocol::SerializeJson(body),
+                   &response);
+  };
+
+  boost::json::object missing_body = valid_body;
+  missing_body.erase("body");
+  ASSERT_TRUE(post_operator(missing_body));
+  EXPECT_EQ(response.status, 400u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_request");
+
+  boost::json::object empty_session = valid_body;
+  empty_session["target_session_id"] = "";
+  ASSERT_TRUE(post_operator(empty_session));
+  EXPECT_EQ(response.status, 400u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_request");
+
+  boost::json::object invalid_machine = valid_body;
+  invalid_machine["target_machine_id"] = "../bad";
+  ASSERT_TRUE(post_operator(invalid_machine));
+  EXPECT_EQ(response.status, 400u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_request");
+
+  boost::json::object oversized = valid_body;
+  oversized["body"] =
+      std::string(protocol::kMaxAgentMessageBodyBytes + 1, 'x');
+  ASSERT_TRUE(post_operator(oversized));
+  EXPECT_EQ(response.status, 400u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_request");
+
+  boost::json::object unknown_machine = valid_body;
+  unknown_machine["target_machine_id"] = "machine-zzz";
+  ASSERT_TRUE(post_operator(unknown_machine));
+  EXPECT_EQ(response.status, 404u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "machine_not_found");
+
+  ASSERT_TRUE(post_operator(valid_body));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const boost::json::object envelope = ParseObject(response.body);
+  EXPECT_TRUE(BoolField(envelope, "ok"));
+  const boost::json::object sent = ObjectField(envelope, "message");
+  const std::int64_t message_id = IntField(sent, "id");
+  ASSERT_GT(message_id, 0);
+  EXPECT_EQ(StringField(sent, "from_machine_id"), "hub");
+  EXPECT_EQ(StringField(sent, "from_session_id"), "operator");
+  EXPECT_EQ(StringField(sent, "to_machine_id"), "machine-a");
+  EXPECT_EQ(StringField(sent, "to_session_id"), "operator-session");
+  EXPECT_EQ(StringField(sent, "body"), "hello from operator");
+  EXPECT_EQ(StringField(sent, "state"), "queued");
+  EXPECT_GT(IntField(sent, "created_at_ms"), 0);
+  EXPECT_TRUE(sent.if_contains("delivered_at_ms") != nullptr);
+  EXPECT_TRUE(sent.if_contains("delivered_at_ms")->is_null());
+
+  boost::json::object queued_notice;
+  ASSERT_TRUE(RecvNotificationOfType(&ui, "agent_message", &queued_notice))
+      << ReadFileOrEmpty(log_path_);
+  EXPECT_EQ(IntField(queued_notice, "message_id"), message_id);
+
+  boost::json::object delivered;
+  ASSERT_TRUE(WaitForMessageState(cookie, message_id, "delivered",
+                                  std::chrono::seconds(5), &delivered));
+  EXPECT_GT(IntField(delivered, "delivered_at_ms"), 0);
+  EXPECT_EQ(StringField(delivered, "from_machine_id"), "hub");
+  EXPECT_EQ(StringField(delivered, "from_session_id"), "operator");
+  EXPECT_EQ(StringField(delivered, "body"), "hello from operator");
+
+  boost::json::array events;
+  ASSERT_TRUE(WaitForEvents(cookie, "machine-a", "operator-session", 1,
+                            std::chrono::seconds(5), &events));
+  ASSERT_EQ(events.size(), 1u);
+  ASSERT_TRUE(events[0].is_object());
+  const boost::json::object& delivered_event = events[0].as_object();
+  EXPECT_EQ(StringField(delivered_event, "event_type"), "agent_message");
+  const boost::json::object& event_payload =
+      ObjectField(delivered_event, "payload");
+  EXPECT_EQ(IntField(event_payload, "message_id"), message_id);
+  EXPECT_EQ(StringField(event_payload, "from_machine_id"), "hub");
+  EXPECT_EQ(StringField(event_payload, "from_session_id"), "operator");
+
+  const auto auth = std::string("Bearer ") + kIngestToken;
+  ASSERT_TRUE(HttpRequest(worker_ingest_port_, "GET",
+                          "/inbox?session_id=operator-session", "",
+                          {{"Authorization", auth}}, &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const boost::json::array inbox =
+      ArrayField(ParseObject(response.body), "messages");
+  ASSERT_EQ(inbox.size(), 1u);
+  ASSERT_TRUE(inbox[0].is_object());
+  const boost::json::object& inbox_message = inbox[0].as_object();
+  EXPECT_EQ(IntField(inbox_message, "id"), message_id);
+  EXPECT_EQ(StringField(inbox_message, "from_machine_id"), "hub");
+  EXPECT_EQ(StringField(inbox_message, "from_session_id"), "operator");
+  EXPECT_EQ(StringField(inbox_message, "body"), "hello from operator");
+
+  boost::json::object ack_body;
+  ack_body["session_id"] = "operator-session";
+  ack_body["message_id"] = message_id;
+  ASSERT_TRUE(HttpRequest(
+      worker_ingest_port_, "POST", "/inbox/ack",
+      protocol::SerializeJson(ack_body),
+      {{"Authorization", auth}, {"Content-Type", "application/json"}},
+      &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const boost::json::object acked = ParseObject(response.body);
+  EXPECT_TRUE(BoolField(acked, "ok"));
+  EXPECT_EQ(StringField(ObjectField(acked, "message"), "state"),
+            "consumed");
+
+  boost::json::object consumed_snapshot;
+  ASSERT_TRUE(WaitForMessageState(cookie, message_id, "consumed",
+                                  std::chrono::seconds(2),
+                                  &consumed_snapshot));
+  EXPECT_GT(IntField(consumed_snapshot, "consumed_at_ms"), 0);
+
+  boost::json::value sessions_value;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/sessions", &sessions_value));
+  ASSERT_TRUE(sessions_value.is_array());
+  bool found_target_session = false;
+  bool found_operator_session = false;
+  for (const boost::json::value& item : sessions_value.get_array()) {
+    if (!item.is_object()) {
+      continue;
+    }
+    const boost::json::object& session = item.as_object();
+    if (StringFieldOrEmpty(session, "machine_id") == "machine-a" &&
+        StringFieldOrEmpty(session, "session_id") == "operator-session") {
+      found_target_session = true;
+    }
+    if (StringFieldOrEmpty(session, "machine_id") == "hub") {
+      found_operator_session = true;
+    }
+  }
+  EXPECT_TRUE(found_target_session);
+  EXPECT_FALSE(found_operator_session);
+
+  boost::json::value machines_value;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/machines", &machines_value));
+  ASSERT_TRUE(machines_value.is_array());
+  for (const boost::json::value& item : machines_value.get_array()) {
+    if (item.is_object()) {
+      EXPECT_NE(StringFieldOrEmpty(item.as_object(), "machine_id"), "hub");
+    }
+  }
 }
 
 TEST_F(HubBlackBoxTest, AgentInboxLoopbackFetchAndConsume) {

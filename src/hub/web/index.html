@@ -27,6 +27,7 @@
       <div id="action-error" class="action-error" role="alert" hidden></div>
       <div id="handoff-status" class="status-line" role="status" hidden></div>
       <datalist id="machine-id-list"></datalist>
+      <datalist id="session-id-list"></datalist>
       <section class="panel">
         <h2>Machines</h2>
         <table>
@@ -52,8 +53,12 @@
         <div id="session-detail" class="session-detail" hidden>
           <div class="session-detail-head">
             <span id="session-detail-title" class="card-title"></span>
-            <button id="session-detail-close" type="button"
-                    class="secondary">Close</button>
+            <div class="session-detail-actions">
+              <button id="session-detail-message" type="button"
+                      class="secondary">Message</button>
+              <button id="session-detail-close" type="button"
+                      class="secondary">Close</button>
+            </div>
           </div>
           <div id="session-detail-meta" class="card-meta"></div>
           <div id="session-task-controls"></div>
@@ -69,6 +74,22 @@
           No checkpoints yet.
         </div>
         <h3>Agent messages</h3>
+        <form id="message-send-form" class="stack-form">
+          <div class="message-target-row">
+            <input id="message-target-machine" type="text"
+                   list="machine-id-list" placeholder="Target machine id"
+                   aria-label="Target machine id" required>
+            <input id="message-target-session" type="text"
+                   list="session-id-list" placeholder="Target session id"
+                   aria-label="Target session id" required>
+          </div>
+          <textarea id="message-body" rows="2" placeholder="Message body"
+                    aria-label="Message body" required></textarea>
+          <div class="message-send-actions">
+            <button type="submit">Send message</button>
+            <span id="message-status" class="card-meta" role="status"></span>
+          </div>
+        </form>
         <div id="messages-panel" class="placeholder">
           No agent messages yet.
         </div>

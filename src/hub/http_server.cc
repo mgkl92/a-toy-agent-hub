@@ -1737,6 +1737,8 @@ class HttpServer::Impl {
   asio::awaitable<http::response<http::string_body>> HandleCancelTask(
       std::int64_t task_id,
       const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>> HandleSendOperatorMessage(
+      const http::request<http::string_body>& request);
   asio::awaitable<http::response<http::string_body>> HandleCreatePullRequest(
       std::int64_t task_id,
       const http::request<http::string_body>& request);
@@ -2621,6 +2623,78 @@ HttpServer::Impl::HandleCancelTask(
 }
 
 asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleSendOperatorMessage(
+    const http::request<http::string_body>& request) {
+  auto parsed = ParseJsonObject(request.body());
+  if (!parsed.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_json",
+                                parsed.error(), request);
+  }
+  const json::object& object = parsed.value();
+  auto target_machine_id =
+      GetNonEmptyStringField(object, "target_machine_id");
+  if (!target_machine_id.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                target_machine_id.error(), request);
+  }
+  if (!common::IsValidMachineId(target_machine_id.value())) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                "target_machine_id is invalid", request);
+  }
+  auto target_session_id =
+      GetNonEmptyStringField(object, "target_session_id");
+  if (!target_session_id.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                target_session_id.error(), request);
+  }
+  auto body = GetNonEmptyStringField(object, "body");
+  if (!body.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                body.error(), request);
+  }
+  if (body.value().size() > protocol::kMaxAgentMessageBodyBytes) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                "body exceeds maximum size", request);
+  }
+  const Executor executor = co_await asio::this_coro::executor;
+  std::string target_machine = std::move(target_machine_id).TakeValue();
+  std::string target_session = std::move(target_session_id).TakeValue();
+  std::string body_text = std::move(body).TakeValue();
+  auto result = co_await RunAsync<protocol::AgentMessage>(
+      executor,
+      [this, target_machine = std::move(target_machine),
+       target_session = std::move(target_session),
+       body_text = std::move(body_text)](
+          Store::ResultCompletion<protocol::AgentMessage> complete) mutable {
+        store_->SendOperatorMessageAsync(
+            std::move(target_machine), std::move(target_session),
+            std::move(body_text), std::move(complete));
+      });
+  if (!result.ok()) {
+    if (result.error_code() == "machine_not_found") {
+      co_return MakeErrorResponse(http::status::not_found, "machine_not_found",
+                                  result.error(), request);
+    }
+    co_return MakeMutationFailureResponse(
+        result.error_code(), result.error(), request,
+        "operator message send failed");
+  }
+  const protocol::AgentMessage& message = result.value();
+  const json::object message_json = protocol::AgentMessageToJson(message);
+  broadcaster_->NotifyAgentMessage(message.id);
+  PushFrameToMachine(message.to_machine_id,
+                     protocol::BuildAgentMessage(message_json));
+  LOG(INFO) << "operator message queued: message_id=" << message.id
+            << " to_machine_id=" << message.to_machine_id
+            << " to_session_id=" << message.to_session_id;
+  json::object response_body;
+  response_body["ok"] = true;
+  response_body["message"] = message_json;
+  co_return MakeJsonResponse(http::status::ok,
+                             json::value(std::move(response_body)), request);
+}
+
+asio::awaitable<http::response<http::string_body>>
 HttpServer::Impl::HandleCreatePullRequest(
     std::int64_t task_id, const http::request<http::string_body>& request) {
   if (!config_.forge.Enabled() || forge_client_ == nullptr) {
@@ -3265,6 +3339,9 @@ HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
       }
       co_return MakeErrorResponse(http::status::not_found, "not_found",
                                   "machine not found", request);
+    }
+    if (is_post && path == "/api/messages") {
+      co_return co_await HandleSendOperatorMessage(request);
     }
     if (is_post && path == "/api/tasks") {
       co_return co_await HandleCreateTask(request);
