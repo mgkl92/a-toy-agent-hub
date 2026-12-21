@@ -213,11 +213,13 @@ result.
   assistant message, reasoning, tool call, usage, error or turn end).
 - **Delta**: an ephemeral streaming fragment associated with an item; deltas
   are pushed live but are not persisted.
-- **Runtime descriptor**: worker-advertised identity and capabilities of a
-  configured ACP runtime (name, display name, version, protocol version,
-  capabilities and availability).
+- **Runtime descriptor**: worker-advertised configured ACP runtime name,
+  protocol version and availability, plus optional agent/version info observed
+  when a session initializes. It never contains the executable path, argv or
+  environment.
 - **Repository descriptor**: worker-advertised repository name and default
-  base ref; the path stays in worker configuration.
+  base ref derived from the repository's current HEAD when not otherwise
+  configured; the path stays in worker configuration.
 
 ### Workspaces and worktrees
 
@@ -278,25 +280,47 @@ result.
 - ACP `session/update` mapping:
   - `agent_message_chunk` and `user_message_chunk` accumulate into message
     items; `agent_thought_chunk` accumulates into a reasoning item.
+  - Chunk boundaries are explicit: a contiguous run of chunks of one content
+    kind forms one item. Switching between reasoning and assistant text, a
+    tool-call item, a plan item, a usage item, or the end of a turn starts a
+    new item; text after a tool call is a new message item, not an append to
+    the pre-tool text.
   - `tool_call` creates a tool-call item keyed by ACP `toolCallId`;
-    `tool_call_update` upserts the same item rather than appending a new one.
-  - `plan`, `plan_update`, `usage_update`, mode/config updates and unknown
-    update types are preserved in the item payload; unknown updates are stored
-    generically instead of being dropped.
-  - Runtime-specific startup/prelude text delivered as message chunks is
-    preserved as an item; the UI may mark it as runtime notice, and runtime
-    configuration may choose quiet startup where supported.
+    `tool_call_update` upserts the same item rather than appending a new one
+    and keeps its original item sequence position.
+  - `usage_update` updates a per-turn usage item in place; `plan` and
+    `plan_update` upsert a plan item; mode/config updates and unknown update
+    types are preserved in generic runtime-notice items instead of being
+    dropped.
+  - Runtime-specific startup/prelude text delivered as message chunks outside
+    a prompt turn is stored as a session-level runtime-notice item (no turn
+    identifier) rather than an assistant message; the UI may collapse or mark
+    it, and runtime configuration may choose quiet startup where supported.
+  - A JSON-RPC error response to `session/prompt` persists an error item and
+    emits turn completion with `stopReason: error` plus the error code/message;
+    the session returns to `idle` if the runtime is still alive, otherwise it
+    becomes `lost`. An unexpected runtime exit during a turn emits turn
+    completion with `stopReason: runtime_lost` before marking the session
+    `lost`.
 - `session/request_permission` is mandatory even though the Pi adapter in the
   PoC only emits it for extension UI confirmation. The worker routes pending
   permission requests into the existing gate ledger as session-scoped gates;
   approval selects an allowing option, denial or gate expiry responds with the
   protocol's cancelled outcome, and the session moves to `waiting_gate` while
   a decision is pending.
-- Runtime configuration is worker-local and explicit: a worker is configured
-  with one or more named ACP runtime argv arrays and optional inherited
-  environment. Commands are never shell-interpreted. Credentials stay in the
-  worker environment or the runtime's own local account; the hub never stores
-  them and never uploads them to browsers.
+- Runtime configuration is worker-local and explicit. Worker CLI accepts
+  repeatable `--acp-runtime NAME=COMMAND` definitions and repeatable
+  `--acp-runtime-arg NAME=VALUE` arguments appended in order to that runtime's
+  argv. Runtime and repository names match `[A-Za-z0-9._-]+` and must not
+  start with `.`; unknown runtime names, duplicate names and missing command
+  paths are configuration errors. Commands are explicit argv arrays and are
+  never shell-interpreted. The runtime inherits the worker process environment
+  only; there are no hub-supplied environment variables or secrets in the MVP.
+  Credentials stay in the worker environment or the runtime's own local
+  account; the hub never stores them and never uploads them to browsers.
+  Test fixtures are injected the same way, for example defining a `fake`
+  runtime whose command is the Node executable and whose arguments point at the
+  fake ACP script, so M1 black-box tests do not need a special test-only path.
 - The worker advertises only configured, available runtimes in `hello`.
   Descriptor updates on reconnect refresh availability; the hub retains no
   runtime command or secret.
@@ -408,9 +432,10 @@ result.
   recorded.
 - **M1 — managed session vertical slice**: worker runtime host, repository and
   runtime advertisement, workspace/worktree creation, protocol v2 runtime
-  frames, hub workspace/session/item storage and APIs, new frontend shell and
-  Sessions page with create/prompt/stream/cancel/close; fake ACP end-to-end
-  black-box tests.
+  frames, hub workspace/session/item storage and APIs, typed frontend build
+  chain with production assets embedded into the hub (including CI Node build
+  and CTest asset checks), new frontend shell and Sessions page with
+  create/prompt/stream/cancel/close; fake ACP end-to-end black-box tests.
 - **M2 — workspace files**: read-only file tree, file read, git status/diff,
   path and size safety, workspace cleanup endpoint and managed session history
   pagination/polish.
@@ -422,7 +447,7 @@ result.
   and theme; retire the v1 page.
 - **M5 — hardening and delivery**: worker crash/restart behavior, backpressure,
   grace and item retention, protocol upgrade tests, Windows/Linux packaging
-  updates, CI frontend build, documentation and deployment notes.
+  updates, documentation and deployment notes.
 
 ### M0 proof results (executed before implementation)
 
@@ -464,9 +489,12 @@ result.
   hosts with Node; tests skip cleanly if Node is unavailable, matching the
   existing TypeScript/JavaScript test convention.
 - **M0 fixture self-test**: a Node test acts as an ACP client against the fake
-  agent and checks initialize, session creation, streaming order, tool upsert
-  data, cancellation, permission response outcome, prompt error and graceful
-  close. This verifies the fixture before C++ runtime host tests depend on it.
+  agent and checks initialize/protocol rejection, session creation, exact
+  streaming order, tool upsert data, cancellation, permission allow/deny and
+  cancel-while-permission cleanup, unexpected process exit, prompt error,
+  malformed prompt rejection and graceful close. It also asserts every frame
+  is valid JSON-RPC so a malformed fixture response fails immediately. This
+  verifies the fixture before C++ runtime host tests depend on it.
 - **Real Pi smoke**: an explicit, non-CI compatibility smoke uses an installed
   Pi and `pi-acp` when available and records the ACP handshake/stream/cancel
   behavior. It is not a CI gate because it requires third-party packages,
@@ -530,10 +558,13 @@ result.
 - `pi-acp` is a third-party MIT-licensed adapter (0.0.36 in M0). Pin and test
   adapter compatibility explicitly; a direct Pi RPC bridge remains a fallback
   if the adapter becomes incompatible.
-- The M0 probe intentionally avoided printing tokens and did not enable legacy
-  observation ingestion in the isolated run. Managed runtime deployment should
-  isolate or disable duplicate legacy hooks in the Pi profile used for managed
-  sessions.
+- The M0 probes avoided printing tokens. The first real Pi probe inherited
+  the host Pi profile (including its legacy Agent Hub extension configuration)
+  and ingestion environment; the follow-up cancellation probe removed the
+  legacy ingestion environment variables and observed the Agent Hub extension
+  load from that profile and warn when its token was absent. Managed runtime
+  deployment should isolate or disable duplicate legacy hooks in the Pi
+  profile used for managed sessions.
 - Seam check for the user: M0/M1 tests stay at the existing process-level
   black-box seam (real hub/worker binaries plus fake ACP subprocess), with the
   fake-agent fixture self-test as the only Node-level auxiliary test. No new

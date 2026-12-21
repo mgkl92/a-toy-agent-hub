@@ -65,9 +65,11 @@ credential values were printed or written into this report.
   possible) and must not assume the first `agent_message_chunk` is the answer.
   Runtime configuration can use Pi's quiet startup setting if desired.
 - The spawned Pi runtime inherits the host's user Pi profile and extensions.
-  In the probe, the legacy Agent Hub Pi extension loaded and warned when its
-  ingest token was absent. Managed runtimes need an isolated profile or
-  explicit duplicate-reporting controls.
+  The first probe inherited the legacy Agent Hub extension with its ingestion
+  environment present; a follow-up probe removed the legacy ingestion
+  environment variables and the extension loaded from the profile and warned
+  that its ingest token was absent. Managed runtimes need an isolated profile
+  or explicit duplicate-reporting controls.
 - `pi-acp` is a small third-party adapter with a protocol-version-1 handshake
   and an SDK version older than current npm releases. Pin and smoke-test it;
   keep a direct `pi --mode rpc` bridge as fallback if compatibility breaks.

@@ -25,6 +25,9 @@ class FakeClient {
     this.updates = [];
     this.notifications = [];
     this.waiters = new Set();
+    this.permissionRequests = [];
+    this.permissionWaiters = [];
+    this.spawnError = null;
     this.stderr = '';
     this.permissionHandler = null;
     this.child.stdout.setEncoding('utf8');
@@ -36,8 +39,28 @@ class FakeClient {
       this.buffer += chunk;
       this.drain();
     });
+    this.child.on('error', (error) => {
+      this.spawnError = error;
+      for (const pending of this.pending.values()) {
+        pending.reject(error);
+      }
+      this.pending.clear();
+    });
     this.exit = new Promise((resolve) => {
-      this.child.on('exit', (code, signal) => resolve({ code, signal }));
+      this.child.on('exit', (code, signal) => {
+        const error = new Error(
+          `process exited: code=${code} signal=${signal} stderr=${this.stderr}`);
+        for (const pending of this.pending.values()) {
+          pending.reject(error);
+        }
+        this.pending.clear();
+        for (const waiter of this.permissionWaiters) {
+          clearTimeout(waiter.timer);
+          waiter.reject(error);
+        }
+        this.permissionWaiters = [];
+        resolve({ code, signal });
+      });
     });
   }
 
@@ -54,39 +77,86 @@ class FakeClient {
   }
 
   handle(message) {
-    if (message.id !== undefined && message.method === 'session/request_permission') {
-      assert.ok(this.permissionHandler, 'unexpected permission request');
-      const outcome = this.permissionHandler(message.params);
-      this.write({
-        jsonrpc: '2.0',
-        id: message.id,
-        result: { outcome },
-      });
-      return;
-    }
-    if (message.id !== undefined && (Object.hasOwn(message, 'result') ||
-        Object.hasOwn(message, 'error'))) {
-      const pending = this.pending.get(message.id);
-      if (!pending) return;
-      this.pending.delete(message.id);
-      if (message.error) {
-        pending.reject(Object.assign(new Error(message.error.message), message.error));
-      } else {
-        pending.resolve(message.result);
-      }
-      return;
-    }
-    if (message.method === 'session/update') {
-      this.updates.push(message.params.update);
-      for (const wait of [...this.waiters]) {
-        if (wait.predicate(message.params.update)) {
-          this.waiters.delete(wait);
-          wait.resolve(message.params.update);
+    assert.equal(message.jsonrpc, '2.0', `missing jsonrpc: ${JSON.stringify(message)}`);
+    const hasMethod = typeof message.method === 'string';
+    const hasId = Object.hasOwn(message, 'id');
+    const hasResult = Object.hasOwn(message, 'result');
+    const hasError = Object.hasOwn(message, 'error');
+    if (hasMethod) {
+      assert.ok(!hasResult && !hasError,
+        `request/notification must not contain result/error: ${JSON.stringify(message)}`);
+      if (hasId) {
+        assert.equal(message.method, 'session/request_permission',
+          `unexpected agent request: ${message.method}`);
+        this.permissionRequests.push(message);
+        this.flushPermissionWaiters();
+        if (this.permissionHandler) {
+          const outcome = this.permissionHandler(message.params);
+          if (outcome !== null && outcome !== undefined) {
+            this.respondPermission(message, outcome);
+          }
         }
+        return;
       }
-    } else if (message.method) {
-      this.notifications.push(message);
+      if (message.method === 'session/update') {
+        this.updates.push(message.params.update);
+        for (const wait of [...this.waiters]) {
+          if (wait.predicate(message.params.update)) {
+            this.waiters.delete(wait);
+            wait.resolve(message.params.update);
+          }
+        }
+      } else {
+        this.notifications.push(message);
+      }
+      return;
     }
+    assert.ok(hasId && (hasResult !== hasError),
+      `malformed JSON-RPC response: ${JSON.stringify(message)}`);
+    const pending = this.pending.get(message.id);
+    if (!pending) return;
+    this.pending.delete(message.id);
+    if (message.error) {
+      pending.reject(Object.assign(new Error(message.error.message), message.error));
+    } else {
+      pending.resolve(message.result);
+    }
+  }
+
+  flushPermissionWaiters() {
+    for (const waiter of [...this.permissionWaiters]) {
+      if (this.permissionRequests.length > waiter.index) {
+        clearTimeout(waiter.timer);
+        this.permissionWaiters = this.permissionWaiters.filter((w) => w !== waiter);
+        waiter.resolve(this.permissionRequests[waiter.index]);
+      }
+    }
+  }
+
+  waitForPermission(index, timeoutMs = 5000) {
+    if (this.permissionRequests[index]) {
+      return Promise.resolve(this.permissionRequests[index]);
+    }
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        index,
+        resolve: (value) => { clearTimeout(timer); resolve(value); },
+        reject: (error) => { clearTimeout(timer); reject(error); },
+      };
+      const timer = setTimeout(() => {
+        this.permissionWaiters = this.permissionWaiters.filter((w) => w !== waiter);
+        reject(new Error(`timeout waiting for permission request; stderr=${this.stderr}`));
+      }, timeoutMs);
+      this.permissionWaiters.push(waiter);
+    });
+  }
+
+  respondPermission(request, outcome) {
+    this.write({
+      jsonrpc: '2.0',
+      id: request.id,
+      result: { outcome },
+    });
   }
 
   write(message) {
@@ -128,9 +198,9 @@ class FakeClient {
     });
   }
 
-  async initialize() {
+  async initialize(protocolVersion = 1) {
     const result = await this.request('initialize', {
-      protocolVersion: 1,
+      protocolVersion,
       clientCapabilities: {
         fs: { readTextFile: false, writeTextFile: false },
         terminal: false,
@@ -160,7 +230,9 @@ class FakeClient {
   }
 
   async stop() {
-    this.endInput();
+    if (this.child.exitCode === null && this.child.signalCode === null) {
+      this.endInput();
+    }
     const { code, signal } = await this.exit;
     assert.equal(signal, null, `child signal: ${signal}`);
     assert.equal(code, 0, `child exit ${code}; stderr=${this.stderr}`);
@@ -178,11 +250,16 @@ async function testSuccess() {
     });
     assert.equal(result.stopReason, 'end_turn');
     const kinds = client.updates.map((update) => update.sessionUpdate);
-    assert.ok(kinds.includes('agent_message_chunk'));
-    assert.ok(kinds.includes('agent_thought_chunk'));
-    assert.ok(kinds.includes('tool_call'));
-    assert.ok(kinds.includes('tool_call_update'));
-    assert.ok(kinds.includes('usage_update'));
+    assert.deepEqual(kinds, [
+      'agent_message_chunk',
+      'agent_thought_chunk',
+      'agent_thought_chunk',
+      'tool_call',
+      'tool_call_update',
+      'agent_message_chunk',
+      'agent_message_chunk',
+      'usage_update',
+    ]);
 
     const prelude = client.updates[0];
     assert.equal(prelude.sessionUpdate, 'agent_message_chunk');
@@ -320,10 +397,111 @@ async function testUnknownMethod() {
   }
 }
 
+async function testCancelWhilePermissionPending() {
+  const client = new FakeClient('permission');
+  client.permissionHandler = () => null;
+  try {
+    await client.initialize();
+    const sessionId = await client.newSession();
+    const prompt = client.request('session/prompt', {
+      sessionId,
+      prompt: [{ type: 'text', text: 'ask' }],
+    });
+    const firstPermission = await client.waitForPermission(0);
+    assert.equal(firstPermission.params.sessionId, sessionId);
+    client.notify('session/cancel', { sessionId });
+    const cancelled = await prompt;
+    assert.equal(cancelled.stopReason, 'cancelled');
+
+    // A late response to the cancelled permission request must be ignored, and
+    // the fixture must stay usable for a subsequent prompt.
+    client.respondPermission(firstPermission, {
+      outcome: 'selected',
+      optionId: 'allow_once',
+    });
+    client.permissionHandler = () => ({
+      outcome: 'selected',
+      optionId: 'allow_once',
+    });
+    const second = await client.request('session/prompt', {
+      sessionId,
+      prompt: [{ type: 'text', text: 'ask again' }],
+    });
+    assert.equal(second.stopReason, 'end_turn');
+    const message = client.updates
+      .filter((update) => update.sessionUpdate === 'agent_message_chunk')
+      .map((update) => update.content?.text ?? '')
+      .join('');
+    assert.equal(message, 'PERMISSION_ALLOWED');
+    await client.closeSession(sessionId);
+    await client.stop();
+  } catch (error) {
+    client.child.kill();
+    throw error;
+  }
+}
+
+async function testCrash() {
+  const client = new FakeClient('crash');
+  try {
+    await client.initialize();
+    const sessionId = await client.newSession();
+    await assert.rejects(
+      client.request('session/prompt', {
+        sessionId,
+        prompt: [{ type: 'text', text: 'crash' }],
+      }),
+      /process exited/,
+    );
+    const { code, signal } = await client.exit;
+    assert.equal(signal, null);
+    assert.equal(code, 3);
+    assert.match(client.stderr, /intentional crash/);
+  } catch (error) {
+    client.child.kill();
+    throw error;
+  }
+}
+
+async function testUnsupportedProtocol() {
+  const client = new FakeClient('success');
+  try {
+    await assert.rejects(
+      client.initialize(2),
+      (error) => error.code === -32602,
+    );
+    await client.stop();
+  } catch (error) {
+    client.child.kill();
+    throw error;
+  }
+}
+
+async function testMalformedPrompt() {
+  const client = new FakeClient('success');
+  try {
+    await client.initialize();
+    const sessionId = await client.newSession();
+    await assert.rejects(
+      client.request('session/prompt', { sessionId }),
+      (error) => error.code === -32602,
+    );
+    await client.closeSession(sessionId);
+    await client.stop();
+  } catch (error) {
+    client.child.kill();
+    throw error;
+  }
+}
+
 await testSuccess();
 await testCancel();
 await testPermissionAllowed();
 await testPermissionDenied();
+await testCancelWhilePermissionPending();
+await testCrash();
+await testUnsupportedProtocol();
+await testMalformedPrompt();
 await testError();
 await testUnknownMethod();
 process.stdout.write('acp fixture tests passed\n');

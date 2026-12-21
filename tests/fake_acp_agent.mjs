@@ -17,6 +17,7 @@
 // Usage: node fake_acp_agent.mjs [--mode=success] [--delay-ms=0]
 //                               [--startup-prelude]
 
+import { isAbsolute } from 'node:path';
 import process from 'node:process';
 
 const args = new Map();
@@ -57,6 +58,17 @@ function emitUpdate(sessionId, update) {
   notify('session/update', { sessionId, update });
 }
 
+function cancelTurnPermissions(turn) {
+  for (const requestId of [...turn.permissions]) {
+    const pending = pendingPermissions.get(requestId);
+    if (pending) {
+      pending.cancel();
+    } else {
+      turn.permissions.delete(requestId);
+    }
+  }
+}
+
 function finishPrompt(session, result) {
   if (!session.activeTurn) {
     return;
@@ -64,14 +76,7 @@ function finishPrompt(session, result) {
   const turn = session.activeTurn;
   session.activeTurn = null;
   turn.timer && clearTimeout(turn.timer);
-  for (const permission of turn.permissions) {
-    pendingPermissions.delete(permission.requestId);
-    send({
-      jsonrpc: '2.0',
-      id: permission.requestId,
-      result: { outcome: { outcome: 'cancelled' } },
-    });
-  }
+  cancelTurnPermissions(turn);
   send({ jsonrpc: '2.0', id: turn.requestId, result });
 }
 
@@ -82,9 +87,7 @@ function failPrompt(session, code, message) {
   const turn = session.activeTurn;
   session.activeTurn = null;
   turn.timer && clearTimeout(turn.timer);
-  for (const permission of turn.permissions) {
-    pendingPermissions.delete(permission.requestId);
-  }
+  cancelTurnPermissions(turn);
   send({
     jsonrpc: '2.0',
     id: turn.requestId,
@@ -95,15 +98,23 @@ function failPrompt(session, code, message) {
 function requestPermission(session, turn, options) {
   return new Promise((resolve) => {
     const requestId = `perm-${nextPermissionId++}`;
-    turn.permissions.add(requestId);
-    pendingPermissions.set(requestId, (message) => {
+    const settle = (outcome) => {
       turn.permissions.delete(requestId);
       pendingPermissions.delete(requestId);
-      if (message.error || !message.result?.outcome) {
-        resolve({ outcome: 'cancelled' });
-        return;
-      }
-      resolve(message.result.outcome);
+      resolve(outcome);
+    };
+    turn.permissions.add(requestId);
+    pendingPermissions.set(requestId, {
+      respond(message) {
+        if (message.error || !message.result?.outcome) {
+          settle({ outcome: 'cancelled' });
+          return;
+        }
+        settle(message.result.outcome);
+      },
+      cancel() {
+        settle({ outcome: 'cancelled' });
+      },
     });
     send({
       jsonrpc: '2.0',
@@ -246,6 +257,14 @@ const sessionClose = (session) => {
 function handleRequest(message) {
   const { id, method, params = {} } = message;
   if (method === 'initialize') {
+    if (params.protocolVersion !== 1) {
+      send({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: 'protocolVersion must be 1' },
+      });
+      return;
+    }
     send({
       jsonrpc: '2.0',
       id,
@@ -267,11 +286,19 @@ function handleRequest(message) {
     return;
   }
   if (method === 'session/new') {
-    if (typeof params.cwd !== 'string' || params.cwd.length === 0) {
+    if (typeof params.cwd !== 'string' || !isAbsolute(params.cwd)) {
       send({
         jsonrpc: '2.0',
         id,
-        error: { code: -32602, message: 'cwd must be a non-empty string' },
+        error: { code: -32602, message: 'cwd must be an absolute path' },
+      });
+      return;
+    }
+    if (!Array.isArray(params.mcpServers)) {
+      send({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: 'mcpServers must be an array' },
       });
       return;
     }
@@ -297,6 +324,22 @@ function handleRequest(message) {
     return;
   }
   if (method === 'session/prompt') {
+    if (typeof params.sessionId !== 'string') {
+      send({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: 'sessionId must be a string' },
+      });
+      return;
+    }
+    if (!Array.isArray(params.prompt)) {
+      send({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: 'prompt must be an array' },
+      });
+      return;
+    }
     const session = sessions.get(params.sessionId);
     if (!session) {
       send({
@@ -318,6 +361,14 @@ function handleRequest(message) {
     return;
   }
   if (method === 'session/close') {
+    if (typeof params.sessionId !== 'string') {
+      send({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: 'sessionId must be a string' },
+      });
+      return;
+    }
     const session = sessions.get(params.sessionId);
     if (session) {
       sessionClose(session);
@@ -338,6 +389,29 @@ function handleNotification(message) {
     const session = sessions.get(message.params?.sessionId);
     if (session?.activeTurn) {
       finishPrompt(session, { stopReason: 'cancelled' });
+    }
+  }
+}
+
+function handleMessage(message) {
+  if (typeof message !== 'object' || message === null || Array.isArray(message)) {
+    return;
+  }
+  if (typeof message.method === 'string') {
+    if (message.id === undefined) {
+      handleNotification(message);
+      return;
+    }
+    if (Object.hasOwn(message, 'result') || Object.hasOwn(message, 'error')) {
+      return;
+    }
+    handleRequest(message);
+    return;
+  }
+  if (message.id !== undefined) {
+    const pending = pendingPermissions.get(message.id);
+    if (pending) {
+      pending.respond(message);
     }
   }
 }
@@ -365,29 +439,7 @@ process.stdin.on('data', (chunk) => {
       process.stderr.write('fake_acp_agent: invalid json line\n');
       continue;
     }
-    if (Object.hasOwn(message, 'method')) {
-      const isAgentRequestResponse =
-        Object.hasOwn(message, 'result') || Object.hasOwn(message, 'error');
-      if (message.id !== undefined && !Object.hasOwn(message, 'result') &&
-          !Object.hasOwn(message, 'error')) {
-        handleRequest(message);
-      } else if (message.id !== undefined) {
-        const pending = pendingPermissions.get(message.id);
-        if (pending) {
-          pending(message);
-        }
-      } else if (!isAgentRequestResponse) {
-        handleNotification(message);
-      }
-      continue;
-    }
-    // Response to an agent-initiated request.
-    if (message.id !== undefined) {
-      const pending = pendingPermissions.get(message.id);
-      if (pending) {
-        pending(message);
-      }
-    }
+    handleMessage(message);
   }
 });
 process.stdin.on('end', () => {
