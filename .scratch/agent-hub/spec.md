@@ -2,6 +2,13 @@
 
 Status: ready-for-agent
 
+> The v2 managed-session direction is specified in
+> [v2-mvp-prd.md](v2-mvp-prd.md) and [m0-poc-report.md](m0-poc-report.md).
+> For v2 work, the v2 PRD supersedes conflicting v1 decisions (frontend build
+> chain, protocol version, managed session ownership, separate conversation
+> item persistence). Existing v1 contracts remain authoritative for the
+> current binaries until each v2 milestone lands.
+
 ## Problem Statement
 
 The owner runs local coding agents on more than one personal machine: a pi (pi-web) agent on one host, the kilocode extension inside VS Code on another, and likely more machines later. Each agent's session state, transcript and working tree live only on the machine where that agent runs. A VPN (Tailscale) gives IP connectivity between the machines, but it does not give the owner any of the following:

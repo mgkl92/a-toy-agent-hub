@@ -6,6 +6,12 @@ Cross-machine supervision and coordination for local coding agents. A central
 to the hub over WebSocket. The design is recorded in
 [`.scratch/agent-hub/spec.md`](.scratch/agent-hub/spec.md).
 
+The v2 managed-session direction (ACP-hosted sessions in per-session Git
+worktrees, task board, read-only file viewing, new WebUI) and its M0/MVP PRD
+live in [`.scratch/agent-hub/v2-mvp-prd.md`](.scratch/agent-hub/v2-mvp-prd.md)
+with the M0 proof notes in
+[`.scratch/agent-hub/m0-poc-report.md`](.scratch/agent-hub/m0-poc-report.md).
+
 ## Current status
 
 Implemented and exercised by the black-box test suite:

@@ -66,6 +66,14 @@ set_tests_properties(package_smoke PROPERTIES TIMEOUT 120)
 # stripping when available; skip the test on hosts without that toolchain.
 find_program(AGENT_HUB_NODE_EXECUTABLE NAMES node)
 if(AGENT_HUB_NODE_EXECUTABLE)
+  add_test(
+    NAME acp_fixture
+    COMMAND "${AGENT_HUB_NODE_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/acp_fixture_test.mjs"
+            "${CMAKE_CURRENT_SOURCE_DIR}/fake_acp_agent.mjs"
+  )
+  set_tests_properties(acp_fixture PROPERTIES TIMEOUT 30)
+
   execute_process(
     COMMAND "${AGENT_HUB_NODE_EXECUTABLE}" -p
             "process.features.typescript ? 'yes' : 'no'"
