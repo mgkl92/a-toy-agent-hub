@@ -24,6 +24,7 @@ struct HttpResponse {
   unsigned status = 0;
   std::string body;
   std::string set_cookie;
+  std::string content_type;
 };
 
 // Blocking HTTP/1.1 request against 127.0.0.1:port. Used by the black-box

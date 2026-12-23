@@ -87,13 +87,14 @@ std::chrono::milliseconds JitteredDelay(std::chrono::milliseconds base,
   return std::chrono::milliseconds(delay);
 }
 
-std::string TrimLine(std::string text) {
-  while (!text.empty() &&
-         (text.back() == '\r' || text.back() == '\n' || text.back() == ' ' ||
-          text.back() == '\t')) {
-    text.pop_back();
+std::string TrimLine(std::string_view text) {
+  constexpr std::string_view kWhitespace = " \t\r\n";
+  const std::size_t start = text.find_first_not_of(kWhitespace);
+  if (start == std::string_view::npos) {
+    return {};
   }
-  return text;
+  const std::size_t end = text.find_last_not_of(kWhitespace);
+  return std::string(text.substr(start, end - start + 1));
 }
 
 std::filesystem::path ResolveGitDir(const std::filesystem::path& repo_path) {

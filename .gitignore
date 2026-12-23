@@ -1,4 +1,6 @@
 /build/
+/web/node_modules/
+/web/dist/
 /build-*/
 /vcpkg_installed/
 /vcpkg_installed*/

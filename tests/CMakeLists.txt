@@ -49,6 +49,14 @@ add_test(
 )
 set_tests_properties(hub_blackbox PROPERTIES TIMEOUT 240)
 
+add_test(
+  NAME frontend_assets
+  COMMAND "${CMAKE_COMMAND}"
+    "-DFRONTEND_DIST=${PROJECT_BINARY_DIR}/src/hub/webapp"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/frontend_assets_test.cmake"
+)
+set_tests_properties(frontend_assets PROPERTIES TIMEOUT 30)
+
 find_program(AGENT_HUB_SH_EXECUTABLE NAMES sh)
 if(AGENT_HUB_SH_EXECUTABLE)
   add_test(

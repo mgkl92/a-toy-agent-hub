@@ -42,8 +42,6 @@
 #include <boost/system/errc.hpp>
 #include <glog/logging.h>
 
-#include "app_css.h"
-#include "app_js.h"
 #include "common/crypto.h"
 #include "common/http.h"
 #include "common/path_glob.h"
@@ -55,7 +53,7 @@
 #include "hub/forge_client.h"
 #include "hub/git_hooks.h"
 #include "hub/store.h"
-#include "index_html.h"
+#include "hub/web_assets.h"
 #include "protocol/checkpoint.h"
 #include "protocol/messages.h"
 
@@ -4257,6 +4255,28 @@ HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
                                   request);
     }
     co_return MakeAssetResponse(kAppCss, "text/css; charset=utf-8", request);
+  }
+
+  if (path == "/console" || path.starts_with("/console/")) {
+    if (!is_get) {
+      co_return MakeErrorResponse(http::status::method_not_allowed,
+                                  "method_not_allowed", "GET required",
+                                  request);
+    }
+    if (path == "/console/assets/app.js") {
+      co_return MakeAssetResponse(kConsoleAppJs,
+                                  "text/javascript; charset=utf-8", request);
+    }
+    if (path == "/console/assets/app.css") {
+      co_return MakeAssetResponse(kConsoleAppCss, "text/css; charset=utf-8",
+                                  request);
+    }
+    if (path.starts_with("/console/assets")) {
+      co_return MakeErrorResponse(http::status::not_found, "not_found",
+                                  "asset not found", request);
+    }
+    co_return MakeAssetResponse(kConsoleIndexHtml,
+                                "text/html; charset=utf-8", request);
   }
 
   if (is_post && path == "/api/login") {

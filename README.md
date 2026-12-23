@@ -16,10 +16,13 @@ with the M0 proof notes in
 
 Implemented and exercised by the black-box test suite:
 
-- Hub HTTP API on Boost.Asio/Beast: `GET /healthz`, embedded WebUI
-  (`/`, `/app.js`, `/app.css`), cookie login `POST /api/login`, and JSON
-  snapshots for machines, sessions, events, tasks, leases, gates,
-  checkpoints, alerts and agent messages (`GET /api/messages`). Event
+- Hub HTTP API on Boost.Asio/Beast: `GET /healthz`, embedded legacy
+  WebUI (`/`, `/app.js`, `/app.css`), embedded v2 console
+  (`/console`, `/console/assets/app.js`, `/console/assets/app.css` with
+  browser-history fallback for `/console/...` routes), cookie login
+  `POST /api/login`, and JSON snapshots for machines, sessions, events,
+  tasks, leases, gates, checkpoints, alerts and agent messages
+  (`GET /api/messages`). Event
   snapshots support `limit`, `machine_id`, `session_id`,
   `task_id` and FTS5 full-text `q` filters; `POST /api/messages` queues an
   operator-originated message from `hub/operator` to a target machine/session,
@@ -58,8 +61,19 @@ Implemented and exercised by the black-box test suite:
   back to the worker. Worker item upserts use a durable outbox with
   `session_item_ack` deduplication and replay on reconnect; ephemeral
   `session_delta` frames, `session_turn_completed` and `session_lost` update
-  hub state. The v2 React WebUI is not built yet; the existing v1 WebUI remains
-  the operator interface.
+  hub state.
+- Web console (M1b): `web/` is a typed React 19 + Vite + Tailwind CSS app
+  built by CMake (`npm ci` and `npm run build`) with production assets
+  embedded into the hub. Served at `/console`, it provides token login, a
+  persistent navigation shell (Sessions, Tasks, Machines, Approvals and a
+  Legacy console link), a separate read-only Observed sessions list for legacy
+  telemetry records, managed session creation for Git worktree or scratch
+  workspaces, durable conversation items with cursor pagination and live
+  `session_item`/`session_delta` merging, prompt/cancel/close controls,
+  inline approval of session-scoped permission gates, workspace metadata and
+  turns, and a Machines descriptor view. Files and Diff tabs are placeholders
+  until M2; the legacy v1 WebUI remains served at `/` for unmigrated panels.
+  CTest includes a `frontend_assets` check for the built bundle.
 - Worker WebSocket `/ws/worker`: bearer-token auth (with persisted revocation),
   `hello` → `welcome`, heartbeat, sequenced `events` batches deduped by the
   per-session `acked_seq` high-water cursor (retries/replays at or below it
@@ -326,6 +340,7 @@ case and CRLF problems.
 Prerequisites:
 
 - CMake >= 3.29, Ninja, Git
+- Node.js 22+ with npm (builds and embeds the `web/` console assets)
 - vcpkg with `VCPKG_ROOT` set and `vcpkg` on `PATH`
 - C++20 compiler (GCC 13+, Clang 16+, MSVC 19.4+; validated so far on
   MinGW-w64 GCC 16.2)
@@ -796,7 +811,10 @@ forwards arbitrary transcript events.
   frame builders.
 - `src/hub/` – hub executable, HTTP/WebSocket server, SQLite wrapper, ledger
   store, forge pull-request client, managed git hooks/audit ingestion and the
-  embedded WebUI assets (`src/hub/web/`).
+  embedded legacy WebUI assets (`src/hub/web/`) plus `web_assets.cc`.
+- `web/` – React + Vite + Tailwind TypeScript console source, built into the
+  hub as the `/console` WebUI (`package.json`, `package-lock.json` and
+  `src/`).
 - `src/worker/` – worker executable, outbound WebSocket client, heartbeat and
   reconnect manager, durable event spool, loopback ingestion endpoint, task
   execution loop, process executor, git worktree manager and gate policy.
@@ -805,7 +823,8 @@ forwards arbitrary transcript events.
   binaries and drives them through the public HTTP/WS protocol, including the
   deterministic Node ACP runtime fixture (`tests/fake_acp_agent.mjs`) when
   Node is available.
-- `cmake/embed_asset.cmake` – build-time generator that embeds WebUI assets.
+- `cmake/embed_asset.cmake` – build-time generator that turns WebUI assets
+  into C++ include snippets compiled by `src/hub/web_assets.cc`.
 - `.scratch/agent-hub/spec.md` – product spec for the project.
 
 ## Conventions

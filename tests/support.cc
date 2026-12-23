@@ -156,6 +156,11 @@ bool PerformRequest(Stream& stream,
   if (cookie_it != response.end()) {
     out->set_cookie = std::string(cookie_it->value());
   }
+  out->content_type.clear();
+  const auto content_type_it = response.find(http::field::content_type);
+  if (content_type_it != response.end()) {
+    out->content_type = std::string(content_type_it->value());
+  }
   return true;
 }
 

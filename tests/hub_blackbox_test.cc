@@ -1808,6 +1808,52 @@ TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
   EXPECT_NE(response.body.find("related-alerts"), std::string::npos);
   EXPECT_NE(response.body.find("alert-filters"), std::string::npos);
 
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/console", "", {}, &response));
+  EXPECT_EQ(response.status, 200u);
+  EXPECT_EQ(response.content_type, "text/html; charset=utf-8");
+  EXPECT_NE(response.body.find("Agent Hub Console"), std::string::npos);
+  EXPECT_NE(response.body.find("/console/assets/app.js"), std::string::npos);
+  EXPECT_NE(response.body.find("/console/assets/app.css"), std::string::npos);
+  EXPECT_NE(response.body.find("<div id=\"root\">"), std::string::npos);
+
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/console/sessions", "", {},
+                          &response));
+  EXPECT_EQ(response.status, 200u);
+  EXPECT_NE(response.body.find("Agent Hub Console"), std::string::npos);
+
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/console/sessions/sess-example",
+                          "", {}, &response));
+  EXPECT_EQ(response.status, 200u);
+  EXPECT_NE(response.body.find("Agent Hub Console"), std::string::npos);
+
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/console/assets/app.js", "", {},
+                          &response));
+  EXPECT_EQ(response.status, 200u);
+  EXPECT_EQ(response.content_type, "text/javascript; charset=utf-8");
+  EXPECT_NE(response.body.find("Managed sessions"), std::string::npos);
+  EXPECT_NE(response.body.find("Observed sessions"), std::string::npos);
+  EXPECT_NE(response.body.find("New session"), std::string::npos);
+  EXPECT_NE(response.body.find("No session selected"), std::string::npos);
+  EXPECT_NE(response.body.find("Permission required"), std::string::npos);
+  EXPECT_NE(response.body.find("/api/managed-sessions"), std::string::npos);
+  EXPECT_NE(response.body.find("session_delta"), std::string::npos);
+  EXPECT_NE(response.body.find("Waiting approval"), std::string::npos);
+  EXPECT_NE(response.body.find("Load more items"), std::string::npos);
+
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/console/assets/app.css", "", {},
+                          &response));
+  EXPECT_EQ(response.status, 200u);
+  EXPECT_EQ(response.content_type, "text/css; charset=utf-8");
+  EXPECT_NE(response.body.find("bg-slate-950"), std::string::npos);
+  EXPECT_NE(response.body.find("--tw-"), std::string::npos);
+
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/console/assets/missing.js", "", {},
+                          &response));
+  EXPECT_EQ(response.status, 404u);
+
+  ASSERT_TRUE(HttpRequest(port_, "POST", "/console", "", {}, &response));
+  EXPECT_EQ(response.status, 405u);
+
   ASSERT_TRUE(HttpRequest(port_, "GET", "/api/machines", "", {}, &response));
   EXPECT_EQ(response.status, 401u);
 
