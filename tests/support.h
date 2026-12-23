@@ -13,9 +13,12 @@
 namespace agent_hub::tests {
 
 // Paths to the executables, provided as --hub-bin=PATH and
-// --worker-bin=PATH by CTest.
+// --worker-bin=PATH by CTest. Optional Node and fake ACP agent paths come
+// from --node-bin=PATH and --fake-acp=PATH.
 extern std::string g_hub_bin;
 extern std::string g_worker_bin;
+extern std::string g_node_bin;
+extern std::string g_fake_acp_agent;
 
 struct HttpResponse {
   unsigned status = 0;

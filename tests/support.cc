@@ -43,6 +43,8 @@ namespace agent_hub::tests {
 
 std::string g_hub_bin;
 std::string g_worker_bin;
+std::string g_node_bin;
+std::string g_fake_acp_agent;
 
 namespace {
 

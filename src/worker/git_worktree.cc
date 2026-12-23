@@ -61,11 +61,14 @@ std::string SanitizeComponent(std::string_view text) {
 enum class WorktreePathState { kMissing, kDirectory, kNotDirectory };
 
 std::string BuildWorktreePath(const WorktreeRequest& request) {
+  const std::string leaf =
+      !request.worktree_key.empty()
+          ? SanitizeComponent(request.worktree_key)
+          : SanitizeComponent(request.machine_id) + "-" +
+                std::to_string(request.task_id);
   const std::filesystem::path path =
       std::filesystem::path(request.worktree_root) /
-      SanitizeComponent(request.repo_name) /
-      (SanitizeComponent(request.machine_id) + "-" +
-       std::to_string(request.task_id));
+      SanitizeComponent(request.repo_name) / leaf;
   return path.string();
 }
 
@@ -172,6 +175,28 @@ boost::asio::awaitable<GitResult> RunGit(
 }
 
 }  // namespace
+
+boost::asio::awaitable<RepositoryCheckResult> CheckGitRepository(
+    ProcessExecutor* executor, const std::string& git_command,
+    const std::string& repo_path) {
+  RepositoryCheckResult result;
+  std::error_code ec;
+  if (!std::filesystem::is_directory(repo_path, ec)) {
+    result.error = "repository path does not exist or is not a directory";
+    co_return result;
+  }
+  auto checked = co_await RunGit(
+      executor, git_command, repo_path,
+      {"rev-parse", "--is-inside-work-tree"}, 15000);
+  if (!checked.launched || checked.exit_code != 0 ||
+      Trim(checked.output) != "true") {
+    result.error = "repository is not a Git working tree: " +
+                   SummarizeError(checked);
+    co_return result;
+  }
+  result.ok = true;
+  co_return result;
+}
 
 boost::asio::awaitable<WorktreeResult> PrepareTaskWorktree(
     ProcessExecutor* executor, const WorktreeRequest& request) {

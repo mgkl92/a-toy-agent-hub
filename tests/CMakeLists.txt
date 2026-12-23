@@ -31,13 +31,23 @@ endif()
 
 add_dependencies(agent_hub_blackbox_test agent_hub_hub agent_hub_worker)
 
+find_program(AGENT_HUB_NODE_EXECUTABLE NAMES node)
+set(AGENT_HUB_BLACKBOX_EXTRA_ARGS)
+if(AGENT_HUB_NODE_EXECUTABLE)
+  list(APPEND AGENT_HUB_BLACKBOX_EXTRA_ARGS
+    "--node-bin=${AGENT_HUB_NODE_EXECUTABLE}"
+    "--fake-acp=${CMAKE_CURRENT_SOURCE_DIR}/fake_acp_agent.mjs"
+  )
+endif()
+
 add_test(
   NAME hub_blackbox
   COMMAND agent_hub_blackbox_test
     "--hub-bin=$<TARGET_FILE:agent_hub_hub>"
     "--worker-bin=$<TARGET_FILE:agent_hub_worker>"
+    ${AGENT_HUB_BLACKBOX_EXTRA_ARGS}
 )
-set_tests_properties(hub_blackbox PROPERTIES TIMEOUT 180)
+set_tests_properties(hub_blackbox PROPERTIES TIMEOUT 240)
 
 find_program(AGENT_HUB_SH_EXECUTABLE NAMES sh)
 if(AGENT_HUB_SH_EXECUTABLE)
@@ -64,7 +74,6 @@ set_tests_properties(package_smoke PROPERTIES TIMEOUT 120)
 
 # The pi extension is TypeScript loaded directly by Node's built-in type
 # stripping when available; skip the test on hosts without that toolchain.
-find_program(AGENT_HUB_NODE_EXECUTABLE NAMES node)
 if(AGENT_HUB_NODE_EXECUTABLE)
   add_test(
     NAME acp_fixture

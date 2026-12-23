@@ -4,6 +4,8 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -40,6 +42,7 @@
 #include "common/version.h"
 #include "protocol/checkpoint.h"
 #include "protocol/messages.h"
+#include "worker/managed_session_manager.h"
 #include "worker/task_runner.h"
 
 namespace agent_hub::worker {
@@ -84,6 +87,61 @@ std::chrono::milliseconds JitteredDelay(std::chrono::milliseconds base,
   return std::chrono::milliseconds(delay);
 }
 
+std::string TrimLine(std::string text) {
+  while (!text.empty() &&
+         (text.back() == '\r' || text.back() == '\n' || text.back() == ' ' ||
+          text.back() == '\t')) {
+    text.pop_back();
+  }
+  return text;
+}
+
+std::filesystem::path ResolveGitDir(const std::filesystem::path& repo_path) {
+  std::error_code ec;
+  const std::filesystem::path dot_git = repo_path / ".git";
+  if (std::filesystem::is_directory(dot_git, ec)) {
+    return dot_git;
+  }
+  if (std::filesystem::is_regular_file(dot_git, ec)) {
+    std::ifstream file(dot_git);
+    std::string line;
+    if (std::getline(file, line)) {
+      line = TrimLine(std::move(line));
+      constexpr std::string_view kPrefix = "gitdir:";
+      if (line.starts_with(kPrefix)) {
+        const std::string relative = TrimLine(line.substr(kPrefix.size()));
+        std::filesystem::path target(relative);
+        if (target.is_relative()) {
+          target = repo_path / target;
+        }
+        return target.lexically_normal();
+      }
+    }
+  }
+  return repo_path;
+}
+
+std::string DefaultBaseRefForRepo(const std::string& repo_path_text) {
+  const std::filesystem::path repo_path(repo_path_text);
+  const std::filesystem::path git_dir = ResolveGitDir(repo_path);
+  std::ifstream file(git_dir / "HEAD");
+  std::string line;
+  if (!std::getline(file, line)) {
+    return "HEAD";
+  }
+  line = TrimLine(std::move(line));
+  constexpr std::string_view kRefPrefix = "ref:";
+  if (line.starts_with(kRefPrefix)) {
+    const std::string ref = TrimLine(line.substr(kRefPrefix.size()));
+    constexpr std::string_view kHeadsPrefix = "refs/heads/";
+    if (ref.starts_with(kHeadsPrefix)) {
+      return ref.substr(kHeadsPrefix.size());
+    }
+    return ref;
+  }
+  return "HEAD";
+}
+
 }  // namespace
 
 struct ConnectionResult {
@@ -116,11 +174,12 @@ class Connection : public ConnectionControl,
   using WsType = websocket::stream<Layer>;
 
   Connection(WorkerRuntime::Executor executor, const WorkerConfig* config,
-             Spool* spool, bool once,
+             Spool* spool, Spool* item_spool, bool once,
              std::shared_ptr<ssl::context> tls_context)
       : executor_(std::move(executor)),
         config_(config),
         spool_(spool),
+        item_spool_(item_spool),
         once_(once),
         tls_context_(std::move(tls_context)),
         wake_timer_(executor_),
@@ -251,6 +310,8 @@ class Connection : public ConnectionControl,
 
     auto self = this->shared_from_this();
     StartTaskRunner();
+    StartManagedSessions();
+    ReplayItemOutbox();
     asio::co_spawn(
         executor_,
         [self]() -> asio::awaitable<void> { co_await self->ReaderLoop(); },
@@ -261,6 +322,7 @@ class Connection : public ConnectionControl,
     closed_ = true;
     wake_timer_.cancel();
     CloseSocket();
+    ShutdownManagedSessions();
     ShutdownTaskRunner();
     if (!reader_done_) {
       reader_done_timer_.expires_at(Clock::time_point::max());
@@ -387,14 +449,28 @@ class Connection : public ConnectionControl,
     hello.worker_version = config_->worker_version;
     hello.capabilities = config_->capabilities;
     for (const auto& [repo_name, repo_path] : config_->repos) {
-      (void)repo_path;
+      protocol::RepositoryDescriptor descriptor;
+      descriptor.name = repo_name;
+      descriptor.default_base_ref = DefaultBaseRefForRepo(repo_path);
+      hello.repositories.push_back(std::move(descriptor));
       const std::string repo_capability = "repo:" + repo_name;
       if (std::find(hello.capabilities.begin(), hello.capabilities.end(),
                     repo_capability) == hello.capabilities.end()) {
         hello.capabilities.push_back(repo_capability);
       }
     }
+    for (const auto& [runtime_name, runtime_config] : config_->acp_runtimes) {
+      (void)runtime_config;
+      protocol::RuntimeDescriptor descriptor;
+      descriptor.name = runtime_name;
+      descriptor.protocol_version = protocol::kAcpProtocolVersion;
+      descriptor.available = true;
+      hello.runtimes.push_back(std::move(descriptor));
+    }
     hello.resume_cursors = spool_->ResumeCursors();
+    if (item_spool_ != nullptr) {
+      hello.item_cursors = item_spool_->ResumeCursors();
+    }
     const bool sent = co_await WriteFrameNow(protocol::BuildHello(hello));
     co_return sent;
   }
@@ -535,6 +611,67 @@ class Connection : public ConnectionControl,
         completion(common::Result<boost::json::object>::Failure(
             "connection_closed", "connection closed"));
       }
+    }
+  }
+
+  void StartManagedSessions() {
+    if (once_ || config_ == nullptr || item_spool_ == nullptr) {
+      return;
+    }
+    auto weak_self = this->weak_from_this();
+    ManagedSessionManager::Transport transport;
+    transport.send_frame = [weak_self](std::string frame) {
+      auto self = weak_self.lock();
+      if (self == nullptr || self->closed_ || self->stop_requested_ ||
+          self->ws_ == nullptr) {
+        return;
+      }
+      self->QueueFrame(std::move(frame));
+    };
+    transport.send_request =
+        [weak_self](std::string frame, std::string correlation_id,
+                    ManagedSessionManager::RequestCompletion complete) {
+          auto self = weak_self.lock();
+          if (self == nullptr || self->closed_ || self->stop_requested_) {
+            if (complete) {
+              complete(common::Result<boost::json::object>::Failure(
+                  "connection_closed", "connection closed"));
+            }
+            return;
+          }
+          self->SendRequestFrame(std::move(frame), std::move(correlation_id),
+                                 std::move(complete));
+        };
+    managed_sessions_ = std::make_shared<ManagedSessionManager>(
+        executor_, config_, item_spool_, std::move(transport));
+  }
+
+  void ReplayItemOutbox() {
+    if (item_spool_ == nullptr) {
+      return;
+    }
+    for (const SpoolEvent& event : item_spool_->Pending()) {
+      if (event.event_type != "item_upsert" || !event.payload.is_object()) {
+        continue;
+      }
+      auto parsed = protocol::ParseSessionItem(event.payload.as_object());
+      if (!parsed.ok()) {
+        LOG(WARNING) << "ignored malformed outbox item: session="
+                     << event.session_id << " error=" << parsed.error();
+        continue;
+      }
+      protocol::SessionItemUpsert upsert;
+      upsert.session_id = event.session_id;
+      upsert.outbox_seq = event.seq;
+      upsert.item = std::move(parsed).TakeValue();
+      QueueFrame(protocol::BuildSessionItemUpsert(upsert));
+    }
+  }
+
+  void ShutdownManagedSessions() {
+    if (managed_sessions_ != nullptr) {
+      managed_sessions_->ShutdownNow();
+      managed_sessions_.reset();
     }
   }
 
@@ -1071,7 +1208,11 @@ class Connection : public ConnectionControl,
         type == protocol::message_type::kSessionAttached ||
         type == protocol::message_type::kAgentMessageSent ||
         type == protocol::message_type::kAgentMessageConsumed ||
-        type == protocol::message_type::kAgentInbox) {
+        type == protocol::message_type::kAgentInbox ||
+        type == protocol::message_type::kManagedSessionCreated ||
+        type == protocol::message_type::kManagedSessionPromptAccepted ||
+        type == protocol::message_type::kManagedSessionCancelAccepted ||
+        type == protocol::message_type::kManagedSessionClosed) {
       if (correlation_id.empty()) {
         LOG(WARNING) << "worker received response without correlation_id: type="
                      << type;
@@ -1134,6 +1275,153 @@ class Connection : public ConnectionControl,
       if (task_runner_ != nullptr) {
         task_runner_->OnGateDecision(gate.value());
       }
+      if (managed_sessions_ != nullptr) {
+        managed_sessions_->OnGateDecision(gate.value());
+      }
+      return;
+    }
+    if (type == protocol::message_type::kSessionItemAck) {
+      auto ack = protocol::ParseSessionItemAck(object);
+      if (!ack.ok()) {
+        LOG(WARNING) << "worker received invalid session_item_ack: "
+                     << ack.error();
+        return;
+      }
+      if (managed_sessions_ != nullptr) {
+        managed_sessions_->OnItemAck(ack.value());
+      }
+      return;
+    }
+    if (type == protocol::message_type::kManagedSessionCreate) {
+      auto request = protocol::ParseManagedSessionCreate(object);
+      if (!request.ok()) {
+        QueueFrame(protocol::BuildError("invalid_request", request.error(),
+                                        correlation_id));
+        return;
+      }
+      if (managed_sessions_ == nullptr) {
+        QueueFrame(protocol::BuildError("worker_offline",
+                                        "managed sessions require run mode",
+                                        correlation_id));
+        return;
+      }
+      auto weak_self = this->weak_from_this();
+      const std::string reply_corr = correlation_id;
+      managed_sessions_->CreateSession(
+          request.value(),
+          [weak_self, reply_corr](
+              common::Result<protocol::ManagedSessionCreated> result) {
+            auto self = weak_self.lock();
+            if (self == nullptr) {
+              return;
+            }
+            if (result.ok()) {
+              self->QueueFrame(protocol::BuildManagedSessionCreated(
+                  result.value(), reply_corr));
+            } else {
+              self->QueueFrame(protocol::BuildError(
+                  result.error_code(), result.error(), reply_corr));
+            }
+          });
+      return;
+    }
+    if (type == protocol::message_type::kManagedSessionPrompt) {
+      auto request = protocol::ParseManagedSessionPrompt(object);
+      if (!request.ok()) {
+        QueueFrame(protocol::BuildError("invalid_request", request.error(),
+                                        correlation_id));
+        return;
+      }
+      if (managed_sessions_ == nullptr) {
+        QueueFrame(protocol::BuildError("worker_offline",
+                                        "managed sessions require run mode",
+                                        correlation_id));
+        return;
+      }
+      auto weak_self = this->weak_from_this();
+      const std::string reply_corr = correlation_id;
+      managed_sessions_->Prompt(
+          request.value(),
+          [weak_self, reply_corr](
+              common::Result<protocol::ManagedSessionActionAccepted> result) {
+            auto self = weak_self.lock();
+            if (self == nullptr) {
+              return;
+            }
+            if (result.ok()) {
+              self->QueueFrame(protocol::BuildManagedSessionPromptAccepted(
+                  result.value(), reply_corr));
+            } else {
+              self->QueueFrame(protocol::BuildError(
+                  result.error_code(), result.error(), reply_corr));
+            }
+          });
+      return;
+    }
+    if (type == protocol::message_type::kManagedSessionCancel) {
+      auto request = protocol::ParseManagedSessionCancel(object);
+      if (!request.ok()) {
+        QueueFrame(protocol::BuildError("invalid_request", request.error(),
+                                        correlation_id));
+        return;
+      }
+      if (managed_sessions_ == nullptr) {
+        QueueFrame(protocol::BuildError("worker_offline",
+                                        "managed sessions require run mode",
+                                        correlation_id));
+        return;
+      }
+      auto weak_self = this->weak_from_this();
+      const std::string reply_corr = correlation_id;
+      managed_sessions_->Cancel(
+          request.value(),
+          [weak_self, reply_corr](
+              common::Result<protocol::ManagedSessionActionAccepted> result) {
+            auto self = weak_self.lock();
+            if (self == nullptr) {
+              return;
+            }
+            if (result.ok()) {
+              self->QueueFrame(protocol::BuildManagedSessionCancelAccepted(
+                  result.value(), reply_corr));
+            } else {
+              self->QueueFrame(protocol::BuildError(
+                  result.error_code(), result.error(), reply_corr));
+            }
+          });
+      return;
+    }
+    if (type == protocol::message_type::kManagedSessionClose) {
+      auto request = protocol::ParseManagedSessionClose(object);
+      if (!request.ok()) {
+        QueueFrame(protocol::BuildError("invalid_request", request.error(),
+                                        correlation_id));
+        return;
+      }
+      if (managed_sessions_ == nullptr) {
+        QueueFrame(protocol::BuildError("worker_offline",
+                                        "managed sessions require run mode",
+                                        correlation_id));
+        return;
+      }
+      auto weak_self = this->weak_from_this();
+      const std::string reply_corr = correlation_id;
+      managed_sessions_->Close(
+          request.value(),
+          [weak_self, reply_corr](
+              common::Result<protocol::ManagedSessionClosed> result) {
+            auto self = weak_self.lock();
+            if (self == nullptr) {
+              return;
+            }
+            if (result.ok()) {
+              self->QueueFrame(protocol::BuildManagedSessionClosed(
+                  result.value(), reply_corr));
+            } else {
+              self->QueueFrame(protocol::BuildError(
+                  result.error_code(), result.error(), reply_corr));
+            }
+          });
       return;
     }
     LOG(WARNING) << "worker received unsupported hub message type: " << type;
@@ -1142,6 +1430,7 @@ class Connection : public ConnectionControl,
   WorkerRuntime::Executor executor_;
   const WorkerConfig* config_;
   Spool* spool_;
+  Spool* item_spool_;
   bool once_;
   std::shared_ptr<ssl::context> tls_context_;
   std::shared_ptr<WsType> ws_;
@@ -1151,6 +1440,7 @@ class Connection : public ConnectionControl,
   std::deque<std::string> write_queue_;
   std::map<std::string, TaskRunner::RequestCompletion> pending_requests_;
   std::shared_ptr<TaskRunner> task_runner_;
+  std::shared_ptr<ManagedSessionManager> managed_sessions_;
   bool closed_ = false;
   bool stop_requested_ = false;
   bool reader_done_ = false;
@@ -1162,12 +1452,14 @@ WorkerRuntime::WorkerRuntime(asio::io_context* io, WorkerConfig config)
     : config_(std::move(config)),
       strand_(asio::make_strand(io->get_executor())),
       spool_(config_.spool_path, config_.max_spool_bytes),
+      item_spool_(config_.spool_path + ".items", config_.max_spool_bytes),
       backoff_timer_(strand_) {}
 
 WorkerRuntime::~WorkerRuntime() {
   if (ingest_ != nullptr) {
     ingest_->Stop();
   }
+  item_spool_.Close();
   spool_.Close();
 }
 
@@ -1206,6 +1498,10 @@ bool WorkerRuntime::Start(std::string* error) {
     tls_context_ = std::move(context);
   }
   if (!spool_.Open(error)) {
+    return false;
+  }
+  if (!item_spool_.Open(error)) {
+    spool_.Close();
     return false;
   }
   if (config_.command == "run") {
@@ -1274,6 +1570,7 @@ bool WorkerRuntime::Start(std::string* error) {
         std::move(message), std::move(inbox_fetch), std::move(inbox_ack));
     if (!ingest_->Start(error)) {
       ingest_.reset();
+      item_spool_.Close();
       spool_.Close();
       return false;
     }
@@ -1317,10 +1614,10 @@ std::shared_ptr<ConnectionControl> WorkerRuntime::CreateConnection(
   using TlsLayer = ssl::stream<beast::tcp_stream>;
   if (config_.hub_url.secure) {
     return std::make_shared<Connection<TlsLayer>>(
-        strand_, &config_, &spool_, once, tls_context_);
+        strand_, &config_, &spool_, &item_spool_, once, tls_context_);
   }
   return std::make_shared<Connection<PlainLayer>>(
-      strand_, &config_, &spool_, once, nullptr);
+      strand_, &config_, &spool_, &item_spool_, once, nullptr);
 }
 
 asio::awaitable<int> WorkerRuntime::RunOnce() {

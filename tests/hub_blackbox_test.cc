@@ -74,7 +74,7 @@ std::string ExtractCookieValue(const std::string& set_cookie) {
 
 std::string MakeHelloWithCapabilities(
     const std::string& machine_id,
-    const std::vector<std::string>& capability_list, int protocol_version = 1,
+    const std::vector<std::string>& capability_list, int protocol_version = 2,
     const std::string& correlation_id = {}) {
   boost::json::object object;
   object["type"] = "hello";
@@ -95,7 +95,7 @@ std::string MakeHelloWithCapabilities(
   return protocol::SerializeJson(object);
 }
 
-std::string MakeHello(const std::string& machine_id, int protocol_version = 1,
+std::string MakeHello(const std::string& machine_id, int protocol_version = 2,
                       const std::string& correlation_id = {}) {
   return MakeHelloWithCapabilities(
       machine_id, {"os:linux", "shell:bash"}, protocol_version, correlation_id);
@@ -1384,6 +1384,157 @@ class HubBlackBoxTest : public ::testing::Test {
     }
   }
 
+  bool StartManagedWorker(const std::string& mode,
+                          const std::vector<std::string>& extra_args = {}) {
+    if (agent_hub::tests::g_node_bin.empty() ||
+        agent_hub::tests::g_fake_acp_agent.empty()) {
+      return false;
+    }
+    std::vector<std::string> args = {
+        "--acp-runtime",
+        "fake=" + agent_hub::tests::g_node_bin,
+        "--acp-runtime-arg",
+        "fake=" + agent_hub::tests::g_fake_acp_agent,
+        "--acp-runtime-arg",
+        "fake=--mode=" + mode,
+    };
+    args.insert(args.end(), extra_args.begin(), extra_args.end());
+    return StartWorker("run", args);
+  }
+
+  bool WaitForManagedSessionState(const std::string& cookie,
+                                  const std::string& session_id,
+                                  const std::string& expected_state,
+                                  std::chrono::milliseconds timeout,
+                                  boost::json::object* out = nullptr) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      boost::json::value value;
+      if (GetApiJson(cookie, "/api/managed-sessions/" + session_id,
+                     &value) &&
+          value.is_object()) {
+        const boost::json::object& session = value.as_object();
+        if (StringFieldOrEmpty(session, "state") == expected_state) {
+          if (out != nullptr) {
+            *out = session;
+          }
+          return true;
+        }
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+  }
+
+  bool GetSessionItems(const std::string& cookie,
+                       const std::string& session_id,
+                       std::int64_t after_seq, int limit,
+                       boost::json::object* out) {
+    boost::json::value value;
+    const std::string target = "/api/managed-sessions/" + session_id +
+                               "/items?after_seq=" +
+                               std::to_string(after_seq) + "&limit=" +
+                               std::to_string(limit);
+    if (!GetApiJson(cookie, target, &value) || !value.is_object()) {
+      return false;
+    }
+    *out = value.as_object();
+    return true;
+  }
+
+  bool CreateScratchManagedSession(const std::string& cookie,
+                                   std::string* session_id,
+                                   boost::json::object* session_out = nullptr) {
+    HttpResponse response;
+    if (!PostApi(cookie, "/api/managed-sessions",
+                 R"({"machine_id":"machine-a","workspace_kind":"scratch","runtime":"fake"})",
+                 &response) ||
+        response.status != 200) {
+      return false;
+    }
+    auto parsed = protocol::ParseJson(response.body);
+    if (!parsed.ok() || !parsed.value().is_object()) {
+      return false;
+    }
+    const boost::json::object& object = parsed.value().as_object();
+    const boost::json::value* session = object.if_contains("session");
+    if (session == nullptr || !session->is_object()) {
+      return false;
+    }
+    const boost::json::object& session_object = session->as_object();
+    const boost::json::value* id = session_object.if_contains("session_id");
+    if (id == nullptr || !id->is_string() || id->as_string().empty()) {
+      return false;
+    }
+    *session_id = std::string(id->as_string());
+    if (session_out != nullptr) {
+      *session_out = session_object;
+    }
+    return true;
+  }
+
+  bool WaitForSessionIdleAndItems(const std::string& cookie,
+                                  const std::string& session_id,
+                                  int min_items,
+                                  std::chrono::milliseconds timeout,
+                                  boost::json::object* session_out = nullptr) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      boost::json::value detail;
+      boost::json::object page;
+      if (GetApiJson(cookie, "/api/managed-sessions/" + session_id,
+                     &detail) &&
+          detail.is_object() &&
+          StringFieldOrEmpty(detail.as_object(), "state") == "idle" &&
+          GetSessionItems(cookie, session_id, 0, 200, &page)) {
+        const boost::json::value* items = page.if_contains("items");
+        if (items != nullptr && items->is_array() &&
+            static_cast<int>(items->get_array().size()) >= min_items) {
+          if (session_out != nullptr) {
+            *session_out = detail.as_object();
+          }
+          return true;
+        }
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+  }
+
+  bool WaitForPendingSessionGate(const std::string& cookie,
+                                 const std::string& session_id,
+                                 std::chrono::milliseconds timeout,
+                                 boost::json::object* out) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      boost::json::value value;
+      if (GetApiJson(cookie, "/api/gates", &value) && value.is_array()) {
+        for (const boost::json::value& item : value.get_array()) {
+          if (!item.is_object()) {
+            continue;
+          }
+          const boost::json::object& gate = item.as_object();
+          if (StringFieldOrEmpty(gate, "session_id") == session_id &&
+              StringFieldOrEmpty(gate, "state") == "pending" &&
+              IntField(gate, "task_id") == 0) {
+            if (out != nullptr) {
+              *out = gate;
+            }
+            return true;
+          }
+        }
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+  }
+
   bool WaitForSessionState(const std::string& cookie,
                            const std::string& machine_id,
                            const std::string& session_id,
@@ -1742,7 +1893,7 @@ TEST_F(HubBlackBoxTest, WorkerProtocolAndUiNotifications) {
   ASSERT_TRUE(worker.Recv(&frame));
   const boost::json::object welcome = ParseObject(frame);
   EXPECT_EQ(StringField(welcome, "type"), "welcome");
-  EXPECT_EQ(IntField(welcome, "protocol_version"), 1);
+  EXPECT_EQ(IntField(welcome, "protocol_version"), 2);
   EXPECT_EQ(StringField(welcome, "machine_id"), "machine-a");
 
   ASSERT_TRUE(ui.Recv(&frame));
@@ -1974,7 +2125,7 @@ TEST_F(HubBlackBoxTest, LedgerPersistsAcrossRestart) {
 TEST_F(HubBlackBoxTest, CorrelationIdsAreEchoed) {
   WsClient worker;
   ASSERT_TRUE(ConnectWorker(&worker, kWorkerTokenA));
-  ASSERT_TRUE(worker.Send(MakeHello("machine-a", 1, "hello-1")));
+  ASSERT_TRUE(worker.Send(MakeHello("machine-a", 2, "hello-1")));
   std::string frame;
   ASSERT_TRUE(worker.Recv(&frame));
   boost::json::object welcome = ParseObject(frame);
@@ -7888,6 +8039,967 @@ TEST_F(HubBlackBoxTest, AgentInboxLoopbackFetchAndConsume) {
   EXPECT_EQ(IntField(consumed_notice, "message_id"), message_id);
 }
 
+TEST_F(HubBlackBoxTest, ManagedSessionScratchSuccessTurnAndPagination) {
+  if (agent_hub::tests::g_node_bin.empty() ||
+      agent_hub::tests::g_fake_acp_agent.empty()) {
+    GTEST_SKIP() << "node and fake ACP agent are required";
+  }
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartManagedWorker("success"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(
+      worker_ingest_port_, std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr));
+
+  boost::json::value machines;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/machines", &machines));
+  ASSERT_TRUE(machines.is_array());
+  ASSERT_FALSE(machines.get_array().empty());
+  const boost::json::object machine = machines.get_array()[0].as_object();
+  const boost::json::value* runtimes = machine.if_contains("runtimes");
+  ASSERT_NE(runtimes, nullptr);
+  ASSERT_TRUE(runtimes->is_array());
+  bool found_runtime = false;
+  for (const boost::json::value& runtime_value : runtimes->get_array()) {
+    ASSERT_TRUE(runtime_value.is_object());
+    const boost::json::object& runtime = runtime_value.as_object();
+    if (StringFieldOrEmpty(runtime, "name") == "fake" &&
+        BoolField(runtime, "available")) {
+      found_runtime = true;
+      EXPECT_EQ(IntField(runtime, "protocol_version"), 1);
+    }
+  }
+  EXPECT_TRUE(found_runtime);
+
+  HttpResponse response;
+  ASSERT_TRUE(PostApi(cookie, "/api/managed-sessions",
+                      R"({"machine_id":"machine-a","workspace_kind":"scratch","runtime":"fake"})",
+                      &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  boost::json::object created = ParseObject(response.body);
+  boost::json::object session = ObjectField(created, "session");
+  const std::string session_id = StringField(session, "session_id");
+  ASSERT_FALSE(session_id.empty());
+  EXPECT_EQ(StringField(session, "state"), "idle");
+  EXPECT_EQ(StringField(session, "runtime"), "fake");
+  EXPECT_EQ(IntField(session, "runtime_protocol_version"), 1);
+  EXPECT_EQ(StringField(session, "agent_name"), "fake-acp-agent");
+  EXPECT_EQ(StringField(session, "agent_version"), "0.0.1");
+  const boost::json::object workspace = ObjectField(session, "workspace");
+  EXPECT_EQ(StringField(workspace, "kind"), "scratch");
+  EXPECT_EQ(StringField(workspace, "state"), "ready");
+  EXPECT_EQ(StringField(workspace, "repo"), "");
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/prompt",
+                      R"({"prompt":"ping"})", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const boost::json::object prompt_accepted = ParseObject(response.body);
+  EXPECT_EQ(StringField(prompt_accepted, "session_id"), session_id);
+  EXPECT_EQ(StringField(prompt_accepted, "turn_id"), "turn-1");
+
+  boost::json::object idle_session;
+  ASSERT_TRUE(WaitForSessionIdleAndItems(cookie, session_id, 6,
+                                         std::chrono::seconds(10),
+                                         &idle_session))
+      << ReadFileOrEmpty(log_path_) << "\n"
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_EQ(IntField(idle_session, "last_item_seq"), 6);
+  const boost::json::value* turns_value = idle_session.if_contains("turns");
+  ASSERT_NE(turns_value, nullptr);
+  ASSERT_TRUE(turns_value->is_array());
+  ASSERT_EQ(turns_value->get_array().size(), 1u);
+  const boost::json::object turn = turns_value->get_array()[0].as_object();
+  EXPECT_EQ(StringField(turn, "turn_id"), "turn-1");
+  EXPECT_EQ(StringField(turn, "state"), "completed");
+  EXPECT_EQ(StringField(turn, "stop_reason"), "end_turn");
+
+  std::vector<std::string> kinds;
+  std::int64_t last_seq = 0;
+  for (int page_index = 0; page_index < 3; ++page_index) {
+    boost::json::object page;
+    ASSERT_TRUE(GetSessionItems(cookie, session_id, last_seq, 2, &page));
+    const boost::json::value* items_value = page.if_contains("items");
+    ASSERT_NE(items_value, nullptr);
+    ASSERT_TRUE(items_value->is_array());
+    const boost::json::array& items = items_value->get_array();
+    if (page_index < 2) {
+      EXPECT_TRUE(BoolField(page, "has_more"));
+      EXPECT_EQ(items.size(), 2u);
+    } else {
+      EXPECT_FALSE(BoolField(page, "has_more"));
+      EXPECT_EQ(items.size(), 2u);
+    }
+    for (const boost::json::value& item_value : items) {
+      ASSERT_TRUE(item_value.is_object());
+      const boost::json::object& item = item_value.as_object();
+      const std::int64_t seq = IntField(item, "item_seq");
+      EXPECT_GT(seq, last_seq);
+      last_seq = seq;
+      kinds.push_back(StringField(item, "kind"));
+      if (kinds.back() == "agent_message") {
+        const boost::json::object payload = ObjectField(item, "payload");
+        EXPECT_EQ(StringField(payload, "text"), "FAKE_ACP_OK");
+        EXPECT_TRUE(BoolField(item, "completed"));
+      }
+      if (kinds.back() == "tool_call") {
+        const boost::json::object payload = ObjectField(item, "payload");
+        EXPECT_EQ(StringField(payload, "toolCallId"), "call-1");
+        EXPECT_EQ(StringField(payload, "status"), "completed");
+        EXPECT_TRUE(BoolField(item, "completed"));
+      }
+    }
+    EXPECT_EQ(IntField(page, "next_cursor"), last_seq);
+  }
+  EXPECT_EQ(kinds.size(), 6u);
+  EXPECT_EQ(kinds[0], "user_message");
+  EXPECT_EQ(kinds[1], "agent_thought");
+  EXPECT_EQ(kinds[2], "tool_call");
+  EXPECT_EQ(kinds[3], "agent_message");
+  EXPECT_EQ(kinds[4], "usage");
+  EXPECT_EQ(kinds[5], "turn_end");
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/close",
+                      "{}", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const boost::json::object closed_body = ParseObject(response.body);
+  const boost::json::object closed_session =
+      ObjectField(closed_body, "session");
+  EXPECT_EQ(StringField(closed_session, "state"), "closed");
+  const boost::json::value* closed_at = closed_session.if_contains("closed_at_ms");
+  ASSERT_NE(closed_at, nullptr);
+  EXPECT_TRUE(closed_at->is_int64());
+  EXPECT_GT(closed_at->get_int64(), 0);
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/prompt",
+                      R"({"prompt":"late"})", &response));
+  EXPECT_EQ(response.status, 409u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_state");
+}
+
+TEST_F(HubBlackBoxTest, ManagedSessionValidationAndDescriptorChecks) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+
+  WsClient fake_worker;
+  ASSERT_TRUE(ConnectWorker(&fake_worker, kWorkerTokenA));
+  boost::json::object hello;
+  hello["type"] = "hello";
+  hello["protocol_version"] = 2;
+  hello["machine_id"] = "machine-a";
+  hello["hostname"] = "fake-host";
+  hello["os"] = "linux";
+  hello["arch"] = "x64";
+  hello["worker_version"] = "0.1.0";
+  hello["capabilities"] = boost::json::array{};
+  boost::json::object repository;
+  repository["name"] = "demo";
+  repository["default_base_ref"] = "main";
+  boost::json::array repositories;
+  repositories.push_back(std::move(repository));
+  hello["repositories"] = std::move(repositories);
+  boost::json::object runtime;
+  runtime["name"] = "fake";
+  runtime["protocol_version"] = 1;
+  runtime["available"] = true;
+  boost::json::array runtimes;
+  runtimes.push_back(std::move(runtime));
+  hello["runtimes"] = std::move(runtimes);
+  ASSERT_TRUE(fake_worker.Send(protocol::SerializeJson(hello)));
+  std::string frame;
+  ASSERT_TRUE(fake_worker.Recv(&frame));
+  ASSERT_EQ(StringField(ParseObject(frame), "type"), "welcome");
+
+  boost::json::value machines;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/machines", &machines));
+  ASSERT_TRUE(machines.is_array());
+  ASSERT_EQ(machines.get_array().size(), 1u);
+  const boost::json::object machine = machines.get_array()[0].as_object();
+  const boost::json::value* repos_value = machine.if_contains("repositories");
+  ASSERT_NE(repos_value, nullptr);
+  ASSERT_TRUE(repos_value->is_array());
+  ASSERT_EQ(repos_value->get_array().size(), 1u);
+  EXPECT_EQ(StringField(repos_value->get_array()[0].as_object(), "name"),
+            "demo");
+  const boost::json::value* runtimes_value = machine.if_contains("runtimes");
+  ASSERT_NE(runtimes_value, nullptr);
+  ASSERT_TRUE(runtimes_value->is_array());
+  ASSERT_EQ(runtimes_value->get_array().size(), 1u);
+  EXPECT_EQ(StringField(runtimes_value->get_array()[0].as_object(), "name"),
+            "fake");
+
+  auto expect_post_error = [&](const std::string& target,
+                               const std::string& body, unsigned status,
+                               const std::string& code) {
+    HttpResponse response;
+    EXPECT_TRUE(PostApi(cookie, target, body, &response)) << target;
+    EXPECT_EQ(response.status, status) << target << ": " << response.body;
+    EXPECT_EQ(StringField(ParseObject(response.body), "error"), code)
+        << target << ": " << response.body;
+  };
+  expect_post_error("/api/managed-sessions", "{bad", 400, "invalid_json");
+  expect_post_error(
+      "/api/managed-sessions",
+      R"({"machine_id":"bad id","workspace_kind":"scratch","runtime":"fake"})",
+      400, "invalid_request");
+  expect_post_error(
+      "/api/managed-sessions",
+      R"({"machine_id":"machine-a","workspace_kind":"scratch","repo":"demo","runtime":"fake"})",
+      400, "invalid_request");
+  expect_post_error(
+      "/api/managed-sessions",
+      R"({"machine_id":"ghost","workspace_kind":"scratch","runtime":"fake"})",
+      404, "machine_not_found");
+  expect_post_error(
+      "/api/managed-sessions",
+      R"({"machine_id":"machine-a","workspace_kind":"scratch","runtime":"missing"})",
+      400, "runtime_unavailable");
+  expect_post_error(
+      "/api/managed-sessions",
+      R"({"machine_id":"machine-a","workspace_kind":"git","repo":"missing","base_ref":"main","runtime":"fake"})",
+      400, "repository_unavailable");
+  expect_post_error("/api/managed-sessions/missing/prompt",
+                    R"({"prompt":"x"})", 404, "session_not_found");
+  expect_post_error("/api/managed-sessions/missing/cancel", "{}", 404,
+                    "session_not_found");
+  expect_post_error("/api/managed-sessions/missing/close", "{}", 404,
+                    "session_not_found");
+
+  HttpResponse response;
+  ASSERT_TRUE(GetApi(cookie,
+                     "/api/managed-sessions/missing/items?after_seq=0",
+                     &response));
+  EXPECT_EQ(response.status, 404u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "session_not_found");
+  ASSERT_TRUE(GetApi(cookie,
+                     "/api/managed-sessions/missing/items?after_seq=-1",
+                     &response));
+  EXPECT_EQ(response.status, 400u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_query");
+
+  fake_worker.Close();
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  expect_post_error(
+      "/api/managed-sessions",
+      R"({"machine_id":"machine-a","workspace_kind":"scratch","runtime":"fake"})",
+      409, "machine_offline");
+}
+
+TEST_F(HubBlackBoxTest, ManagedSessionPermissionGatesApproveAndDeny) {
+  if (agent_hub::tests::g_node_bin.empty() ||
+      agent_hub::tests::g_fake_acp_agent.empty()) {
+    GTEST_SKIP() << "node and fake ACP agent are required";
+  }
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartManagedWorker("permission"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(
+      worker_ingest_port_, std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr));
+  std::string session_id;
+  ASSERT_TRUE(CreateScratchManagedSession(cookie, &session_id));
+
+  HttpResponse response;
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/prompt",
+                      R"({"prompt":"ask"})", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  boost::json::object waiting_session;
+  ASSERT_TRUE(WaitForManagedSessionState(
+      cookie, session_id, "waiting_gate", std::chrono::seconds(10),
+      &waiting_session))
+      << ReadFileOrEmpty(log_path_) << "\n"
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_EQ(StringField(waiting_session, "active_turn_id"), "turn-1");
+
+  boost::json::object gate;
+  ASSERT_TRUE(WaitForPendingSessionGate(cookie, session_id,
+                                        std::chrono::seconds(5), &gate))
+      << ReadFileOrEmpty(log_path_) << "\n"
+      << ReadFileOrEmpty(worker_log_path_);
+  const std::int64_t first_gate_id = IntField(gate, "id");
+  EXPECT_GT(first_gate_id, 0);
+  EXPECT_EQ(IntField(gate, "task_id"), 0);
+  EXPECT_EQ(StringField(gate, "machine_id"), "machine-a");
+  EXPECT_NE(StringField(gate, "risk_reason").find(
+                "Fake extension confirmation"),
+            std::string::npos);
+  const boost::json::object operation = ObjectField(gate, "operation");
+  EXPECT_EQ(StringField(operation, "permission_id"), "perm-1");
+  const boost::json::object tool_call = ObjectField(operation, "tool_call");
+  EXPECT_EQ(StringField(tool_call, "title"), "Fake extension confirmation");
+  const boost::json::value* options = operation.if_contains("options");
+  ASSERT_NE(options, nullptr);
+  ASSERT_TRUE(options->is_array());
+  EXPECT_EQ(options->get_array().size(), 2u);
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/prompt",
+                      R"({"prompt":"busy"})", &response));
+  EXPECT_EQ(response.status, 409u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"), "session_busy");
+
+  ASSERT_TRUE(PostApi(
+      cookie, "/api/gates/" + std::to_string(first_gate_id) + "/approve",
+      "{}", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const boost::json::object approved = ParseObject(response.body);
+  EXPECT_EQ(StringField(ObjectField(approved, "gate"), "state"), "approved");
+  const boost::json::value* task_value = approved.if_contains("task");
+  ASSERT_NE(task_value, nullptr);
+  EXPECT_TRUE(task_value->is_null());
+
+  boost::json::object idle_session;
+  ASSERT_TRUE(WaitForSessionIdleAndItems(cookie, session_id, 3,
+                                         std::chrono::seconds(10),
+                                         &idle_session))
+      << ReadFileOrEmpty(log_path_) << "\n"
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_EQ(IntField(idle_session, "last_item_seq"), 3);
+  {
+    boost::json::object page;
+    ASSERT_TRUE(GetSessionItems(cookie, session_id, 0, 200, &page));
+    const boost::json::array& items = page.at("items").as_array();
+    ASSERT_EQ(items.size(), 3u);
+    EXPECT_EQ(StringField(items[0].as_object(), "kind"), "user_message");
+    EXPECT_EQ(StringField(items[1].as_object(), "kind"), "agent_message");
+    EXPECT_EQ(StringField(
+                  ObjectField(items[1].as_object(), "payload"), "text"),
+              "PERMISSION_ALLOWED");
+    EXPECT_EQ(StringField(items[2].as_object(), "kind"), "turn_end");
+  }
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/prompt",
+                      R"({"prompt":"ask again"})", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  ASSERT_TRUE(WaitForManagedSessionState(
+      cookie, session_id, "waiting_gate", std::chrono::seconds(10),
+      nullptr));
+  boost::json::object second_gate;
+  ASSERT_TRUE(WaitForPendingSessionGate(cookie, session_id,
+                                        std::chrono::seconds(5), &second_gate));
+  const std::int64_t second_gate_id = IntField(second_gate, "id");
+  EXPECT_GT(second_gate_id, first_gate_id);
+  ASSERT_TRUE(PostApi(
+      cookie, "/api/gates/" + std::to_string(second_gate_id) + "/deny",
+      "{}", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  EXPECT_EQ(StringField(ObjectField(ParseObject(response.body), "gate"),
+                        "state"),
+            "denied");
+
+  ASSERT_TRUE(WaitForSessionIdleAndItems(cookie, session_id, 6,
+                                         std::chrono::seconds(10),
+                                         &idle_session))
+      << ReadFileOrEmpty(log_path_) << "\n"
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_EQ(IntField(idle_session, "last_item_seq"), 6);
+  const boost::json::array& turns = idle_session.at("turns").as_array();
+  ASSERT_EQ(turns.size(), 2u);
+  EXPECT_EQ(StringField(turns[0].as_object(), "stop_reason"), "end_turn");
+  EXPECT_EQ(StringField(turns[1].as_object(), "stop_reason"), "end_turn");
+  {
+    boost::json::object page;
+    ASSERT_TRUE(GetSessionItems(cookie, session_id, 3, 200, &page));
+    const boost::json::array& items = page.at("items").as_array();
+    ASSERT_EQ(items.size(), 3u);
+    EXPECT_EQ(StringField(
+                  ObjectField(items[1].as_object(), "payload"), "text"),
+              "PERMISSION_DENIED");
+  }
+}
+
+TEST_F(HubBlackBoxTest, ManagedSessionCancelSlowTurn) {
+  if (agent_hub::tests::g_node_bin.empty() ||
+      agent_hub::tests::g_fake_acp_agent.empty()) {
+    GTEST_SKIP() << "node and fake ACP agent are required";
+  }
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartManagedWorker("slow"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(
+      worker_ingest_port_, std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr));
+  std::string session_id;
+  ASSERT_TRUE(CreateScratchManagedSession(cookie, &session_id));
+
+  HttpResponse response;
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/prompt",
+                      R"({"prompt":"run"})", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "turn_id"), "turn-1");
+
+  bool saw_slow_start = false;
+  const auto items_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (std::chrono::steady_clock::now() < items_deadline) {
+    boost::json::object page;
+    if (GetSessionItems(cookie, session_id, 0, 200, &page)) {
+      const boost::json::array& items = page.at("items").as_array();
+      if (items.size() >= 2) {
+        for (const boost::json::value& item_value : items) {
+          const boost::json::object& item = item_value.as_object();
+          if (StringField(item, "kind") == "agent_message" &&
+              StringField(ObjectField(item, "payload"), "text") ==
+                  "slow-start") {
+            saw_slow_start = true;
+          }
+        }
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_TRUE(saw_slow_start)
+      << ReadFileOrEmpty(log_path_) << "\n"
+      << ReadFileOrEmpty(worker_log_path_);
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/cancel",
+                      "{}", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const boost::json::object cancelled = ParseObject(response.body);
+  EXPECT_EQ(StringField(cancelled, "turn_id"), "turn-1");
+  EXPECT_TRUE(BoolField(cancelled, "accepted"));
+
+  boost::json::object idle_session;
+  ASSERT_TRUE(WaitForSessionIdleAndItems(cookie, session_id, 3,
+                                         std::chrono::seconds(10),
+                                         &idle_session))
+      << ReadFileOrEmpty(log_path_) << "\n"
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_EQ(idle_session.at("turns").as_array().size(), 1u);
+  const boost::json::object turn = idle_session.at("turns").as_array()[0].as_object();
+  EXPECT_EQ(StringField(turn, "state"), "completed");
+  EXPECT_EQ(StringField(turn, "stop_reason"), "cancelled");
+  {
+    boost::json::object page;
+    ASSERT_TRUE(GetSessionItems(cookie, session_id, 0, 200, &page));
+    const boost::json::array& items = page.at("items").as_array();
+    ASSERT_EQ(items.size(), 3u);
+    EXPECT_EQ(StringField(items[2].as_object(), "kind"), "turn_end");
+    EXPECT_EQ(StringField(ObjectField(items[2].as_object(), "payload"),
+                          "stop_reason"),
+              "cancelled");
+  }
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/cancel",
+                      "{}", &response));
+  EXPECT_EQ(response.status, 409u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"), "invalid_state");
+}
+
+TEST_F(HubBlackBoxTest, ManagedSessionRuntimeCrashMarksLost) {
+  if (agent_hub::tests::g_node_bin.empty() ||
+      agent_hub::tests::g_fake_acp_agent.empty()) {
+    GTEST_SKIP() << "node and fake ACP agent are required";
+  }
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartManagedWorker("crash"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(
+      worker_ingest_port_, std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr));
+  std::string session_id;
+  ASSERT_TRUE(CreateScratchManagedSession(cookie, &session_id));
+
+  HttpResponse response;
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/prompt",
+                      R"({"prompt":"boom"})", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+
+  boost::json::object lost_session;
+  ASSERT_TRUE(WaitForManagedSessionState(cookie, session_id, "lost",
+                                         std::chrono::seconds(10),
+                                         &lost_session))
+      << ReadFileOrEmpty(log_path_) << "\n"
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_EQ(StringField(lost_session, "error_code"), "runtime_lost");
+  EXPECT_EQ(StringField(lost_session, "active_turn_id"), "");
+  const boost::json::array& turns = lost_session.at("turns").as_array();
+  ASSERT_EQ(turns.size(), 1u);
+  EXPECT_EQ(StringField(turns[0].as_object(), "stop_reason"), "runtime_lost");
+  EXPECT_EQ(StringField(turns[0].as_object(), "error_code"), "runtime_lost");
+
+  bool saw_error_item = false;
+  bool saw_turn_end = false;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    boost::json::object page;
+    if (GetSessionItems(cookie, session_id, 0, 200, &page)) {
+      const boost::json::array& items = page.at("items").as_array();
+      for (const boost::json::value& item_value : items) {
+        const boost::json::object& item = item_value.as_object();
+        const std::string kind = StringField(item, "kind");
+        if (kind == "error") {
+          EXPECT_EQ(StringField(ObjectField(item, "payload"), "code"),
+                    "runtime_lost");
+          saw_error_item = true;
+        } else if (kind == "turn_end") {
+          EXPECT_EQ(StringField(ObjectField(item, "payload"), "stop_reason"),
+                    "runtime_lost");
+          saw_turn_end = true;
+        }
+      }
+      if (saw_error_item && saw_turn_end) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_TRUE(saw_error_item);
+  EXPECT_TRUE(saw_turn_end);
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/prompt",
+                      R"({"prompt":"again"})", &response));
+  EXPECT_EQ(response.status, 409u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"), "invalid_state");
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/close",
+                      "{}", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  EXPECT_EQ(StringField(ObjectField(ParseObject(response.body), "session"),
+                        "state"),
+            "closed");
+}
+
+TEST_F(HubBlackBoxTest, ManagedSessionRuntimeErrorCompletesTurn) {
+  if (agent_hub::tests::g_node_bin.empty() ||
+      agent_hub::tests::g_fake_acp_agent.empty()) {
+    GTEST_SKIP() << "node and fake ACP agent are required";
+  }
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartManagedWorker("error"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(
+      worker_ingest_port_, std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr));
+  std::string session_id;
+  ASSERT_TRUE(CreateScratchManagedSession(cookie, &session_id));
+
+  HttpResponse response;
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/prompt",
+                      R"({"prompt":"fail"})", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+
+  boost::json::object idle_session;
+  ASSERT_TRUE(WaitForSessionIdleAndItems(cookie, session_id, 3,
+                                         std::chrono::seconds(10),
+                                         &idle_session))
+      << ReadFileOrEmpty(log_path_) << "\n"
+      << ReadFileOrEmpty(worker_log_path_);
+  const boost::json::array& turns = idle_session.at("turns").as_array();
+  ASSERT_EQ(turns.size(), 1u);
+  EXPECT_EQ(StringField(turns[0].as_object(), "state"), "completed");
+  EXPECT_EQ(StringField(turns[0].as_object(), "stop_reason"), "error");
+  EXPECT_EQ(StringField(turns[0].as_object(), "error_code"), "acp_error");
+  EXPECT_NE(StringField(turns[0].as_object(), "error_message").find(
+                "fake prompt failure"),
+            std::string::npos);
+  boost::json::object page;
+  ASSERT_TRUE(GetSessionItems(cookie, session_id, 0, 200, &page));
+  const boost::json::array& items = page.at("items").as_array();
+  ASSERT_EQ(items.size(), 3u);
+  EXPECT_EQ(StringField(items[1].as_object(), "kind"), "error");
+  EXPECT_EQ(StringField(ObjectField(items[1].as_object(), "payload"), "code"),
+            "acp_error");
+  EXPECT_EQ(StringField(items[2].as_object(), "kind"), "turn_end");
+  EXPECT_EQ(StringField(ObjectField(items[2].as_object(), "payload"),
+                        "stop_reason"),
+            "error");
+}
+
+TEST_F(HubBlackBoxTest, ManagedSessionWorkerDisconnectMarksLost) {
+  if (agent_hub::tests::g_node_bin.empty() ||
+      agent_hub::tests::g_fake_acp_agent.empty()) {
+    GTEST_SKIP() << "node and fake ACP agent are required";
+  }
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartManagedWorker("slow"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(
+      worker_ingest_port_, std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr));
+  std::string session_id;
+  ASSERT_TRUE(CreateScratchManagedSession(cookie, &session_id));
+
+  HttpResponse response;
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/prompt",
+                      R"({"prompt":"hold"})", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const auto items_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  bool saw_items = false;
+  while (std::chrono::steady_clock::now() < items_deadline) {
+    boost::json::object page;
+    if (GetSessionItems(cookie, session_id, 0, 200, &page) &&
+        page.at("items").as_array().size() >= 2) {
+      saw_items = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_TRUE(saw_items)
+      << ReadFileOrEmpty(log_path_) << "\n"
+      << ReadFileOrEmpty(worker_log_path_);
+
+  worker_process_.Stop(false);
+  boost::json::object lost_session;
+  ASSERT_TRUE(WaitForManagedSessionState(cookie, session_id, "lost",
+                                         std::chrono::seconds(10),
+                                         &lost_session))
+      << ReadFileOrEmpty(log_path_) << "\n"
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_EQ(StringField(lost_session, "error_code"), "runtime_lost");
+  const boost::json::array& turns = lost_session.at("turns").as_array();
+  ASSERT_EQ(turns.size(), 1u);
+  EXPECT_EQ(StringField(turns[0].as_object(), "stop_reason"), "runtime_lost");
+  EXPECT_NE(StringField(turns[0].as_object(), "error_message").find(
+                "worker connection closed"),
+            std::string::npos);
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/close",
+                      "{}", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  EXPECT_EQ(StringField(ObjectField(ParseObject(response.body), "session"),
+                        "state"),
+            "closed");
+}
+
+TEST_F(HubBlackBoxTest, ManagedSessionGitWorkspaceAndWorktree) {
+  if (agent_hub::tests::g_node_bin.empty() ||
+      agent_hub::tests::g_fake_acp_agent.empty()) {
+    GTEST_SKIP() << "node and fake ACP agent are required";
+  }
+  const std::string git_path = FindExecutableOnPath("git");
+  ASSERT_FALSE(git_path.empty());
+  const std::string repo_path = temp_dir_ + "/git_repo";
+  ASSERT_TRUE(InitGitRepo(git_path, repo_path));
+  const std::string worktree_root = temp_dir_ + "/worktrees";
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartManagedWorker(
+      "success", {"--repo", "demo=" + repo_path, "--git-command", git_path,
+                   "--worktree-root", worktree_root}));
+  ASSERT_TRUE(WaitForWorkerIngestReady(
+      worker_ingest_port_, std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr));
+
+  HttpResponse response;
+  ASSERT_TRUE(PostApi(
+      cookie, "/api/managed-sessions",
+      R"({"machine_id":"machine-a","workspace_kind":"git","repo":"demo","base_ref":"main","runtime":"fake"})",
+      &response));
+  ASSERT_EQ(response.status, 200u) << response.body
+                                   << "\n"
+                                   << ReadFileOrEmpty(worker_log_path_);
+  const boost::json::object session =
+      ObjectField(ParseObject(response.body), "session");
+  const std::string session_id = StringField(session, "session_id");
+  ASSERT_FALSE(session_id.empty());
+  EXPECT_EQ(StringField(session, "state"), "idle");
+  const boost::json::object workspace = ObjectField(session, "workspace");
+  const std::int64_t workspace_id = IntField(session, "workspace_id");
+  EXPECT_GT(workspace_id, 0);
+  EXPECT_EQ(StringField(workspace, "kind"), "git");
+  EXPECT_EQ(StringField(workspace, "repo"), "demo");
+  EXPECT_EQ(StringField(workspace, "base_ref"), "main");
+  EXPECT_EQ(StringField(workspace, "state"), "ready");
+  const std::string expected_branch =
+      "agent/machine-a-w" + std::to_string(workspace_id);
+  EXPECT_EQ(StringField(workspace, "branch"), expected_branch);
+  EXPECT_FALSE(StringField(workspace, "head_commit").empty());
+  const std::filesystem::path expected_worktree =
+      std::filesystem::path(worktree_root) / "demo" /
+      ("machine-a-w" + std::to_string(workspace_id));
+  std::error_code ec;
+  EXPECT_TRUE(std::filesystem::is_directory(expected_worktree, ec));
+  EXPECT_TRUE(std::filesystem::exists(expected_worktree / "README.md", ec));
+
+  ASSERT_TRUE(PostApi(
+      cookie, "/api/managed-sessions",
+      R"({"machine_id":"machine-a","workspace_kind":"git","repo":"demo","base_ref":"missing-base","runtime":"fake"})",
+      &response));
+  EXPECT_EQ(response.status, 400u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"), "git_error");
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/close",
+                      "{}", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+}
+
+TEST_F(HubBlackBoxTest, ManagedSessionProtocolCreateItemAckDedupAndClose) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+
+  WsClient fake_worker;
+  ASSERT_TRUE(ConnectWorker(&fake_worker, kWorkerTokenA));
+  boost::json::object hello;
+  hello["type"] = "hello";
+  hello["protocol_version"] = 2;
+  hello["machine_id"] = "machine-a";
+  hello["hostname"] = "fake-host";
+  hello["os"] = "linux";
+  hello["arch"] = "x64";
+  hello["worker_version"] = "0.1.0";
+  hello["capabilities"] = boost::json::array{};
+  boost::json::object runtime;
+  runtime["name"] = "fake";
+  runtime["protocol_version"] = 1;
+  runtime["available"] = true;
+  boost::json::array runtimes;
+  runtimes.push_back(std::move(runtime));
+  hello["runtimes"] = std::move(runtimes);
+  ASSERT_TRUE(fake_worker.Send(protocol::SerializeJson(hello)));
+  std::string frame;
+  ASSERT_TRUE(fake_worker.Recv(&frame));
+  ASSERT_EQ(StringField(ParseObject(frame), "type"), "welcome");
+
+  HttpResponse create_response;
+  bool create_ok = false;
+  std::thread create_thread([&]() {
+    create_ok = PostApi(
+        cookie, "/api/managed-sessions",
+        R"({"machine_id":"machine-a","workspace_kind":"scratch","runtime":"fake"})",
+        &create_response);
+  });
+  std::string create_frame;
+  const bool got_create = fake_worker.Recv(&create_frame);
+  std::string created_session_id;
+  if (got_create) {
+    const boost::json::object object = ParseObject(create_frame);
+    EXPECT_EQ(StringField(object, "type"), "managed_session_create");
+    const auto request = protocol::ParseManagedSessionCreate(object);
+    EXPECT_TRUE(request.ok()) << request.error();
+    if (request.ok()) {
+      created_session_id = request.value().session_id;
+      protocol::ManagedSessionCreated created;
+      created.session_id = request.value().session_id;
+      created.workspace_id = request.value().workspace_id;
+      created.workspace_kind = request.value().workspace_kind;
+      created.repo = request.value().repo;
+      created.base_ref = request.value().base_ref;
+      created.runtime = request.value().runtime;
+      created.runtime_protocol_version = 1;
+      created.agent_name = "fake-agent";
+      created.agent_version = "0.0.1";
+      fake_worker.Send(protocol::BuildManagedSessionCreated(
+          created, StringField(object, "correlation_id")));
+    }
+  }
+  create_thread.join();
+  ASSERT_TRUE(got_create);
+  ASSERT_TRUE(create_ok);
+  ASSERT_EQ(create_response.status, 200u) << create_response.body;
+  ASSERT_FALSE(created_session_id.empty());
+
+  protocol::SessionItem item_one;
+  item_one.item_id = "item-1";
+  item_one.item_seq = 1;
+  item_one.turn_id = "turn-1";
+  item_one.kind = "agent_message";
+  item_one.payload["text"] = "first";
+  item_one.completed = false;
+  protocol::SessionItemUpsert upsert;
+  upsert.session_id = created_session_id;
+  upsert.outbox_seq = 1;
+  upsert.item = item_one;
+  ASSERT_TRUE(fake_worker.Send(protocol::BuildSessionItemUpsert(upsert)));
+  ASSERT_TRUE(fake_worker.Recv(&frame));
+  {
+    const auto ack = protocol::ParseSessionItemAck(ParseObject(frame));
+    ASSERT_TRUE(ack.ok()) << ack.error();
+    EXPECT_EQ(ack.value().session_id, created_session_id);
+    EXPECT_EQ(ack.value().acked_outbox_seq, 1);
+  }
+
+  // Replaying the same outbox record is idempotent and re-acknowledges it.
+  ASSERT_TRUE(fake_worker.Send(protocol::BuildSessionItemUpsert(upsert)));
+  ASSERT_TRUE(fake_worker.Recv(&frame));
+  {
+    const auto ack = protocol::ParseSessionItemAck(ParseObject(frame));
+    ASSERT_TRUE(ack.ok()) << ack.error();
+    EXPECT_EQ(ack.value().acked_outbox_seq, 1);
+  }
+
+  upsert.outbox_seq = 2;
+  upsert.item.payload["text"] = "second";
+  upsert.item.completed = true;
+  ASSERT_TRUE(fake_worker.Send(protocol::BuildSessionItemUpsert(upsert)));
+  ASSERT_TRUE(fake_worker.Recv(&frame));
+  {
+    const auto ack = protocol::ParseSessionItemAck(ParseObject(frame));
+    ASSERT_TRUE(ack.ok()) << ack.error();
+    EXPECT_EQ(ack.value().acked_outbox_seq, 2);
+  }
+
+  protocol::SessionItem item_two;
+  item_two.item_id = "item-2";
+  item_two.item_seq = 2;
+  item_two.turn_id = "turn-1";
+  item_two.kind = "tool_call";
+  item_two.payload["title"] = "tool";
+  item_two.completed = true;
+  upsert.outbox_seq = 3;
+  upsert.item = item_two;
+  ASSERT_TRUE(fake_worker.Send(protocol::BuildSessionItemUpsert(upsert)));
+  ASSERT_TRUE(fake_worker.Recv(&frame));
+  {
+    const auto ack = protocol::ParseSessionItemAck(ParseObject(frame));
+    ASSERT_TRUE(ack.ok()) << ack.error();
+    EXPECT_EQ(ack.value().acked_outbox_seq, 3);
+  }
+
+  // An older replay still acknowledges the highest stored outbox cursor.
+  upsert.outbox_seq = 1;
+  upsert.item = item_one;
+  ASSERT_TRUE(fake_worker.Send(protocol::BuildSessionItemUpsert(upsert)));
+  ASSERT_TRUE(fake_worker.Recv(&frame));
+  {
+    const auto ack = protocol::ParseSessionItemAck(ParseObject(frame));
+    ASSERT_TRUE(ack.ok()) << ack.error();
+    EXPECT_EQ(ack.value().acked_outbox_seq, 2);
+  }
+
+  upsert.outbox_seq = 4;
+  upsert.item = item_one;
+  upsert.item.item_seq = 9;
+  ASSERT_TRUE(fake_worker.Send(protocol::BuildSessionItemUpsert(upsert)));
+  ASSERT_TRUE(fake_worker.Recv(&frame));
+  {
+    const boost::json::object object = ParseObject(frame);
+    EXPECT_EQ(StringField(object, "type"), "error");
+    EXPECT_EQ(StringField(object, "code"), "item_seq_conflict");
+  }
+
+  HttpResponse items_response;
+  ASSERT_TRUE(GetApi(
+      cookie,
+      "/api/managed-sessions/" + created_session_id + "/items?after_seq=0",
+      &items_response));
+  ASSERT_EQ(items_response.status, 200u) << items_response.body;
+  const boost::json::object page = ParseObject(items_response.body);
+  const boost::json::array& items = page.at("items").as_array();
+  ASSERT_EQ(items.size(), 2u);
+  const boost::json::object first = items[0].as_object();
+  EXPECT_EQ(StringField(first, "kind"), "agent_message");
+  EXPECT_EQ(StringField(ObjectField(first, "payload"), "text"), "second");
+  EXPECT_TRUE(BoolField(first, "completed"));
+  EXPECT_EQ(IntField(first, "outbox_seq"), 2);
+  EXPECT_EQ(StringField(items[1].as_object(), "kind"), "tool_call");
+  EXPECT_EQ(IntField(page, "next_cursor"), 2);
+  EXPECT_FALSE(BoolField(page, "has_more"));
+
+  HttpResponse close_response;
+  bool close_ok = false;
+  std::thread close_thread([&]() {
+    close_ok = PostApi(cookie,
+                       "/api/managed-sessions/" + created_session_id + "/close",
+                       "{}", &close_response);
+  });
+  std::string close_frame;
+  const bool got_close = fake_worker.Recv(&close_frame);
+  if (got_close) {
+    const boost::json::object object = ParseObject(close_frame);
+    EXPECT_EQ(StringField(object, "type"), "managed_session_close");
+    protocol::ManagedSessionClosed closed;
+    closed.session_id = created_session_id;
+    fake_worker.Send(protocol::BuildManagedSessionClosed(
+        closed, StringField(object, "correlation_id")));
+  }
+  close_thread.join();
+  ASSERT_TRUE(got_close);
+  ASSERT_TRUE(close_ok);
+  ASSERT_EQ(close_response.status, 200u) << close_response.body;
+  EXPECT_EQ(StringField(ObjectField(ParseObject(close_response.body), "session"),
+                        "state"),
+            "closed");
+}
+
+TEST_F(HubBlackBoxTest, ManagedSessionUiNotifications) {
+  if (agent_hub::tests::g_node_bin.empty() ||
+      agent_hub::tests::g_fake_acp_agent.empty()) {
+    GTEST_SKIP() << "node and fake ACP agent are required";
+  }
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartManagedWorker("success"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(
+      worker_ingest_port_, std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr));
+  WsClient ui;
+  ASSERT_TRUE(ConnectUi(&ui, cookie));
+
+  std::string session_id;
+  ASSERT_TRUE(CreateScratchManagedSession(cookie, &session_id));
+  HttpResponse response;
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/prompt",
+                      R"({"prompt":"notify"})", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  boost::json::object idle_session;
+  ASSERT_TRUE(WaitForSessionIdleAndItems(cookie, session_id, 6,
+                                         std::chrono::seconds(10),
+                                         &idle_session));
+
+  bool saw_managed_session = false;
+  bool saw_session_item = false;
+  bool saw_session_delta = false;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline &&
+         !(saw_managed_session && saw_session_item && saw_session_delta)) {
+    std::string frame;
+    const auto status = ui.RecvFrame(&frame);
+    if (status != agent_hub::tests::WsRecvStatus::kFrame) {
+      break;
+    }
+    const boost::json::object object = ParseObject(frame);
+    const std::string type = StringField(object, "type");
+    if (type == "managed_session") {
+      EXPECT_EQ(StringField(object, "session_id"), session_id);
+      saw_managed_session = true;
+    } else if (type == "session_item") {
+      EXPECT_EQ(StringField(object, "session_id"), session_id);
+      const boost::json::value* item = object.if_contains("item");
+      ASSERT_NE(item, nullptr);
+      ASSERT_TRUE(item->is_object());
+      EXPECT_GT(IntField(item->as_object(), "item_seq"), 0);
+      saw_session_item = true;
+    } else if (type == "session_delta") {
+      EXPECT_EQ(StringField(object, "session_id"), session_id);
+      EXPECT_FALSE(StringField(object, "delta").empty());
+      saw_session_delta = true;
+    }
+  }
+  EXPECT_TRUE(saw_managed_session);
+  EXPECT_TRUE(saw_session_item);
+  EXPECT_TRUE(saw_session_delta);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -7896,6 +9008,8 @@ int main(int argc, char** argv) {
                                 : const_cast<char*>("agent_hub_blackbox_test"));
   constexpr std::string_view kHubBinPrefix = "--hub-bin=";
   constexpr std::string_view kWorkerBinPrefix = "--worker-bin=";
+  constexpr std::string_view kNodeBinPrefix = "--node-bin=";
+  constexpr std::string_view kFakeAcpPrefix = "--fake-acp=";
   for (int i = 1; i < argc; ++i) {
     const std::string_view argument = argv[i];
     if (argument.starts_with(kHubBinPrefix)) {
@@ -7904,6 +9018,12 @@ int main(int argc, char** argv) {
     } else if (argument.starts_with(kWorkerBinPrefix)) {
       agent_hub::tests::g_worker_bin =
           std::string(argument.substr(kWorkerBinPrefix.size()));
+    } else if (argument.starts_with(kNodeBinPrefix)) {
+      agent_hub::tests::g_node_bin =
+          std::string(argument.substr(kNodeBinPrefix.size()));
+    } else if (argument.starts_with(kFakeAcpPrefix)) {
+      agent_hub::tests::g_fake_acp_agent =
+          std::string(argument.substr(kFakeAcpPrefix.size()));
     } else {
       gtest_argv.push_back(argv[i]);
     }

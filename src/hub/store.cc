@@ -30,7 +30,7 @@ namespace {
 
 using ErrorCode = boost::system::error_code;
 
-constexpr int kSchemaVersion = 7;
+constexpr int kSchemaVersion = 8;
 constexpr int kMaxEventSnapshotLimit = 500;
 constexpr int kMaxAlertSnapshotLimit = 500;
 constexpr int kMaxAgentInboxPage = 100;
@@ -44,6 +44,8 @@ CREATE TABLE IF NOT EXISTS machines (
   arch TEXT NOT NULL DEFAULT '',
   worker_version TEXT NOT NULL DEFAULT '',
   capabilities_json TEXT NOT NULL DEFAULT '[]',
+  repositories_json TEXT NOT NULL DEFAULT '[]',
+  runtimes_json TEXT NOT NULL DEFAULT '[]',
   token_hash TEXT NOT NULL DEFAULT '',
   revoked INTEGER NOT NULL DEFAULT 0,
   first_seen_ms INTEGER NOT NULL,
@@ -183,7 +185,152 @@ CREATE TABLE IF NOT EXISTS agent_messages (
 );
 CREATE INDEX IF NOT EXISTS agent_messages_target_idx
   ON agent_messages(to_machine_id, state, id);
-PRAGMA user_version = 7;
+CREATE TABLE IF NOT EXISTS workspaces (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  machine_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  repo TEXT NOT NULL DEFAULT '',
+  base_ref TEXT NOT NULL DEFAULT '',
+  branch TEXT NOT NULL DEFAULT '',
+  head_commit TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'provisioning',
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS workspaces_machine_idx
+  ON workspaces(machine_id, id);
+CREATE TABLE IF NOT EXISTS managed_sessions (
+  session_id TEXT PRIMARY KEY,
+  machine_id TEXT NOT NULL,
+  connection_id TEXT NOT NULL DEFAULT '',
+  workspace_id INTEGER NOT NULL,
+  runtime TEXT NOT NULL,
+  runtime_protocol_version INTEGER NOT NULL DEFAULT 0,
+  agent_name TEXT NOT NULL DEFAULT '',
+  agent_version TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'provisioning',
+  active_turn_id TEXT NOT NULL DEFAULT '',
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  closed_at_ms INTEGER,
+  error_code TEXT NOT NULL DEFAULT '',
+  error_message TEXT NOT NULL DEFAULT '',
+  FOREIGN KEY (workspace_id) REFERENCES workspaces(id),
+  FOREIGN KEY (machine_id) REFERENCES machines(machine_id)
+);
+CREATE INDEX IF NOT EXISTS managed_sessions_machine_idx
+  ON managed_sessions(machine_id, state);
+CREATE TABLE IF NOT EXISTS managed_session_turns (
+  session_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  state TEXT NOT NULL DEFAULT 'running',
+  stop_reason TEXT NOT NULL DEFAULT '',
+  error_code TEXT NOT NULL DEFAULT '',
+  error_message TEXT NOT NULL DEFAULT '',
+  started_at_ms INTEGER NOT NULL,
+  completed_at_ms INTEGER,
+  PRIMARY KEY (session_id, turn_id),
+  UNIQUE (session_id, seq),
+  FOREIGN KEY (session_id) REFERENCES managed_sessions(session_id)
+    ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS session_items (
+  session_id TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  item_seq INTEGER NOT NULL,
+  turn_id TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  completed INTEGER NOT NULL DEFAULT 0,
+  truncated INTEGER NOT NULL DEFAULT 0,
+  outbox_seq INTEGER NOT NULL DEFAULT 0,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (session_id, item_id),
+  UNIQUE (session_id, item_seq),
+  FOREIGN KEY (session_id) REFERENCES managed_sessions(session_id)
+    ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS session_items_session_seq_idx
+  ON session_items(session_id, item_seq);
+PRAGMA user_version = 8;
+COMMIT;
+)SQL";
+
+constexpr char kMigrationV7ToV8Sql[] = R"SQL(
+BEGIN IMMEDIATE;
+ALTER TABLE machines ADD COLUMN repositories_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE machines ADD COLUMN runtimes_json TEXT NOT NULL DEFAULT '[]';
+CREATE TABLE workspaces (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  machine_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  repo TEXT NOT NULL DEFAULT '',
+  base_ref TEXT NOT NULL DEFAULT '',
+  branch TEXT NOT NULL DEFAULT '',
+  head_commit TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'provisioning',
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX workspaces_machine_idx ON workspaces(machine_id, id);
+CREATE TABLE managed_sessions (
+  session_id TEXT PRIMARY KEY,
+  machine_id TEXT NOT NULL,
+  connection_id TEXT NOT NULL DEFAULT '',
+  workspace_id INTEGER NOT NULL,
+  runtime TEXT NOT NULL,
+  runtime_protocol_version INTEGER NOT NULL DEFAULT 0,
+  agent_name TEXT NOT NULL DEFAULT '',
+  agent_version TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'provisioning',
+  active_turn_id TEXT NOT NULL DEFAULT '',
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  closed_at_ms INTEGER,
+  error_code TEXT NOT NULL DEFAULT '',
+  error_message TEXT NOT NULL DEFAULT '',
+  FOREIGN KEY (workspace_id) REFERENCES workspaces(id),
+  FOREIGN KEY (machine_id) REFERENCES machines(machine_id)
+);
+CREATE INDEX managed_sessions_machine_idx
+  ON managed_sessions(machine_id, state);
+CREATE TABLE managed_session_turns (
+  session_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  state TEXT NOT NULL DEFAULT 'running',
+  stop_reason TEXT NOT NULL DEFAULT '',
+  error_code TEXT NOT NULL DEFAULT '',
+  error_message TEXT NOT NULL DEFAULT '',
+  started_at_ms INTEGER NOT NULL,
+  completed_at_ms INTEGER,
+  PRIMARY KEY (session_id, turn_id),
+  UNIQUE (session_id, seq),
+  FOREIGN KEY (session_id) REFERENCES managed_sessions(session_id)
+    ON DELETE CASCADE
+);
+CREATE TABLE session_items (
+  session_id TEXT NOT NULL,
+  item_id TEXT NOT NULL,
+  item_seq INTEGER NOT NULL,
+  turn_id TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  completed INTEGER NOT NULL DEFAULT 0,
+  truncated INTEGER NOT NULL DEFAULT 0,
+  outbox_seq INTEGER NOT NULL DEFAULT 0,
+  created_at_ms INTEGER NOT NULL,
+  updated_at_ms INTEGER NOT NULL,
+  PRIMARY KEY (session_id, item_id),
+  UNIQUE (session_id, item_seq),
+  FOREIGN KEY (session_id) REFERENCES managed_sessions(session_id)
+    ON DELETE CASCADE
+);
+CREATE INDEX session_items_session_seq_idx
+  ON session_items(session_id, item_seq);
+PRAGMA user_version = 8;
 COMMIT;
 )SQL";
 
@@ -529,6 +676,102 @@ boost::json::array StringsToJsonArray(const std::vector<std::string>& values) {
     array.push_back(boost::json::value(std::string_view(value)));
   }
   return array;
+}
+
+boost::json::array RepositoriesToJsonArray(
+    const std::vector<protocol::RepositoryDescriptor>& repositories) {
+  boost::json::array array;
+  for (const auto& repository : repositories) {
+    boost::json::object item;
+    item["name"] = repository.name;
+    item["default_base_ref"] = repository.default_base_ref;
+    array.push_back(std::move(item));
+  }
+  return array;
+}
+
+boost::json::array RuntimesToJsonArray(
+    const std::vector<protocol::RuntimeDescriptor>& runtimes) {
+  boost::json::array array;
+  for (const auto& runtime : runtimes) {
+    boost::json::object item;
+    item["name"] = runtime.name;
+    item["protocol_version"] = runtime.protocol_version;
+    item["available"] = runtime.available;
+    item["agent_name"] = runtime.agent_name;
+    item["agent_version"] = runtime.agent_version;
+    array.push_back(std::move(item));
+  }
+  return array;
+}
+
+std::vector<protocol::RepositoryDescriptor> ParseStoredRepositories(
+    const std::string& text) {
+  std::vector<protocol::RepositoryDescriptor> repositories;
+  const boost::json::value parsed = ParseStoredJson(text);
+  if (!parsed.is_array()) {
+    return repositories;
+  }
+  for (const boost::json::value& value : parsed.get_array()) {
+    if (!value.is_object()) {
+      continue;
+    }
+    const boost::json::object& object = value.as_object();
+    const boost::json::value* name = object.if_contains("name");
+    if (name == nullptr || !name->is_string()) {
+      continue;
+    }
+    protocol::RepositoryDescriptor descriptor;
+    descriptor.name = std::string(name->as_string());
+    const boost::json::value* base_ref =
+        object.if_contains("default_base_ref");
+    if (base_ref != nullptr && base_ref->is_string()) {
+      descriptor.default_base_ref = std::string(base_ref->as_string());
+    }
+    repositories.push_back(std::move(descriptor));
+  }
+  return repositories;
+}
+
+std::vector<protocol::RuntimeDescriptor> ParseStoredRuntimes(
+    const std::string& text) {
+  std::vector<protocol::RuntimeDescriptor> runtimes;
+  const boost::json::value parsed = ParseStoredJson(text);
+  if (!parsed.is_array()) {
+    return runtimes;
+  }
+  for (const boost::json::value& value : parsed.get_array()) {
+    if (!value.is_object()) {
+      continue;
+    }
+    const boost::json::object& object = value.as_object();
+    const boost::json::value* name = object.if_contains("name");
+    if (name == nullptr || !name->is_string()) {
+      continue;
+    }
+    protocol::RuntimeDescriptor descriptor;
+    descriptor.name = std::string(name->as_string());
+    const boost::json::value* version =
+        object.if_contains("protocol_version");
+    if (version != nullptr && version->is_int64()) {
+      descriptor.protocol_version = static_cast<int>(version->get_int64());
+    }
+    const boost::json::value* available = object.if_contains("available");
+    if (available != nullptr && available->is_bool()) {
+      descriptor.available = available->get_bool();
+    }
+    const boost::json::value* agent_name = object.if_contains("agent_name");
+    if (agent_name != nullptr && agent_name->is_string()) {
+      descriptor.agent_name = std::string(agent_name->as_string());
+    }
+    const boost::json::value* agent_version =
+        object.if_contains("agent_version");
+    if (agent_version != nullptr && agent_version->is_string()) {
+      descriptor.agent_version = std::string(agent_version->as_string());
+    }
+    runtimes.push_back(std::move(descriptor));
+  }
+  return runtimes;
 }
 
 std::string JoinStrings(const std::vector<std::string>& values) {
@@ -1211,6 +1454,195 @@ bool LoadMachineCapabilities(sqlite3* db, const std::string& machine_id,
   return false;
 }
 
+bool LoadManagedSessionById(sqlite3* db, std::string_view session_id,
+                            ManagedSessionRecord* session, bool* found,
+                            ErrorCode* ec) {
+  SqliteStatement stmt = PrepareOn(
+      db,
+      "SELECT ms.session_id, ms.machine_id, ms.connection_id, "
+      "ms.workspace_id, ms.runtime, ms.runtime_protocol_version, "
+      "ms.agent_name, ms.agent_version, ms.state, ms.active_turn_id, "
+      "ms.created_at_ms, ms.updated_at_ms, ms.closed_at_ms, ms.error_code, "
+      "ms.error_message, w.machine_id, w.kind, w.repo, w.base_ref, "
+      "w.branch, w.head_commit, w.state, w.created_at_ms, "
+      "w.updated_at_ms, (SELECT COALESCE(MAX(si.item_seq), 0) FROM "
+      "session_items si WHERE si.session_id = ms.session_id) "
+      "FROM managed_sessions ms JOIN workspaces w "
+      "ON w.id = ms.workspace_id WHERE ms.session_id = ?;",
+      ec);
+  if (!stmt) {
+    return false;
+  }
+  stmt.BindText(1, session_id);
+  const int rc = stmt.Step();
+  if (rc == SQLITE_DONE) {
+    *found = false;
+    return true;
+  }
+  if (rc != SQLITE_ROW) {
+    *ec = SqlError(rc);
+    return false;
+  }
+  *found = true;
+  ManagedSessionRecord record;
+  record.session_id = stmt.ColumnText(0);
+  record.machine_id = stmt.ColumnText(1);
+  record.connection_id = stmt.ColumnText(2);
+  record.workspace_id = stmt.ColumnInt64(3);
+  record.runtime = stmt.ColumnText(4);
+  record.runtime_protocol_version = static_cast<int>(stmt.ColumnInt64(5));
+  record.agent_name = stmt.ColumnText(6);
+  record.agent_version = stmt.ColumnText(7);
+  record.state = stmt.ColumnText(8);
+  record.active_turn_id = stmt.ColumnText(9);
+  record.created_at_ms = stmt.ColumnInt64(10);
+  record.updated_at_ms = stmt.ColumnInt64(11);
+  if (!stmt.IsNull(12)) {
+    record.closed_at_ms = stmt.ColumnInt64(12);
+  }
+  record.error_code = stmt.ColumnText(13);
+  record.error_message = stmt.ColumnText(14);
+  WorkspaceRecord workspace;
+  workspace.id = record.workspace_id;
+  workspace.machine_id = stmt.ColumnText(15);
+  workspace.kind = stmt.ColumnText(16);
+  workspace.repo = stmt.ColumnText(17);
+  workspace.base_ref = stmt.ColumnText(18);
+  workspace.branch = stmt.ColumnText(19);
+  workspace.head_commit = stmt.ColumnText(20);
+  workspace.state = stmt.ColumnText(21);
+  workspace.created_at_ms = stmt.ColumnInt64(22);
+  workspace.updated_at_ms = stmt.ColumnInt64(23);
+  record.last_item_seq = stmt.ColumnInt64(24);
+  record.workspace = std::move(workspace);
+  *session = std::move(record);
+  return true;
+}
+
+bool LoadManagedSessionTurns(sqlite3* db, std::string_view session_id,
+                             std::vector<ManagedSessionTurnRecord>* turns,
+                             ErrorCode* ec) {
+  SqliteStatement stmt = PrepareOn(
+      db,
+      "SELECT session_id, turn_id, seq, state, stop_reason, error_code, "
+      "error_message, started_at_ms, completed_at_ms "
+      "FROM managed_session_turns WHERE session_id = ? ORDER BY seq;",
+      ec);
+  if (!stmt) {
+    return false;
+  }
+  stmt.BindText(1, session_id);
+  int rc = SQLITE_OK;
+  while ((rc = stmt.Step()) == SQLITE_ROW) {
+    ManagedSessionTurnRecord turn;
+    turn.session_id = stmt.ColumnText(0);
+    turn.turn_id = stmt.ColumnText(1);
+    turn.seq = stmt.ColumnInt64(2);
+    turn.state = stmt.ColumnText(3);
+    turn.stop_reason = stmt.ColumnText(4);
+    turn.error_code = stmt.ColumnText(5);
+    turn.error_message = stmt.ColumnText(6);
+    turn.started_at_ms = stmt.ColumnInt64(7);
+    if (!stmt.IsNull(8)) {
+      turn.completed_at_ms = stmt.ColumnInt64(8);
+    }
+    turns->push_back(std::move(turn));
+  }
+  if (rc != SQLITE_DONE) {
+    *ec = SqlError(rc);
+    return false;
+  }
+  return true;
+}
+
+bool ExpirePendingSessionGatesOnDb(sqlite3* db, std::string_view session_id,
+                                   std::int64_t now_ms, ErrorCode* ec) {
+  SqliteStatement stmt = PrepareOn(
+      db,
+      "UPDATE gates SET state = 'denied', decided_by = 'expired', "
+      "decided_at_ms = ? WHERE task_id = 0 AND session_id = ? "
+      "AND state = 'pending';",
+      ec);
+  if (!stmt) {
+    return false;
+  }
+  stmt.BindInt64(1, now_ms);
+  stmt.BindText(2, session_id);
+  return CheckStep(stmt.Step(), SQLITE_DONE, ec);
+}
+
+bool RefreshSessionRunningAfterGateOnDb(sqlite3* db,
+                                        std::string_view session_id,
+                                        std::int64_t now_ms,
+                                        ErrorCode* ec) {
+  SqliteStatement stmt = PrepareOn(
+      db,
+      "UPDATE managed_sessions SET state = 'running', updated_at_ms = ? "
+      "WHERE session_id = ? AND state = 'waiting_gate' AND NOT EXISTS ("
+      "SELECT 1 FROM gates WHERE task_id = 0 AND session_id = ? "
+      "AND state = 'pending');",
+      ec);
+  if (!stmt) {
+    return false;
+  }
+  stmt.BindInt64(1, now_ms);
+  stmt.BindText(2, session_id);
+  stmt.BindText(3, session_id);
+  return CheckStep(stmt.Step(), SQLITE_DONE, ec);
+}
+
+bool CompleteActiveTurnRuntimeLostOnDb(sqlite3* db,
+                                       ManagedSessionRecord& session,
+                                       std::string_view code,
+                                       std::string_view message,
+                                       std::int64_t now_ms, ErrorCode* ec) {
+  if (!session.active_turn_id.empty()) {
+    SqliteStatement turn_stmt = PrepareOn(
+        db,
+        "UPDATE managed_session_turns SET state = 'completed', "
+        "stop_reason = 'runtime_lost', error_code = ?, error_message = ?, "
+        "completed_at_ms = ? WHERE session_id = ? AND turn_id = ? "
+        "AND state = 'running';",
+        ec);
+    if (!turn_stmt) {
+      return false;
+    }
+    turn_stmt.BindText(1, code);
+    turn_stmt.BindText(2, message);
+    turn_stmt.BindInt64(3, now_ms);
+    turn_stmt.BindText(4, session.session_id);
+    turn_stmt.BindText(5, session.active_turn_id);
+    if (!CheckStep(turn_stmt.Step(), SQLITE_DONE, ec)) {
+      return false;
+    }
+  }
+  SqliteStatement session_stmt = PrepareOn(
+      db,
+      "UPDATE managed_sessions SET state = 'lost', active_turn_id = '', "
+      "updated_at_ms = ?, error_code = ?, error_message = ? "
+      "WHERE session_id = ?;",
+      ec);
+  if (!session_stmt) {
+    return false;
+  }
+  session_stmt.BindInt64(1, now_ms);
+  session_stmt.BindText(2, code);
+  session_stmt.BindText(3, message);
+  session_stmt.BindText(4, session.session_id);
+  if (!CheckStep(session_stmt.Step(), SQLITE_DONE, ec)) {
+    return false;
+  }
+  if (!ExpirePendingSessionGatesOnDb(db, session.session_id, now_ms, ec)) {
+    return false;
+  }
+  session.state = "lost";
+  session.active_turn_id.clear();
+  session.updated_at_ms = now_ms;
+  session.error_code = std::string(code);
+  session.error_message = std::string(message);
+  return true;
+}
+
 bool ReleaseActiveLeasesForTask(sqlite3* db, std::int64_t task_id,
                                 std::vector<LeaseRecord>* released,
                                 ErrorCode* ec) {
@@ -1303,6 +1735,92 @@ boost::json::object GateToJson(const GateRecord& gate) {
   return object;
 }
 
+boost::json::object WorkspaceToJson(const WorkspaceRecord& workspace) {
+  boost::json::object object;
+  object["id"] = workspace.id;
+  object["machine_id"] = workspace.machine_id;
+  object["kind"] = workspace.kind;
+  object["repo"] = workspace.repo;
+  object["base_ref"] = workspace.base_ref;
+  object["branch"] = workspace.branch;
+  object["head_commit"] = workspace.head_commit;
+  object["state"] = workspace.state;
+  object["created_at_ms"] = workspace.created_at_ms;
+  object["updated_at_ms"] = workspace.updated_at_ms;
+  return object;
+}
+
+boost::json::object ManagedSessionToJson(const ManagedSessionRecord& session) {
+  boost::json::object object;
+  object["session_id"] = session.session_id;
+  object["machine_id"] = session.machine_id;
+  object["workspace_id"] = session.workspace_id;
+  object["workspace"] = WorkspaceToJson(session.workspace);
+  object["runtime"] = session.runtime;
+  object["runtime_protocol_version"] = session.runtime_protocol_version;
+  object["agent_name"] = session.agent_name;
+  object["agent_version"] = session.agent_version;
+  object["state"] = session.state;
+  object["active_turn_id"] = session.active_turn_id;
+  object["created_at_ms"] = session.created_at_ms;
+  object["updated_at_ms"] = session.updated_at_ms;
+  if (session.closed_at_ms.has_value()) {
+    object["closed_at_ms"] = *session.closed_at_ms;
+  } else {
+    object["closed_at_ms"] = nullptr;
+  }
+  object["error_code"] = session.error_code;
+  object["error_message"] = session.error_message;
+  object["last_item_seq"] = session.last_item_seq;
+  return object;
+}
+
+boost::json::object ManagedSessionTurnToJson(
+    const ManagedSessionTurnRecord& turn) {
+  boost::json::object object;
+  object["session_id"] = turn.session_id;
+  object["turn_id"] = turn.turn_id;
+  object["seq"] = turn.seq;
+  object["state"] = turn.state;
+  object["stop_reason"] = turn.stop_reason;
+  object["error_code"] = turn.error_code;
+  object["error_message"] = turn.error_message;
+  object["started_at_ms"] = turn.started_at_ms;
+  if (turn.completed_at_ms.has_value()) {
+    object["completed_at_ms"] = *turn.completed_at_ms;
+  } else {
+    object["completed_at_ms"] = nullptr;
+  }
+  return object;
+}
+
+boost::json::object ManagedSessionDetailToJson(
+    const ManagedSessionDetail& detail) {
+  boost::json::object object = ManagedSessionToJson(detail.session);
+  boost::json::array turns;
+  for (const ManagedSessionTurnRecord& turn : detail.turns) {
+    turns.push_back(ManagedSessionTurnToJson(turn));
+  }
+  object["turns"] = std::move(turns);
+  return object;
+}
+
+boost::json::object SessionItemRecordToJson(const SessionItemRecord& item) {
+  boost::json::object object;
+  object["session_id"] = item.session_id;
+  object["item_id"] = item.item_id;
+  object["item_seq"] = item.item_seq;
+  object["turn_id"] = item.turn_id;
+  object["kind"] = item.kind;
+  object["payload"] = item.payload;
+  object["completed"] = item.completed;
+  object["truncated"] = item.truncated;
+  object["outbox_seq"] = item.outbox_seq;
+  object["created_at_ms"] = item.created_at_ms;
+  object["updated_at_ms"] = item.updated_at_ms;
+  return object;
+}
+
 boost::json::object CheckpointToJson(const CheckpointRecord& checkpoint) {
   boost::json::object object;
   object["id"] = checkpoint.id;
@@ -1366,6 +1884,10 @@ bool Store::Open(std::string* error) {
     return false;
   }
   if (!Migrate(error)) {
+    writer_db_.Close();
+    return false;
+  }
+  if (!RecoverManagedSessionsOnStartup(error)) {
     writer_db_.Close();
     return false;
   }
@@ -1465,6 +1987,8 @@ bool Store::Migrate(std::string* error) {
       script = kMigrationV5ToV6Sql;
     } else if (current == 6) {
       script = kMigrationV6ToV7Sql;
+    } else if (current == 7) {
+      script = kMigrationV7ToV8Sql;
     }
     if (script == nullptr || !writer_db_.Exec(script, &exec_error)) {
       if (error != nullptr) {
@@ -1474,6 +1998,90 @@ bool Store::Migrate(std::string* error) {
       }
       return false;
     }
+  }
+  return true;
+}
+
+bool Store::RecoverManagedSessionsOnStartup(std::string* error) {
+  const std::int64_t now_ms = common::NowMillis();
+  ErrorCode ec;
+  if (!BeginTransaction(writer_db_.get(), &ec)) {
+    if (error != nullptr) {
+      *error = ec.message();
+    }
+    return false;
+  }
+  auto fail = [&](const ErrorCode& failure) {
+    RollbackTransaction(writer_db_.get());
+    if (error != nullptr) {
+      *error = failure.message();
+    }
+    return false;
+  };
+  {
+    SqliteStatement turns = PrepareOn(
+        writer_db_.get(),
+        "UPDATE managed_session_turns SET state = 'completed', "
+        "stop_reason = 'runtime_lost', error_code = 'runtime_lost', "
+        "error_message = 'hub restarted while session was live', "
+        "completed_at_ms = ? WHERE state = 'running' AND session_id IN "
+        "(SELECT session_id FROM managed_sessions WHERE state IN "
+        "('provisioning', 'idle', 'running', 'waiting_gate'));",
+        &ec);
+    if (!turns) {
+      return fail(ec);
+    }
+    turns.BindInt64(1, now_ms);
+    if (!CheckStep(turns.Step(), SQLITE_DONE, &ec)) {
+      return fail(ec);
+    }
+  }
+  {
+    SqliteStatement sessions = PrepareOn(
+        writer_db_.get(),
+        "UPDATE managed_sessions SET state = 'lost', active_turn_id = '', "
+        "error_code = 'runtime_lost', error_message = 'hub restarted while "
+        "session was live', updated_at_ms = ? WHERE state IN "
+        "('provisioning', 'idle', 'running', 'waiting_gate');",
+        &ec);
+    if (!sessions) {
+      return fail(ec);
+    }
+    sessions.BindInt64(1, now_ms);
+    if (!CheckStep(sessions.Step(), SQLITE_DONE, &ec)) {
+      return fail(ec);
+    }
+  }
+  {
+    SqliteStatement gates = PrepareOn(
+        writer_db_.get(),
+        "UPDATE gates SET state = 'denied', decided_by = 'expired', "
+        "decided_at_ms = ? WHERE task_id = 0 AND state = 'pending';",
+        &ec);
+    if (!gates) {
+      return fail(ec);
+    }
+    gates.BindInt64(1, now_ms);
+    if (!CheckStep(gates.Step(), SQLITE_DONE, &ec)) {
+      return fail(ec);
+    }
+  }
+  {
+    SqliteStatement workspaces = PrepareOn(
+        writer_db_.get(),
+        "UPDATE workspaces SET state = 'failed', updated_at_ms = ? "
+        "WHERE state = 'provisioning';",
+        &ec);
+    if (!workspaces) {
+      return fail(ec);
+    }
+    workspaces.BindInt64(1, now_ms);
+    if (!CheckStep(workspaces.Step(), SQLITE_DONE, &ec)) {
+      return fail(ec);
+    }
+  }
+  if (!CommitTransaction(writer_db_.get(), &ec)) {
+    return fail(ec);
   }
   return true;
 }
@@ -1571,11 +2179,17 @@ void Store::UpsertMachine(const protocol::Hello& hello,
     capabilities.push_back(boost::json::value(std::string_view(capability)));
   }
   std::string capabilities_json = protocol::SerializeJson(capabilities);
+  std::string repositories_json =
+      protocol::SerializeJson(RepositoriesToJsonArray(hello.repositories));
+  std::string runtimes_json =
+      protocol::SerializeJson(RuntimesToJsonArray(hello.runtimes));
   std::string token_hash_hex = token_hash.ToHex();
 
   DbOp op;
   op.run = [hello, token_hash_hex = std::move(token_hash_hex),
             capabilities_json = std::move(capabilities_json),
+            repositories_json = std::move(repositories_json),
+            runtimes_json = std::move(runtimes_json),
             now_ms](sqlite3* db) mutable -> ErrorCode {
     ErrorCode ec;
     {
@@ -1606,12 +2220,15 @@ void Store::UpsertMachine(const protocol::Hello& hello,
     SqliteStatement stmt = PrepareOn(
         db,
         "INSERT INTO machines (machine_id, display_name, os, arch, "
-        "worker_version, capabilities_json, token_hash, revoked, first_seen_ms, "
-        "last_seen_ms) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?) "
+        "worker_version, capabilities_json, repositories_json, "
+        "runtimes_json, token_hash, revoked, first_seen_ms, last_seen_ms) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?) "
         "ON CONFLICT(machine_id) DO UPDATE SET display_name = "
         "excluded.display_name, os = excluded.os, arch = excluded.arch, "
         "worker_version = excluded.worker_version, "
         "capabilities_json = excluded.capabilities_json, "
+        "repositories_json = excluded.repositories_json, "
+        "runtimes_json = excluded.runtimes_json, "
         "token_hash = excluded.token_hash, revoked = 0, "
         "last_seen_ms = excluded.last_seen_ms;",
         &ec);
@@ -1624,9 +2241,11 @@ void Store::UpsertMachine(const protocol::Hello& hello,
     stmt.BindText(4, hello.arch);
     stmt.BindText(5, hello.worker_version);
     stmt.BindText(6, capabilities_json);
-    stmt.BindText(7, token_hash_hex);
-    stmt.BindInt64(8, now_ms);
-    stmt.BindInt64(9, now_ms);
+    stmt.BindText(7, repositories_json);
+    stmt.BindText(8, runtimes_json);
+    stmt.BindText(9, token_hash_hex);
+    stmt.BindInt64(10, now_ms);
+    stmt.BindInt64(11, now_ms);
     if (!CheckStep(stmt.Step(), SQLITE_DONE, &ec)) {
       return ec;
     }
@@ -2207,7 +2826,8 @@ void Store::SnapshotMachinesAsync(std::int64_t now_ms,
         return QueryRows(
             db,
             "SELECT machine_id, display_name, os, arch, worker_version, "
-            "capabilities_json, revoked, first_seen_ms, last_seen_ms "
+            "capabilities_json, revoked, first_seen_ms, last_seen_ms, "
+            "repositories_json, runtimes_json "
             "FROM machines ORDER BY machine_id;",
             [](SqliteStatement&) {},
             [now_ms, online_threshold_ms](
@@ -2220,6 +2840,8 @@ void Store::SnapshotMachinesAsync(std::int64_t now_ms,
               object["arch"] = stmt.ColumnText(3);
               object["worker_version"] = stmt.ColumnText(4);
               object["capabilities"] = ParseStoredJson(stmt.ColumnText(5));
+              object["repositories"] = ParseStoredJson(stmt.ColumnText(9));
+              object["runtimes"] = ParseStoredJson(stmt.ColumnText(10));
               object["revoked"] = stmt.ColumnInt64(6) != 0;
               object["first_seen_ms"] = stmt.ColumnInt64(7);
               object["last_seen_ms"] = last_seen_ms;
@@ -2445,6 +3067,1284 @@ void Store::SnapshotAgentMessagesAsync(SnapshotCompletion complete) {
               return boost::json::value(
                   protocol::AgentMessageToJson(ReadAgentMessageRow(stmt)));
             });
+      },
+      std::move(complete));
+}
+
+void Store::GetMachineAsync(std::string machine_id,
+                            ResultCompletion<MachineRecord> complete) {
+  SubmitDb<MachineRecord>(
+      [machine_id = std::move(machine_id)](sqlite3* db) {
+        ErrorCode ec;
+        SqliteStatement stmt = PrepareOn(
+            db,
+            "SELECT machine_id, display_name, os, arch, worker_version, "
+            "capabilities_json, repositories_json, runtimes_json, revoked, "
+            "first_seen_ms, last_seen_ms FROM machines "
+            "WHERE machine_id = ?;",
+            &ec);
+        if (!stmt) {
+          return common::Result<MachineRecord>::Failure(ec.message());
+        }
+        stmt.BindText(1, machine_id);
+        const int rc = stmt.Step();
+        if (rc == SQLITE_DONE) {
+          return common::Result<MachineRecord>::Failure(
+              "machine_not_found", "machine not found");
+        }
+        if (rc != SQLITE_ROW) {
+          return common::Result<MachineRecord>::Failure(SqlError(rc).message());
+        }
+        MachineRecord record;
+        record.machine_id = stmt.ColumnText(0);
+        record.display_name = stmt.ColumnText(1);
+        record.os = stmt.ColumnText(2);
+        record.arch = stmt.ColumnText(3);
+        record.worker_version = stmt.ColumnText(4);
+        record.capabilities = ParseStringList(stmt.ColumnText(5));
+        record.repositories = ParseStoredRepositories(stmt.ColumnText(6));
+        record.runtimes = ParseStoredRuntimes(stmt.ColumnText(7));
+        record.revoked = stmt.ColumnInt64(8) != 0;
+        record.first_seen_ms = stmt.ColumnInt64(9);
+        record.last_seen_ms = stmt.ColumnInt64(10);
+        return common::Result<MachineRecord>::Success(std::move(record));
+      },
+      std::move(complete));
+}
+
+void Store::SnapshotManagedSessionsAsync(SnapshotCompletion complete) {
+  SubmitSnapshot(
+      [](SqliteConnection* db) {
+        return QueryRows(
+            db,
+            "SELECT ms.session_id, ms.machine_id, ms.connection_id, "
+            "ms.workspace_id, ms.runtime, ms.runtime_protocol_version, "
+            "ms.agent_name, ms.agent_version, ms.state, ms.active_turn_id, "
+            "ms.created_at_ms, ms.updated_at_ms, ms.closed_at_ms, "
+            "ms.error_code, ms.error_message, w.machine_id, w.kind, "
+            "w.repo, w.base_ref, w.branch, w.head_commit, w.state, "
+            "w.created_at_ms, w.updated_at_ms, (SELECT COALESCE(MAX(si.item_seq), "
+            "0) FROM session_items si WHERE si.session_id = ms.session_id) "
+            "FROM managed_sessions ms JOIN workspaces w "
+            "ON w.id = ms.workspace_id ORDER BY ms.created_at_ms, ms.session_id;",
+            [](SqliteStatement&) {},
+            [](SqliteStatement& stmt) -> boost::json::value {
+              ManagedSessionRecord record;
+              record.session_id = stmt.ColumnText(0);
+              record.machine_id = stmt.ColumnText(1);
+              record.connection_id = stmt.ColumnText(2);
+              record.workspace_id = stmt.ColumnInt64(3);
+              record.runtime = stmt.ColumnText(4);
+              record.runtime_protocol_version =
+                  static_cast<int>(stmt.ColumnInt64(5));
+              record.agent_name = stmt.ColumnText(6);
+              record.agent_version = stmt.ColumnText(7);
+              record.state = stmt.ColumnText(8);
+              record.active_turn_id = stmt.ColumnText(9);
+              record.created_at_ms = stmt.ColumnInt64(10);
+              record.updated_at_ms = stmt.ColumnInt64(11);
+              if (!stmt.IsNull(12)) {
+                record.closed_at_ms = stmt.ColumnInt64(12);
+              }
+              record.error_code = stmt.ColumnText(13);
+              record.error_message = stmt.ColumnText(14);
+              WorkspaceRecord workspace;
+              workspace.id = record.workspace_id;
+              workspace.machine_id = stmt.ColumnText(15);
+              workspace.kind = stmt.ColumnText(16);
+              workspace.repo = stmt.ColumnText(17);
+              workspace.base_ref = stmt.ColumnText(18);
+              workspace.branch = stmt.ColumnText(19);
+              workspace.head_commit = stmt.ColumnText(20);
+              workspace.state = stmt.ColumnText(21);
+              workspace.created_at_ms = stmt.ColumnInt64(22);
+              workspace.updated_at_ms = stmt.ColumnInt64(23);
+              record.last_item_seq = stmt.ColumnInt64(24);
+              record.workspace = std::move(workspace);
+              return boost::json::value(ManagedSessionToJson(record));
+            });
+      },
+      std::move(complete));
+}
+
+void Store::GetManagedSessionAsync(
+    std::string session_id, ResultCompletion<ManagedSessionDetail> complete) {
+  SubmitDb<ManagedSessionDetail>(
+      [session_id = std::move(session_id)](sqlite3* db) {
+        ErrorCode ec;
+        ManagedSessionRecord session;
+        bool found = false;
+        if (!LoadManagedSessionById(db, session_id, &session, &found, &ec)) {
+          return common::Result<ManagedSessionDetail>::Failure(ec.message());
+        }
+        if (!found) {
+          return common::Result<ManagedSessionDetail>::Failure(
+              "session_not_found", "managed session not found");
+        }
+        ManagedSessionDetail detail;
+        detail.session = std::move(session);
+        if (!LoadManagedSessionTurns(db, session_id, &detail.turns, &ec)) {
+          return common::Result<ManagedSessionDetail>::Failure(ec.message());
+        }
+        return common::Result<ManagedSessionDetail>::Success(
+            std::move(detail));
+      },
+      std::move(complete));
+}
+
+void Store::CreateManagedSessionProvisioningAsync(
+    CreateManagedSessionInput input,
+    ResultCompletion<ManagedSessionRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<ManagedSessionRecord>(
+      [input = std::move(input), now_ms](sqlite3* db) mutable {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<ManagedSessionRecord>::Failure(ec.message());
+        }
+        {
+          SqliteStatement machine_stmt = PrepareOn(
+              db, "SELECT 1 FROM machines WHERE machine_id = ?;", &ec);
+          if (!machine_stmt) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+          machine_stmt.BindText(1, input.machine_id);
+          const int rc = machine_stmt.Step();
+          if (rc == SQLITE_DONE) {
+            return RollbackBusinessFailure<ManagedSessionRecord>(
+                db, "machine_not_found", "machine not found");
+          }
+          if (rc != SQLITE_ROW) {
+            return RollbackDbFailure<ManagedSessionRecord>(
+                db, SqlError(rc).message());
+          }
+        }
+        {
+          SqliteStatement ws_stmt = PrepareOn(
+              db,
+              "INSERT INTO workspaces (machine_id, kind, repo, base_ref, "
+              "branch, head_commit, state, created_at_ms, updated_at_ms) "
+              "VALUES (?, ?, ?, ?, '', '', 'provisioning', ?, ?);",
+              &ec);
+          if (!ws_stmt) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+          ws_stmt.BindText(1, input.machine_id);
+          ws_stmt.BindText(2, input.workspace_kind);
+          ws_stmt.BindText(3, input.repo);
+          ws_stmt.BindText(4, input.base_ref);
+          ws_stmt.BindInt64(5, now_ms);
+          ws_stmt.BindInt64(6, now_ms);
+          if (!CheckStep(ws_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+        }
+        const std::int64_t workspace_id = sqlite3_last_insert_rowid(db);
+        {
+          SqliteStatement session_stmt = PrepareOn(
+              db,
+              "INSERT INTO managed_sessions (session_id, machine_id, "
+              "connection_id, workspace_id, runtime, "
+              "runtime_protocol_version, agent_name, agent_version, state, "
+              "active_turn_id, created_at_ms, updated_at_ms, closed_at_ms, "
+              "error_code, error_message) VALUES (?, ?, ?, ?, ?, ?, '', '', "
+              "'provisioning', '', ?, ?, NULL, '', '');",
+              &ec);
+          if (!session_stmt) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+          session_stmt.BindText(1, input.session_id);
+          session_stmt.BindText(2, input.machine_id);
+          session_stmt.BindText(3, input.connection_id);
+          session_stmt.BindInt64(4, workspace_id);
+          session_stmt.BindText(5, input.runtime);
+          session_stmt.BindInt64(6, input.runtime_protocol_version);
+          session_stmt.BindInt64(7, now_ms);
+          session_stmt.BindInt64(8, now_ms);
+          if (!CheckStep(session_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+        }
+        ManagedSessionRecord record;
+        bool found = false;
+        if (!LoadManagedSessionById(db, input.session_id, &record, &found,
+                                    &ec)) {
+          return common::Result<ManagedSessionRecord>::Failure(ec.message());
+        }
+        if (!found) {
+          return common::Result<ManagedSessionRecord>::Failure(
+              "session_not_found", "created session not found");
+        }
+        return common::Result<ManagedSessionRecord>::Success(
+            std::move(record));
+      },
+      std::move(complete));
+}
+
+void Store::CompleteManagedSessionProvisioningAsync(
+    CompleteManagedSessionInput input,
+    ResultCompletion<ManagedSessionRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<ManagedSessionRecord>(
+      [input = std::move(input), now_ms](sqlite3* db) mutable {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<ManagedSessionRecord>::Failure(ec.message());
+        }
+        ManagedSessionRecord session;
+        bool found = false;
+        if (!LoadManagedSessionById(db, input.session_id, &session, &found,
+                                    &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<ManagedSessionRecord>(
+              db, "session_not_found", "managed session not found");
+        }
+        if (session.state != "provisioning") {
+          return RollbackBusinessFailure<ManagedSessionRecord>(
+              db, "invalid_state", "session is " + session.state);
+        }
+        {
+          SqliteStatement ws_stmt = PrepareOn(
+              db,
+              "UPDATE workspaces SET branch = ?, head_commit = ?, "
+              "state = 'ready', updated_at_ms = ? WHERE id = ?;",
+              &ec);
+          if (!ws_stmt) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+          ws_stmt.BindText(1, input.branch);
+          ws_stmt.BindText(2, input.head_commit);
+          ws_stmt.BindInt64(3, now_ms);
+          ws_stmt.BindInt64(4, session.workspace_id);
+          if (!CheckStep(ws_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+        }
+        {
+          SqliteStatement session_stmt = PrepareOn(
+              db,
+              "UPDATE managed_sessions SET state = 'idle', "
+              "runtime_protocol_version = ?, agent_name = ?, "
+              "agent_version = ?, error_code = '', error_message = '', "
+              "updated_at_ms = ? WHERE session_id = ? AND "
+              "state = 'provisioning';",
+              &ec);
+          if (!session_stmt) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+          session_stmt.BindInt64(1, input.runtime_protocol_version);
+          session_stmt.BindText(2, input.agent_name);
+          session_stmt.BindText(3, input.agent_version);
+          session_stmt.BindInt64(4, now_ms);
+          session_stmt.BindText(5, input.session_id);
+          if (!CheckStep(session_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+        }
+        ManagedSessionRecord record;
+        if (!LoadManagedSessionById(db, input.session_id, &record, &found,
+                                    &ec)) {
+          return common::Result<ManagedSessionRecord>::Failure(ec.message());
+        }
+        if (!found) {
+          return common::Result<ManagedSessionRecord>::Failure(
+              "session_not_found", "updated session not found");
+        }
+        return common::Result<ManagedSessionRecord>::Success(
+            std::move(record));
+      },
+      std::move(complete));
+}
+
+void Store::FailManagedSessionProvisioningAsync(
+    std::string session_id, std::string error_code,
+    std::string error_message,
+    ResultCompletion<ManagedSessionRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<ManagedSessionRecord>(
+      [session_id = std::move(session_id), error_code = std::move(error_code),
+       error_message = std::move(error_message),
+       now_ms](sqlite3* db) mutable {
+        if (error_code.empty()) {
+          error_code = "provisioning_failed";
+        }
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<ManagedSessionRecord>::Failure(ec.message());
+        }
+        ManagedSessionRecord session;
+        bool found = false;
+        if (!LoadManagedSessionById(db, session_id, &session, &found, &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<ManagedSessionRecord>(
+              db, "session_not_found", "managed session not found");
+        }
+        if (session.state != "provisioning") {
+          return common::Result<ManagedSessionRecord>::Failure(
+              "invalid_state", "session is " + session.state);
+        }
+        {
+          SqliteStatement ws_stmt = PrepareOn(
+              db,
+              "UPDATE workspaces SET state = 'failed', updated_at_ms = ? "
+              "WHERE id = ?;",
+              &ec);
+          if (!ws_stmt) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+          ws_stmt.BindInt64(1, now_ms);
+          ws_stmt.BindInt64(2, session.workspace_id);
+          if (!CheckStep(ws_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+        }
+        {
+          SqliteStatement session_stmt = PrepareOn(
+              db,
+              "UPDATE managed_sessions SET state = 'failed', error_code = ?, "
+              "error_message = ?, updated_at_ms = ? WHERE session_id = ?;",
+              &ec);
+          if (!session_stmt) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+          session_stmt.BindText(1, error_code);
+          session_stmt.BindText(2, error_message);
+          session_stmt.BindInt64(3, now_ms);
+          session_stmt.BindText(4, session_id);
+          if (!CheckStep(session_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+        }
+        ManagedSessionRecord record;
+        if (!LoadManagedSessionById(db, session_id, &record, &found, &ec)) {
+          return common::Result<ManagedSessionRecord>::Failure(ec.message());
+        }
+        if (!found) {
+          return common::Result<ManagedSessionRecord>::Failure(
+              "session_not_found", "failed session not found");
+        }
+        return common::Result<ManagedSessionRecord>::Success(
+            std::move(record));
+      },
+      std::move(complete));
+}
+
+void Store::StartManagedTurnAsync(
+    std::string session_id,
+    ResultCompletion<ManagedSessionTurnRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<ManagedSessionTurnRecord>(
+      [session_id = std::move(session_id), now_ms](sqlite3* db) mutable {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<ManagedSessionTurnRecord>::Failure(
+              ec.message());
+        }
+        ManagedSessionRecord session;
+        bool found = false;
+        if (!LoadManagedSessionById(db, session_id, &session, &found, &ec)) {
+          return RollbackDbFailure<ManagedSessionTurnRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<ManagedSessionTurnRecord>(
+              db, "session_not_found", "managed session not found");
+        }
+        if (session.state == "running" || session.state == "waiting_gate" ||
+            !session.active_turn_id.empty()) {
+          return RollbackBusinessFailure<ManagedSessionTurnRecord>(
+              db, "session_busy", "session already has an active turn");
+        }
+        if (session.state != "idle") {
+          return RollbackBusinessFailure<ManagedSessionTurnRecord>(
+              db, "invalid_state", "session is " + session.state);
+        }
+        std::int64_t next_seq = 1;
+        {
+          SqliteStatement seq_stmt = PrepareOn(
+              db,
+              "SELECT COALESCE(MAX(seq), 0) + 1 FROM managed_session_turns "
+              "WHERE session_id = ?;",
+              &ec);
+          if (!seq_stmt) {
+            return RollbackDbFailure<ManagedSessionTurnRecord>(db,
+                                                               ec.message());
+          }
+          seq_stmt.BindText(1, session_id);
+          const int rc = seq_stmt.Step();
+          if (rc != SQLITE_ROW) {
+            return RollbackDbFailure<ManagedSessionTurnRecord>(
+                db, SqlError(rc).message());
+          }
+          next_seq = seq_stmt.ColumnInt64(0);
+        }
+        const std::string turn_id = "turn-" + std::to_string(next_seq);
+        {
+          SqliteStatement insert_stmt = PrepareOn(
+              db,
+              "INSERT INTO managed_session_turns (session_id, turn_id, seq, "
+              "state, stop_reason, error_code, error_message, "
+              "started_at_ms, completed_at_ms) VALUES (?, ?, ?, 'running', "
+              "'', '', '', ?, NULL);",
+              &ec);
+          if (!insert_stmt) {
+            return RollbackDbFailure<ManagedSessionTurnRecord>(db,
+                                                               ec.message());
+          }
+          insert_stmt.BindText(1, session_id);
+          insert_stmt.BindText(2, turn_id);
+          insert_stmt.BindInt64(3, next_seq);
+          insert_stmt.BindInt64(4, now_ms);
+          if (!CheckStep(insert_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<ManagedSessionTurnRecord>(db,
+                                                               ec.message());
+          }
+        }
+        {
+          SqliteStatement session_stmt = PrepareOn(
+              db,
+              "UPDATE managed_sessions SET state = 'running', "
+              "active_turn_id = ?, updated_at_ms = ?, error_code = '', "
+              "error_message = '' WHERE session_id = ? AND state = 'idle' "
+              "AND active_turn_id = '';",
+              &ec);
+          if (!session_stmt) {
+            return RollbackDbFailure<ManagedSessionTurnRecord>(db,
+                                                               ec.message());
+          }
+          session_stmt.BindText(1, turn_id);
+          session_stmt.BindInt64(2, now_ms);
+          session_stmt.BindText(3, session_id);
+          if (!CheckStep(session_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<ManagedSessionTurnRecord>(db,
+                                                               ec.message());
+          }
+          if (sqlite3_changes(db) != 1) {
+            return RollbackBusinessFailure<ManagedSessionTurnRecord>(
+                db, "session_busy", "session state changed");
+          }
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<ManagedSessionTurnRecord>(db, ec.message());
+        }
+        ManagedSessionTurnRecord turn;
+        turn.session_id = session_id;
+        turn.turn_id = turn_id;
+        turn.seq = next_seq;
+        turn.state = "running";
+        turn.started_at_ms = now_ms;
+        return common::Result<ManagedSessionTurnRecord>::Success(
+            std::move(turn));
+      },
+      std::move(complete));
+}
+
+void Store::AbortManagedTurnStartAsync(
+    std::string session_id, std::string turn_id, std::string error_code,
+    std::string error_message,
+    ResultCompletion<ManagedSessionRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<ManagedSessionRecord>(
+      [session_id = std::move(session_id), turn_id = std::move(turn_id),
+       error_code = std::move(error_code),
+       error_message = std::move(error_message),
+       now_ms](sqlite3* db) mutable {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<ManagedSessionRecord>::Failure(ec.message());
+        }
+        ManagedSessionRecord session;
+        bool found = false;
+        if (!LoadManagedSessionById(db, session_id, &session, &found, &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<ManagedSessionRecord>(
+              db, "session_not_found", "managed session not found");
+        }
+        if (session.active_turn_id != turn_id) {
+          return RollbackBusinessFailure<ManagedSessionRecord>(
+              db, "invalid_state", "turn is not active");
+        }
+        {
+          SqliteStatement turn_stmt = PrepareOn(
+              db,
+              "UPDATE managed_session_turns SET state = 'failed', "
+              "stop_reason = 'error', error_code = ?, error_message = ?, "
+              "completed_at_ms = ? WHERE session_id = ? AND turn_id = ? "
+              "AND state = 'running';",
+              &ec);
+          if (!turn_stmt) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+          turn_stmt.BindText(1, error_code);
+          turn_stmt.BindText(2, error_message);
+          turn_stmt.BindInt64(3, now_ms);
+          turn_stmt.BindText(4, session_id);
+          turn_stmt.BindText(5, turn_id);
+          if (!CheckStep(turn_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+        }
+        {
+          SqliteStatement session_stmt = PrepareOn(
+              db,
+              "UPDATE managed_sessions SET state = 'idle', "
+              "active_turn_id = '', updated_at_ms = ? "
+              "WHERE session_id = ? AND active_turn_id = ?;",
+              &ec);
+          if (!session_stmt) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+          session_stmt.BindInt64(1, now_ms);
+          session_stmt.BindText(2, session_id);
+          session_stmt.BindText(3, turn_id);
+          if (!CheckStep(session_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+        }
+        ManagedSessionRecord record;
+        if (!LoadManagedSessionById(db, session_id, &record, &found, &ec)) {
+          return common::Result<ManagedSessionRecord>::Failure(ec.message());
+        }
+        if (!found) {
+          return common::Result<ManagedSessionRecord>::Failure(
+              "session_not_found", "session not found");
+        }
+        return common::Result<ManagedSessionRecord>::Success(
+            std::move(record));
+      },
+      std::move(complete));
+}
+
+void Store::UpsertSessionItemAsync(
+    std::string machine_id, protocol::SessionItemUpsert upsert,
+    ResultCompletion<protocol::SessionItemAck> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<protocol::SessionItemAck>(
+      [machine_id = std::move(machine_id), upsert = std::move(upsert),
+       now_ms](sqlite3* db) mutable {
+        const std::string payload_json =
+            protocol::SerializeJson(upsert.item.payload);
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<protocol::SessionItemAck>::Failure(
+              ec.message());
+        }
+        ManagedSessionRecord session;
+        bool found = false;
+        if (!LoadManagedSessionById(db, upsert.session_id, &session, &found,
+                                    &ec)) {
+          return RollbackDbFailure<protocol::SessionItemAck>(db,
+                                                              ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<protocol::SessionItemAck>(
+              db, "session_not_found", "managed session not found");
+        }
+        if (session.machine_id != machine_id) {
+          return RollbackBusinessFailure<protocol::SessionItemAck>(
+              db, "invalid_request", "session belongs to another machine");
+        }
+        std::uint64_t existing_outbox = 0;
+        bool has_existing = false;
+        {
+          SqliteStatement existing_stmt = PrepareOn(
+              db,
+              "SELECT item_seq, outbox_seq FROM session_items "
+              "WHERE session_id = ? AND item_id = ?;",
+              &ec);
+          if (!existing_stmt) {
+            return RollbackDbFailure<protocol::SessionItemAck>(db,
+                                                                ec.message());
+          }
+          existing_stmt.BindText(1, upsert.session_id);
+          existing_stmt.BindText(2, upsert.item.item_id);
+          const int rc = existing_stmt.Step();
+          if (rc == SQLITE_ROW) {
+            if (existing_stmt.ColumnInt64(0) != upsert.item.item_seq) {
+              return RollbackBusinessFailure<protocol::SessionItemAck>(
+                  db, "item_seq_conflict", "item_seq changed for item");
+            }
+            has_existing = true;
+            existing_outbox = static_cast<std::uint64_t>(
+                std::max<std::int64_t>(0, existing_stmt.ColumnInt64(1)));
+          } else if (rc != SQLITE_DONE) {
+            return RollbackDbFailure<protocol::SessionItemAck>(
+                db, SqlError(rc).message());
+          }
+        }
+        if (!has_existing) {
+          SqliteStatement seq_stmt = PrepareOn(
+              db,
+              "SELECT item_id FROM session_items WHERE session_id = ? "
+              "AND item_seq = ?;",
+              &ec);
+          if (!seq_stmt) {
+            return RollbackDbFailure<protocol::SessionItemAck>(db,
+                                                                ec.message());
+          }
+          seq_stmt.BindText(1, upsert.session_id);
+          seq_stmt.BindInt64(2, upsert.item.item_seq);
+          const int rc = seq_stmt.Step();
+          if (rc == SQLITE_ROW) {
+            return RollbackBusinessFailure<protocol::SessionItemAck>(
+                db, "item_seq_conflict", "item_seq is used by another item");
+          }
+          if (rc != SQLITE_DONE) {
+            return RollbackDbFailure<protocol::SessionItemAck>(
+                db, SqlError(rc).message());
+          }
+          SqliteStatement insert_stmt = PrepareOn(
+              db,
+              "INSERT INTO session_items (session_id, item_id, item_seq, "
+              "turn_id, kind, payload_json, completed, truncated, "
+              "outbox_seq, created_at_ms, updated_at_ms) VALUES (?, ?, ?, "
+              "?, ?, ?, ?, ?, ?, ?, ?);",
+              &ec);
+          if (!insert_stmt) {
+            return RollbackDbFailure<protocol::SessionItemAck>(db,
+                                                                ec.message());
+          }
+          insert_stmt.BindText(1, upsert.session_id);
+          insert_stmt.BindText(2, upsert.item.item_id);
+          insert_stmt.BindInt64(3, upsert.item.item_seq);
+          insert_stmt.BindText(4, upsert.item.turn_id);
+          insert_stmt.BindText(5, upsert.item.kind);
+          insert_stmt.BindText(6, payload_json);
+          insert_stmt.BindInt64(7, upsert.item.completed ? 1 : 0);
+          insert_stmt.BindInt64(8, upsert.item.truncated ? 1 : 0);
+          insert_stmt.BindInt64(9, upsert.outbox_seq);
+          insert_stmt.BindInt64(10, now_ms);
+          insert_stmt.BindInt64(11, now_ms);
+          if (!CheckStep(insert_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<protocol::SessionItemAck>(db,
+                                                                ec.message());
+          }
+        } else if (static_cast<std::uint64_t>(upsert.outbox_seq) >=
+                   existing_outbox) {
+          SqliteStatement update_stmt = PrepareOn(
+              db,
+              "UPDATE session_items SET turn_id = ?, kind = ?, "
+              "payload_json = ?, completed = ?, truncated = ?, "
+              "outbox_seq = ?, updated_at_ms = ? WHERE session_id = ? "
+              "AND item_id = ?;",
+              &ec);
+          if (!update_stmt) {
+            return RollbackDbFailure<protocol::SessionItemAck>(db,
+                                                                ec.message());
+          }
+          update_stmt.BindText(1, upsert.item.turn_id);
+          update_stmt.BindText(2, upsert.item.kind);
+          update_stmt.BindText(3, payload_json);
+          update_stmt.BindInt64(4, upsert.item.completed ? 1 : 0);
+          update_stmt.BindInt64(5, upsert.item.truncated ? 1 : 0);
+          update_stmt.BindInt64(6, upsert.outbox_seq);
+          update_stmt.BindInt64(7, now_ms);
+          update_stmt.BindText(8, upsert.session_id);
+          update_stmt.BindText(9, upsert.item.item_id);
+          if (!CheckStep(update_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<protocol::SessionItemAck>(db,
+                                                                ec.message());
+          }
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<protocol::SessionItemAck>(db,
+                                                              ec.message());
+        }
+        protocol::SessionItemAck ack;
+        ack.session_id = upsert.session_id;
+        const std::uint64_t incoming = static_cast<std::uint64_t>(
+            std::max<std::int64_t>(0, upsert.outbox_seq));
+        const std::uint64_t acked =
+            std::max<std::uint64_t>(incoming, existing_outbox);
+        ack.acked_outbox_seq =
+            acked > static_cast<std::uint64_t>(
+                        std::numeric_limits<std::int64_t>::max())
+                ? std::numeric_limits<std::int64_t>::max()
+                : static_cast<std::int64_t>(acked);
+        return common::Result<protocol::SessionItemAck>::Success(
+            std::move(ack));
+      },
+      std::move(complete));
+}
+
+void Store::CompleteManagedTurnAsync(
+    std::string machine_id, protocol::SessionTurnCompleted completed,
+    ResultCompletion<ManagedSessionRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<ManagedSessionRecord>(
+      [machine_id = std::move(machine_id), completed = std::move(completed),
+       now_ms](sqlite3* db) mutable {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<ManagedSessionRecord>::Failure(ec.message());
+        }
+        ManagedSessionRecord session;
+        bool found = false;
+        if (!LoadManagedSessionById(db, completed.session_id, &session,
+                                    &found, &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<ManagedSessionRecord>(
+              db, "session_not_found", "managed session not found");
+        }
+        if (session.machine_id != machine_id) {
+          return RollbackBusinessFailure<ManagedSessionRecord>(
+              db, "invalid_request", "session belongs to another machine");
+        }
+        std::string turn_state;
+        std::string turn_stop_reason;
+        {
+          SqliteStatement turn_stmt = PrepareOn(
+              db,
+              "SELECT state, stop_reason FROM managed_session_turns "
+              "WHERE session_id = ? AND turn_id = ?;",
+              &ec);
+          if (!turn_stmt) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+          turn_stmt.BindText(1, completed.session_id);
+          turn_stmt.BindText(2, completed.turn_id);
+          const int rc = turn_stmt.Step();
+          if (rc == SQLITE_DONE) {
+            return RollbackBusinessFailure<ManagedSessionRecord>(
+                db, "invalid_state", "unknown turn");
+          }
+          if (rc != SQLITE_ROW) {
+            return RollbackDbFailure<ManagedSessionRecord>(
+                db, SqlError(rc).message());
+          }
+          turn_state = turn_stmt.ColumnText(0);
+          turn_stop_reason = turn_stmt.ColumnText(1);
+        }
+        if (turn_state == "completed") {
+          if (turn_stop_reason != completed.stop_reason) {
+            return RollbackBusinessFailure<ManagedSessionRecord>(
+                db, "invalid_state", "turn already completed");
+          }
+          if (!CommitTransaction(db, &ec)) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+          ManagedSessionRecord record;
+          if (!LoadManagedSessionById(db, completed.session_id, &record,
+                                      &found, &ec)) {
+            return common::Result<ManagedSessionRecord>::Failure(ec.message());
+          }
+          if (!found) {
+            return common::Result<ManagedSessionRecord>::Failure(
+                "session_not_found", "session not found");
+          }
+          return common::Result<ManagedSessionRecord>::Success(
+              std::move(record));
+        }
+        if (session.active_turn_id != completed.turn_id) {
+          return RollbackBusinessFailure<ManagedSessionRecord>(
+              db, "invalid_state", "turn is not active");
+        }
+        {
+          SqliteStatement turn_stmt = PrepareOn(
+              db,
+              "UPDATE managed_session_turns SET state = 'completed', "
+              "stop_reason = ?, error_code = ?, error_message = ?, "
+              "completed_at_ms = ? WHERE session_id = ? AND turn_id = ? "
+              "AND state = 'running';",
+              &ec);
+          if (!turn_stmt) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+          turn_stmt.BindText(1, completed.stop_reason);
+          turn_stmt.BindText(2, completed.error_code);
+          turn_stmt.BindText(3, completed.error_message);
+          turn_stmt.BindInt64(4, now_ms);
+          turn_stmt.BindText(5, completed.session_id);
+          turn_stmt.BindText(6, completed.turn_id);
+          if (!CheckStep(turn_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+          if (sqlite3_changes(db) != 1) {
+            return RollbackBusinessFailure<ManagedSessionRecord>(
+                db, "invalid_state", "turn state changed");
+          }
+        }
+        std::string next_state = "idle";
+        std::string next_error_code;
+        std::string next_error_message;
+        if (completed.stop_reason == "runtime_lost") {
+          next_state = "lost";
+          next_error_code = completed.error_code.empty()
+                                 ? "runtime_lost"
+                                 : completed.error_code;
+          next_error_message = completed.error_message.empty()
+                                   ? "runtime lost during turn"
+                                   : completed.error_message;
+        } else if (session.state == "closed") {
+          next_state = "closed";
+        }
+        {
+          SqliteStatement session_stmt = PrepareOn(
+              db,
+              "UPDATE managed_sessions SET state = ?, active_turn_id = '', "
+              "updated_at_ms = ?, error_code = ?, error_message = ? "
+              "WHERE session_id = ?;",
+              &ec);
+          if (!session_stmt) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+          session_stmt.BindText(1, next_state);
+          session_stmt.BindInt64(2, now_ms);
+          session_stmt.BindText(3, next_error_code);
+          session_stmt.BindText(4, next_error_message);
+          session_stmt.BindText(5, completed.session_id);
+          if (!CheckStep(session_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+        }
+        if (!ExpirePendingSessionGatesOnDb(db, completed.session_id, now_ms,
+                                           &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+        }
+        ManagedSessionRecord record;
+        if (!LoadManagedSessionById(db, completed.session_id, &record,
+                                    &found, &ec)) {
+          return common::Result<ManagedSessionRecord>::Failure(ec.message());
+        }
+        if (!found) {
+          return common::Result<ManagedSessionRecord>::Failure(
+              "session_not_found", "session not found");
+        }
+        return common::Result<ManagedSessionRecord>::Success(
+            std::move(record));
+      },
+      std::move(complete));
+}
+
+void Store::MarkManagedSessionLostAsync(
+    std::string machine_id, protocol::SessionLost lost,
+    ResultCompletion<ManagedSessionRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<ManagedSessionRecord>(
+      [machine_id = std::move(machine_id), lost = std::move(lost),
+       now_ms](sqlite3* db) mutable {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<ManagedSessionRecord>::Failure(ec.message());
+        }
+        ManagedSessionRecord session;
+        bool found = false;
+        if (!LoadManagedSessionById(db, lost.session_id, &session, &found,
+                                    &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<ManagedSessionRecord>(
+              db, "session_not_found", "managed session not found");
+        }
+        if (session.machine_id != machine_id) {
+          return RollbackBusinessFailure<ManagedSessionRecord>(
+              db, "invalid_request", "session belongs to another machine");
+        }
+        if (session.state == "lost" || session.state == "closed" ||
+            session.state == "failed") {
+          if (!CommitTransaction(db, &ec)) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+          ManagedSessionRecord record;
+          if (!LoadManagedSessionById(db, lost.session_id, &record, &found,
+                                      &ec)) {
+            return common::Result<ManagedSessionRecord>::Failure(
+                ec.message());
+          }
+          if (!found) {
+            return common::Result<ManagedSessionRecord>::Failure(
+                "session_not_found", "session not found");
+          }
+          return common::Result<ManagedSessionRecord>::Success(
+              std::move(record));
+        }
+        std::string message = lost.message;
+        if (message.empty()) {
+          message = lost.reason.empty() ? "runtime exited" : lost.reason;
+        }
+        if (!CompleteActiveTurnRuntimeLostOnDb(db, session, "runtime_lost",
+                                               message, now_ms, &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+        }
+        ManagedSessionRecord record;
+        if (!LoadManagedSessionById(db, lost.session_id, &record, &found,
+                                    &ec)) {
+          return common::Result<ManagedSessionRecord>::Failure(ec.message());
+        }
+        if (!found) {
+          return common::Result<ManagedSessionRecord>::Failure(
+              "session_not_found", "session not found");
+        }
+        return common::Result<ManagedSessionRecord>::Success(
+            std::move(record));
+      },
+      std::move(complete));
+}
+
+void Store::MarkConnectionManagedSessionsLostAsync(
+    std::string machine_id, std::string connection_id,
+    ResultCompletion<std::vector<std::string>> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<std::vector<std::string>>(
+      [machine_id = std::move(machine_id),
+       connection_id = std::move(connection_id),
+       now_ms](sqlite3* db) mutable {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<std::vector<std::string>>::Failure(
+              ec.message());
+        }
+        std::vector<std::string> session_ids;
+        {
+          SqliteStatement ids_stmt = PrepareOn(
+              db,
+              "SELECT session_id FROM managed_sessions WHERE machine_id = ? "
+              "AND connection_id = ? AND state IN ('provisioning', 'idle', "
+              "'running', 'waiting_gate') ORDER BY session_id;",
+              &ec);
+          if (!ids_stmt) {
+            return RollbackDbFailure<std::vector<std::string>>(
+                db, ec.message());
+          }
+          ids_stmt.BindText(1, machine_id);
+          ids_stmt.BindText(2, connection_id);
+          int rc = SQLITE_OK;
+          while ((rc = ids_stmt.Step()) == SQLITE_ROW) {
+            session_ids.push_back(ids_stmt.ColumnText(0));
+          }
+          if (rc != SQLITE_DONE) {
+            return RollbackDbFailure<std::vector<std::string>>(
+                db, SqlError(rc).message());
+          }
+        }
+        for (const std::string& session_id : session_ids) {
+          ManagedSessionRecord session;
+          bool found = false;
+          if (!LoadManagedSessionById(db, session_id, &session, &found,
+                                      &ec)) {
+            return RollbackDbFailure<std::vector<std::string>>(
+                db, ec.message());
+          }
+          if (!found) {
+            continue;
+          }
+          if (!CompleteActiveTurnRuntimeLostOnDb(
+                  db, session, "runtime_lost", "worker connection closed",
+                  now_ms, &ec)) {
+            return RollbackDbFailure<std::vector<std::string>>(
+                db, ec.message());
+          }
+          if (session.workspace.state == "provisioning") {
+            SqliteStatement ws_stmt = PrepareOn(
+                db,
+                "UPDATE workspaces SET state = 'failed', updated_at_ms = ? "
+                "WHERE id = ? AND state = 'provisioning';",
+                &ec);
+            if (!ws_stmt) {
+              return RollbackDbFailure<std::vector<std::string>>(
+                  db, ec.message());
+            }
+            ws_stmt.BindInt64(1, now_ms);
+            ws_stmt.BindInt64(2, session.workspace_id);
+            if (!CheckStep(ws_stmt.Step(), SQLITE_DONE, &ec)) {
+              return RollbackDbFailure<std::vector<std::string>>(
+                  db, ec.message());
+            }
+          }
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<std::vector<std::string>>(db,
+                                                              ec.message());
+        }
+        return common::Result<std::vector<std::string>>::Success(
+            std::move(session_ids));
+      },
+      std::move(complete));
+}
+
+void Store::CloseManagedSessionAsync(
+    std::string session_id,
+    ResultCompletion<ManagedSessionRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<ManagedSessionRecord>(
+      [session_id = std::move(session_id), now_ms](sqlite3* db) mutable {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<ManagedSessionRecord>::Failure(ec.message());
+        }
+        ManagedSessionRecord session;
+        bool found = false;
+        if (!LoadManagedSessionById(db, session_id, &session, &found, &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<ManagedSessionRecord>(
+              db, "session_not_found", "managed session not found");
+        }
+        if (session.state == "closed") {
+          if (!CommitTransaction(db, &ec)) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+          ManagedSessionRecord record;
+          if (!LoadManagedSessionById(db, session_id, &record, &found, &ec)) {
+            return common::Result<ManagedSessionRecord>::Failure(
+                ec.message());
+          }
+          if (!found) {
+            return common::Result<ManagedSessionRecord>::Failure(
+                "session_not_found", "session not found");
+          }
+          return common::Result<ManagedSessionRecord>::Success(
+              std::move(record));
+        }
+        if (!session.active_turn_id.empty()) {
+          SqliteStatement turn_stmt = PrepareOn(
+              db,
+              "UPDATE managed_session_turns SET state = 'completed', "
+              "stop_reason = 'cancelled', completed_at_ms = ? "
+              "WHERE session_id = ? AND turn_id = ? AND state = 'running';",
+              &ec);
+          if (!turn_stmt) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+          turn_stmt.BindInt64(1, now_ms);
+          turn_stmt.BindText(2, session_id);
+          turn_stmt.BindText(3, session.active_turn_id);
+          if (!CheckStep(turn_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+        }
+        if (!ExpirePendingSessionGatesOnDb(db, session_id, now_ms, &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+        }
+        {
+          SqliteStatement session_stmt = PrepareOn(
+              db,
+              "UPDATE managed_sessions SET state = 'closed', "
+              "active_turn_id = '', closed_at_ms = ?, updated_at_ms = ?, "
+              "error_code = '', error_message = '' WHERE session_id = ?;",
+              &ec);
+          if (!session_stmt) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+          session_stmt.BindInt64(1, now_ms);
+          session_stmt.BindInt64(2, now_ms);
+          session_stmt.BindText(3, session_id);
+          if (!CheckStep(session_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+          }
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+        }
+        ManagedSessionRecord record;
+        if (!LoadManagedSessionById(db, session_id, &record, &found, &ec)) {
+          return common::Result<ManagedSessionRecord>::Failure(ec.message());
+        }
+        if (!found) {
+          return common::Result<ManagedSessionRecord>::Failure(
+              "session_not_found", "session not found");
+        }
+        return common::Result<ManagedSessionRecord>::Success(
+            std::move(record));
+      },
+      std::move(complete));
+}
+
+void Store::ListSessionItemsAsync(
+    std::string session_id, std::int64_t after_seq, int limit,
+    ResultCompletion<SessionItemPage> complete) {
+  SubmitDb<SessionItemPage>(
+      [session_id = std::move(session_id), after_seq,
+       limit](sqlite3* db) mutable {
+        if (after_seq < 0) {
+          return common::Result<SessionItemPage>::Failure(
+              "invalid_request", "after_seq must be >= 0");
+        }
+        const int clamped_limit = std::clamp(limit, 1, 200);
+        ErrorCode ec;
+        {
+          SqliteStatement exists_stmt = PrepareOn(
+              db, "SELECT 1 FROM managed_sessions WHERE session_id = ?;",
+              &ec);
+          if (!exists_stmt) {
+            return common::Result<SessionItemPage>::Failure(ec.message());
+          }
+          exists_stmt.BindText(1, session_id);
+          const int rc = exists_stmt.Step();
+          if (rc == SQLITE_DONE) {
+            return common::Result<SessionItemPage>::Failure(
+                "session_not_found", "managed session not found");
+          }
+          if (rc != SQLITE_ROW) {
+            return common::Result<SessionItemPage>::Failure(
+                SqlError(rc).message());
+          }
+        }
+        SqliteStatement stmt = PrepareOn(
+            db,
+            "SELECT session_id, item_id, item_seq, turn_id, kind, "
+            "payload_json, completed, truncated, outbox_seq, "
+            "created_at_ms, updated_at_ms FROM session_items "
+            "WHERE session_id = ? AND item_seq > ? ORDER BY item_seq ASC "
+            "LIMIT ?;",
+            &ec);
+        if (!stmt) {
+          return common::Result<SessionItemPage>::Failure(ec.message());
+        }
+        stmt.BindText(1, session_id);
+        stmt.BindInt64(2, after_seq);
+        stmt.BindInt64(3, clamped_limit + 1);
+        SessionItemPage page;
+        int rc = SQLITE_OK;
+        while ((rc = stmt.Step()) == SQLITE_ROW) {
+          SessionItemRecord item;
+          item.session_id = stmt.ColumnText(0);
+          item.item_id = stmt.ColumnText(1);
+          item.item_seq = stmt.ColumnInt64(2);
+          item.turn_id = stmt.ColumnText(3);
+          item.kind = stmt.ColumnText(4);
+          item.payload = ParseStoredJson(stmt.ColumnText(5));
+          item.completed = stmt.ColumnInt64(6) != 0;
+          item.truncated = stmt.ColumnInt64(7) != 0;
+          item.outbox_seq = stmt.ColumnInt64(8);
+          item.created_at_ms = stmt.ColumnInt64(9);
+          item.updated_at_ms = stmt.ColumnInt64(10);
+          page.items.push_back(std::move(item));
+        }
+        if (rc != SQLITE_DONE) {
+          return common::Result<SessionItemPage>::Failure(
+              SqlError(rc).message());
+        }
+        if (static_cast<int>(page.items.size()) > clamped_limit) {
+          page.items.pop_back();
+          page.has_more = true;
+        }
+        page.next_cursor =
+            page.items.empty() ? after_seq : page.items.back().item_seq;
+        return common::Result<SessionItemPage>::Success(std::move(page));
+      },
+      std::move(complete));
+}
+void Store::RequestSessionPermissionAsync(
+    std::string machine_id, protocol::PermissionRequest request,
+    ResultCompletion<GatePendingResult> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<GatePendingResult>(
+      [machine_id = std::move(machine_id), request = std::move(request),
+       now_ms](sqlite3* db) mutable {
+        if (request.risk_reason.empty()) {
+          return common::Result<GatePendingResult>::Failure(
+              "invalid_request", "risk_reason must not be empty");
+        }
+        boost::json::object operation;
+        operation["permission_id"] = request.permission_id;
+        operation["tool_call"] = request.tool_call;
+        operation["options"] = request.options;
+        const std::string operation_json =
+            protocol::SerializeJson(operation);
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<GatePendingResult>::Failure(ec.message());
+        }
+        ManagedSessionRecord session;
+        bool found = false;
+        if (!LoadManagedSessionById(db, request.session_id, &session, &found,
+                                    &ec)) {
+          return RollbackDbFailure<GatePendingResult>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<GatePendingResult>(
+              db, "session_not_found", "managed session not found");
+        }
+        if (session.machine_id != machine_id) {
+          return RollbackBusinessFailure<GatePendingResult>(
+              db, "invalid_request", "session belongs to another machine");
+        }
+        if ((session.state != "running" && session.state != "waiting_gate") ||
+            session.active_turn_id.empty()) {
+          return RollbackBusinessFailure<GatePendingResult>(
+              db, "invalid_state", "session has no active turn");
+        }
+        {
+          SqliteStatement insert_stmt = PrepareOn(
+              db,
+              "INSERT INTO gates (task_id, machine_id, session_id, "
+              "operation_json, risk_reason, state, created_at_ms) "
+              "VALUES (0, ?, ?, ?, ?, 'pending', ?);",
+              &ec);
+          if (!insert_stmt) {
+            return RollbackDbFailure<GatePendingResult>(db, ec.message());
+          }
+          insert_stmt.BindText(1, machine_id);
+          insert_stmt.BindText(2, request.session_id);
+          insert_stmt.BindText(3, operation_json);
+          insert_stmt.BindText(4, request.risk_reason);
+          insert_stmt.BindInt64(5, now_ms);
+          if (!CheckStep(insert_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<GatePendingResult>(db, ec.message());
+          }
+        }
+        const std::int64_t gate_id = sqlite3_last_insert_rowid(db);
+        {
+          SqliteStatement session_stmt = PrepareOn(
+              db,
+              "UPDATE managed_sessions SET state = 'waiting_gate', "
+              "updated_at_ms = ? WHERE session_id = ? AND state IN "
+              "('running', 'waiting_gate');",
+              &ec);
+          if (!session_stmt) {
+            return RollbackDbFailure<GatePendingResult>(db, ec.message());
+          }
+          session_stmt.BindInt64(1, now_ms);
+          session_stmt.BindText(2, request.session_id);
+          if (!CheckStep(session_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<GatePendingResult>(db, ec.message());
+          }
+          if (sqlite3_changes(db) != 1) {
+            return RollbackBusinessFailure<GatePendingResult>(
+                db, "invalid_state", "session state changed");
+          }
+        }
+        GatePendingResult result;
+        if (!LoadGateById(db, gate_id, &result.gate, &found, &ec)) {
+          return RollbackDbFailure<GatePendingResult>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackDbFailure<GatePendingResult>(
+              db, "inserted gate not found");
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<GatePendingResult>(db, ec.message());
+        }
+        return common::Result<GatePendingResult>::Success(
+            std::move(result));
       },
       std::move(complete));
 }
@@ -4468,6 +6368,58 @@ void Store::DecideGateAsync(std::int64_t gate_id, bool approve,
           return RollbackBusinessFailure<GateDecisionResult>(
               db, "gate_expired", "gate has expired");
         }
+        if (gate.task_id == 0) {
+          ManagedSessionRecord session;
+          bool found = false;
+          if (!LoadManagedSessionById(db, gate.session_id, &session, &found,
+                                      &ec)) {
+            return RollbackDbFailure<GateDecisionResult>(db, ec.message());
+          }
+          if (!found) {
+            return RollbackBusinessFailure<GateDecisionResult>(
+                db, "session_not_found", "managed session not found");
+          }
+          if (session.machine_id != gate.machine_id) {
+            return RollbackBusinessFailure<GateDecisionResult>(
+                db, "invalid_state", "gate machine mismatch");
+          }
+          const char* gate_state = approve ? "approved" : "denied";
+          SqliteStatement gate_stmt = PrepareOn(
+              db,
+              "UPDATE gates SET state = ?, decided_by = 'operator', "
+              "decided_at_ms = ? WHERE id = ? AND state = 'pending';",
+              &ec);
+          if (!gate_stmt) {
+            return RollbackDbFailure<GateDecisionResult>(db, ec.message());
+          }
+          gate_stmt.BindText(1, gate_state);
+          gate_stmt.BindInt64(2, now_ms);
+          gate_stmt.BindInt64(3, gate_id);
+          if (!CheckStep(gate_stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<GateDecisionResult>(db, ec.message());
+          }
+          if (sqlite3_changes(db) != 1) {
+            return RollbackBusinessFailure<GateDecisionResult>(
+                db, "invalid_state", "gate state changed");
+          }
+          if (!RefreshSessionRunningAfterGateOnDb(db, gate.session_id, now_ms,
+                                                  &ec)) {
+            return RollbackDbFailure<GateDecisionResult>(db, ec.message());
+          }
+          GateDecisionResult result;
+          if (!LoadGateById(db, gate_id, &result.gate, &found, &ec)) {
+            return RollbackDbFailure<GateDecisionResult>(db, ec.message());
+          }
+          if (!found) {
+            return RollbackDbFailure<GateDecisionResult>(
+                db, "decided gate not found");
+          }
+          if (!CommitTransaction(db, &ec)) {
+            return RollbackDbFailure<GateDecisionResult>(db, ec.message());
+          }
+          return common::Result<GateDecisionResult>::Success(
+              std::move(result));
+        }
         TaskRecord task;
         if (!LoadTaskById(db, gate.task_id, &task, &found, &ec)) {
           return RollbackDbFailure<GateDecisionResult>(db, ec.message());
@@ -4615,6 +6567,13 @@ void Store::ExpireLedgerAsync(std::int64_t now_ms,
         }
         for (const GateRecord& gate : expired_gates) {
           result.gates.push_back(gate);
+          if (gate.task_id == 0) {
+            if (!RefreshSessionRunningAfterGateOnDb(db, gate.session_id,
+                                                    now_ms, &ec)) {
+              return RollbackDbFailure<ExpireResult>(db, ec.message());
+            }
+            continue;
+          }
           int changes = 0;
           if (!TransitionTaskState(db, gate.task_id, "waiting_gate", "failed",
                                    now_ms, &changes, &ec)) {

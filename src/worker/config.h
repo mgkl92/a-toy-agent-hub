@@ -60,6 +60,11 @@ inline constexpr char kWorkerUsage[] =
     "(default: agent_worker_worktrees)\n"
     "  --repo NAME=PATH         Local git repository for task repo NAME; "
     "repeatable\n"
+    "  --acp-runtime NAME=CMD    Managed ACP runtime command for runtime "
+    "NAME; repeatable\n"
+    "  --acp-runtime-arg NAME=VALUE\n"
+    "                           Argument appended when launching ACP runtime "
+    "NAME; repeatable\n"
     "  --git-command PATH       Git executable (default: git)\n"
     "  --task-poll-ms N         Idle task poll interval (default: 500)\n"
     "  --lease-ttl-ms N         Lease TTL requested for task scopes "
@@ -89,6 +94,12 @@ struct HubUrl {
   bool secure = false;
 };
 
+struct AcpRuntimeConfig {
+  std::string name;
+  std::string resolved_command;
+  std::vector<std::string> args;
+};
+
 struct WorkerConfig {
   std::string command;
   HubUrl hub_url;
@@ -112,6 +123,7 @@ struct WorkerConfig {
   std::vector<std::string> runtime_args;
   std::string worktree_root = "agent_worker_worktrees";
   std::map<std::string, std::string> repos;
+  std::map<std::string, AcpRuntimeConfig> acp_runtimes;
   std::string git_command = "git";
   std::string push_remote;
   std::string git_ssh_command;

@@ -156,6 +156,160 @@ common::Result<bool> GetBoolField(const boost::json::object& object,
 }
 }  // namespace
 
+namespace {
+
+bool IsValidResourceName(std::string_view value) {
+  if (value.empty() || value.front() == '.') {
+    return false;
+  }
+  for (const char c : value) {
+    const unsigned char byte = static_cast<unsigned char>(c);
+    if (!((byte >= 'a' && byte <= 'z') ||
+          (byte >= 'A' && byte <= 'Z') ||
+          (byte >= '0' && byte <= '9') || c == '.' || c == '_' ||
+          c == '-')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+common::Result<std::map<std::string, std::int64_t>> ParseCursorMap(
+    const boost::json::object& message, std::string_view key) {
+  std::map<std::string, std::int64_t> cursors;
+  const boost::json::value* field = message.if_contains(key);
+  if (field == nullptr) {
+    return common::Result<std::map<std::string, std::int64_t>>::Success(
+        std::move(cursors));
+  }
+  if (!field->is_object()) {
+    return common::Result<std::map<std::string, std::int64_t>>::Failure(
+        std::string(key) + " must be an object");
+  }
+  for (const auto& [session_id, cursor] : field->get_object()) {
+    if (session_id.empty()) {
+      return common::Result<std::map<std::string, std::int64_t>>::Failure(
+          std::string(key) + " session id must not be empty");
+    }
+    if (cursor.is_int64()) {
+      if (cursor.get_int64() < 0) {
+        return common::Result<std::map<std::string, std::int64_t>>::Failure(
+            std::string(key) + " values must be >= 0");
+      }
+      cursors[std::string(session_id)] = cursor.get_int64();
+    } else if (cursor.is_uint64() &&
+               cursor.get_uint64() <=
+                   static_cast<std::uint64_t>(
+                       std::numeric_limits<std::int64_t>::max())) {
+      cursors[std::string(session_id)] =
+          static_cast<std::int64_t>(cursor.get_uint64());
+    } else {
+      return common::Result<std::map<std::string, std::int64_t>>::Failure(
+          std::string(key) + " values must be integers");
+    }
+  }
+  return common::Result<std::map<std::string, std::int64_t>>::Success(
+      std::move(cursors));
+}
+
+common::Result<std::vector<RepositoryDescriptor>> ParseRepositories(
+    const boost::json::object& message) {
+  std::vector<RepositoryDescriptor> repositories;
+  const boost::json::value* field = message.if_contains("repositories");
+  if (field == nullptr) {
+    return common::Result<std::vector<RepositoryDescriptor>>::Success(
+        std::move(repositories));
+  }
+  if (!field->is_array()) {
+    return common::Result<std::vector<RepositoryDescriptor>>::Failure(
+        "repositories must be an array");
+  }
+  for (const boost::json::value& item : field->get_array()) {
+    if (!item.is_object()) {
+      return common::Result<std::vector<RepositoryDescriptor>>::Failure(
+          "repositories entries must be objects");
+    }
+    const boost::json::object& object = item.as_object();
+    auto name = GetStringField(object, "name");
+    if (!name.ok() || !IsValidResourceName(name.value())) {
+      return common::Result<std::vector<RepositoryDescriptor>>::Failure(
+          "repository name is invalid");
+    }
+    auto base_ref = GetOptionalStringField(object, "default_base_ref");
+    if (!base_ref.ok()) {
+      return common::Result<std::vector<RepositoryDescriptor>>::Failure(
+          base_ref.error());
+    }
+    if (base_ref.value().size() > 256) {
+      return common::Result<std::vector<RepositoryDescriptor>>::Failure(
+          "default_base_ref is too long");
+    }
+    RepositoryDescriptor descriptor;
+    descriptor.name = std::move(name).TakeValue();
+    descriptor.default_base_ref = std::move(base_ref).TakeValue();
+    repositories.push_back(std::move(descriptor));
+  }
+  return common::Result<std::vector<RepositoryDescriptor>>::Success(
+      std::move(repositories));
+}
+
+common::Result<std::vector<RuntimeDescriptor>> ParseRuntimes(
+    const boost::json::object& message) {
+  std::vector<RuntimeDescriptor> runtimes;
+  const boost::json::value* field = message.if_contains("runtimes");
+  if (field == nullptr) {
+    return common::Result<std::vector<RuntimeDescriptor>>::Success(
+        std::move(runtimes));
+  }
+  if (!field->is_array()) {
+    return common::Result<std::vector<RuntimeDescriptor>>::Failure(
+        "runtimes must be an array");
+  }
+  for (const boost::json::value& item : field->get_array()) {
+    if (!item.is_object()) {
+      return common::Result<std::vector<RuntimeDescriptor>>::Failure(
+          "runtimes entries must be objects");
+    }
+    const boost::json::object& object = item.as_object();
+    auto name = GetStringField(object, "name");
+    if (!name.ok() || !IsValidResourceName(name.value())) {
+      return common::Result<std::vector<RuntimeDescriptor>>::Failure(
+          "runtime name is invalid");
+    }
+    auto version = GetInt64Field(object, "protocol_version");
+    if (!version.ok() || version.value() < 1 || version.value() > 1000000) {
+      return common::Result<std::vector<RuntimeDescriptor>>::Failure(
+          "runtime protocol_version is invalid");
+    }
+    const boost::json::value* available = object.if_contains("available");
+    if (available == nullptr || !available->is_bool()) {
+      return common::Result<std::vector<RuntimeDescriptor>>::Failure(
+          "runtime available must be a boolean");
+    }
+    auto agent_name = GetOptionalStringField(object, "agent_name");
+    if (!agent_name.ok()) {
+      return common::Result<std::vector<RuntimeDescriptor>>::Failure(
+          agent_name.error());
+    }
+    auto agent_version = GetOptionalStringField(object, "agent_version");
+    if (!agent_version.ok()) {
+      return common::Result<std::vector<RuntimeDescriptor>>::Failure(
+          agent_version.error());
+    }
+    RuntimeDescriptor descriptor;
+    descriptor.name = std::move(name).TakeValue();
+    descriptor.protocol_version = static_cast<int>(version.value());
+    descriptor.available = available->get_bool();
+    descriptor.agent_name = std::move(agent_name).TakeValue();
+    descriptor.agent_version = std::move(agent_version).TakeValue();
+    runtimes.push_back(std::move(descriptor));
+  }
+  return common::Result<std::vector<RuntimeDescriptor>>::Success(
+      std::move(runtimes));
+}
+
+}  // namespace
+
 common::Result<std::int64_t> GetInt64Field(
     const boost::json::object& object, std::string_view key) {
   const boost::json::value* value = object.if_contains(key);
@@ -260,35 +414,26 @@ common::Result<Hello> ParseHello(const boost::json::object& message) {
     return common::Result<Hello>::Failure(capabilities.error());
   }
   parsed.capabilities = std::move(capabilities).TakeValue();
-  if (const boost::json::value* cursors =
-          message.if_contains("resume_cursors")) {
-    if (!cursors->is_object()) {
-      return common::Result<Hello>::Failure(
-          "resume_cursors must be an object");
-    }
-    for (const auto& [session_id, cursor] : cursors->get_object()) {
-      if (session_id.empty()) {
-        return common::Result<Hello>::Failure(
-            "resume_cursors session id must not be empty");
-      }
-      if (cursor.is_int64()) {
-        if (cursor.get_int64() < 0) {
-          return common::Result<Hello>::Failure(
-              "resume_cursors values must be >= 0");
-        }
-        parsed.resume_cursors[std::string(session_id)] = cursor.get_int64();
-      } else if (cursor.is_uint64() &&
-                 cursor.get_uint64() <=
-                     static_cast<std::uint64_t>(
-                         std::numeric_limits<std::int64_t>::max())) {
-        parsed.resume_cursors[std::string(session_id)] =
-            static_cast<std::int64_t>(cursor.get_uint64());
-      } else {
-        return common::Result<Hello>::Failure(
-            "resume_cursors values must be integers");
-      }
-    }
+  auto repositories = ParseRepositories(message);
+  if (!repositories.ok()) {
+    return common::Result<Hello>::Failure(repositories.error());
   }
+  parsed.repositories = std::move(repositories).TakeValue();
+  auto runtimes = ParseRuntimes(message);
+  if (!runtimes.ok()) {
+    return common::Result<Hello>::Failure(runtimes.error());
+  }
+  parsed.runtimes = std::move(runtimes).TakeValue();
+  auto resume_cursors = ParseCursorMap(message, "resume_cursors");
+  if (!resume_cursors.ok()) {
+    return common::Result<Hello>::Failure(resume_cursors.error());
+  }
+  parsed.resume_cursors = std::move(resume_cursors).TakeValue();
+  auto item_cursors = ParseCursorMap(message, "item_cursors");
+  if (!item_cursors.ok()) {
+    return common::Result<Hello>::Failure(item_cursors.error());
+  }
+  parsed.item_cursors = std::move(item_cursors).TakeValue();
   return common::Result<Hello>::Success(std::move(parsed));
 }
 
@@ -727,11 +872,39 @@ std::string BuildHello(const Hello& hello) {
     capabilities.push_back(boost::json::value(std::string_view(capability)));
   }
   object["capabilities"] = std::move(capabilities);
+  boost::json::array repositories;
+  for (const RepositoryDescriptor& repository : hello.repositories) {
+    boost::json::object item;
+    item["name"] = repository.name;
+    item["default_base_ref"] = repository.default_base_ref;
+    repositories.push_back(std::move(item));
+  }
+  object["repositories"] = std::move(repositories);
+  boost::json::array runtimes;
+  for (const RuntimeDescriptor& runtime : hello.runtimes) {
+    boost::json::object item;
+    item["name"] = runtime.name;
+    item["protocol_version"] = runtime.protocol_version;
+    item["available"] = runtime.available;
+    if (!runtime.agent_name.empty()) {
+      item["agent_name"] = runtime.agent_name;
+    }
+    if (!runtime.agent_version.empty()) {
+      item["agent_version"] = runtime.agent_version;
+    }
+    runtimes.push_back(std::move(item));
+  }
+  object["runtimes"] = std::move(runtimes);
   boost::json::object resume_cursors;
   for (const auto& [session_id, cursor] : hello.resume_cursors) {
     resume_cursors[session_id] = cursor;
   }
   object["resume_cursors"] = std::move(resume_cursors);
+  boost::json::object item_cursors;
+  for (const auto& [session_id, cursor] : hello.item_cursors) {
+    item_cursors[session_id] = cursor;
+  }
+  object["item_cursors"] = std::move(item_cursors);
   return SerializeJson(object);
 }
 
@@ -1140,9 +1313,12 @@ common::Result<GateInfo> ParseGateInfo(const boost::json::object& object) {
     return common::Result<GateInfo>::Failure(id.error());
   }
   gate.id = id.value();
-  auto task_id = GetPositiveInt64Field(object, "task_id");
+  auto task_id = GetInt64Field(object, "task_id");
   if (!task_id.ok()) {
     return common::Result<GateInfo>::Failure(task_id.error());
+  }
+  if (task_id.value() < 0) {
+    return common::Result<GateInfo>::Failure("task_id must be >= 0");
   }
   gate.task_id = task_id.value();
   auto machine_id = GetStringField(object, "machine_id");
@@ -1708,6 +1884,689 @@ std::string BuildAgentInbox(const AgentInbox& inbox,
   }
   object["messages"] = std::move(messages);
   SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+boost::json::object SessionItemToJson(const SessionItem& item) {
+  boost::json::object object;
+  object["item_id"] = item.item_id;
+  object["item_seq"] = item.item_seq;
+  if (!item.turn_id.empty()) {
+    object["turn_id"] = item.turn_id;
+  }
+  object["kind"] = item.kind;
+  object["payload"] = item.payload;
+  object["completed"] = item.completed;
+  object["truncated"] = item.truncated;
+  return object;
+}
+
+common::Result<SessionItem> ParseSessionItem(
+    const boost::json::object& object) {
+  SessionItem item;
+  auto item_id = GetStringField(object, "item_id");
+  if (!item_id.ok() || item_id.value().empty() ||
+      item_id.value().size() > 256) {
+    return common::Result<SessionItem>::Failure("item_id is invalid");
+  }
+  item.item_id = std::move(item_id).TakeValue();
+  auto item_seq = GetPositiveInt64Field(object, "item_seq");
+  if (!item_seq.ok()) {
+    return common::Result<SessionItem>::Failure(item_seq.error());
+  }
+  item.item_seq = item_seq.value();
+  auto turn_id = GetOptionalStringField(object, "turn_id");
+  if (!turn_id.ok() || turn_id.value().size() > 128) {
+    return common::Result<SessionItem>::Failure("turn_id is invalid");
+  }
+  item.turn_id = std::move(turn_id).TakeValue();
+  auto kind = GetStringField(object, "kind");
+  if (!kind.ok() || kind.value().empty() || kind.value().size() > 64) {
+    return common::Result<SessionItem>::Failure("item kind is invalid");
+  }
+  item.kind = std::move(kind).TakeValue();
+  auto payload = GetObjectField(object, "payload");
+  if (!payload.ok()) {
+    return common::Result<SessionItem>::Failure(payload.error());
+  }
+  item.payload = std::move(payload).TakeValue();
+  if (SerializeJson(boost::json::value(item.payload)).size() >
+      kMaxSessionItemPayloadBytes) {
+    return common::Result<SessionItem>::Failure(
+        "item payload exceeds maximum size");
+  }
+  auto completed = GetBoolField(object, "completed");
+  if (!completed.ok()) {
+    return common::Result<SessionItem>::Failure(completed.error());
+  }
+  item.completed = completed.value();
+  if (const boost::json::value* truncated = object.if_contains("truncated")) {
+    if (!truncated->is_bool()) {
+      return common::Result<SessionItem>::Failure(
+          "truncated must be a boolean");
+    }
+    item.truncated = truncated->get_bool();
+  }
+  return common::Result<SessionItem>::Success(std::move(item));
+}
+
+std::string BuildManagedSessionCreate(
+    const ManagedSessionCreateRequest& request,
+    std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kManagedSessionCreate;
+  object["session_id"] = request.session_id;
+  object["workspace_id"] = request.workspace_id;
+  object["workspace_kind"] = request.workspace_kind;
+  if (!request.repo.empty()) {
+    object["repo"] = request.repo;
+  }
+  if (!request.base_ref.empty()) {
+    object["base_ref"] = request.base_ref;
+  }
+  object["runtime"] = request.runtime;
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<ManagedSessionCreateRequest> ParseManagedSessionCreate(
+    const boost::json::object& message) {
+  ManagedSessionCreateRequest request;
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok() || !IsValidResourceName(session_id.value())) {
+    return common::Result<ManagedSessionCreateRequest>::Failure(
+        "invalid session_id");
+  }
+  request.session_id = std::move(session_id).TakeValue();
+  auto workspace_id = GetPositiveInt64Field(message, "workspace_id");
+  if (!workspace_id.ok()) {
+    return common::Result<ManagedSessionCreateRequest>::Failure(
+        workspace_id.error());
+  }
+  request.workspace_id = workspace_id.value();
+  auto kind = GetStringField(message, "workspace_kind");
+  if (!kind.ok() || (kind.value() != "git" && kind.value() != "scratch")) {
+    return common::Result<ManagedSessionCreateRequest>::Failure(
+        "workspace_kind must be git or scratch");
+  }
+  request.workspace_kind = std::move(kind).TakeValue();
+  auto repo = GetOptionalStringField(message, "repo");
+  if (!repo.ok()) {
+    return common::Result<ManagedSessionCreateRequest>::Failure(repo.error());
+  }
+  request.repo = std::move(repo).TakeValue();
+  auto base_ref = GetOptionalStringField(message, "base_ref");
+  if (!base_ref.ok()) {
+    return common::Result<ManagedSessionCreateRequest>::Failure(
+        base_ref.error());
+  }
+  request.base_ref = std::move(base_ref).TakeValue();
+  if (request.workspace_kind == "git") {
+    if (!IsValidResourceName(request.repo)) {
+      return common::Result<ManagedSessionCreateRequest>::Failure(
+          "git workspace requires a valid repo");
+    }
+    if (request.base_ref.empty() || request.base_ref.size() > 256) {
+      return common::Result<ManagedSessionCreateRequest>::Failure(
+          "git workspace requires a valid base_ref");
+    }
+  } else if (!request.repo.empty() || !request.base_ref.empty()) {
+    return common::Result<ManagedSessionCreateRequest>::Failure(
+        "scratch workspace must not specify repo or base_ref");
+  }
+  auto runtime = GetStringField(message, "runtime");
+  if (!runtime.ok() || !IsValidResourceName(runtime.value())) {
+    return common::Result<ManagedSessionCreateRequest>::Failure(
+        "invalid runtime");
+  }
+  request.runtime = std::move(runtime).TakeValue();
+  return common::Result<ManagedSessionCreateRequest>::Success(
+      std::move(request));
+}
+
+std::string BuildManagedSessionCreated(
+    const ManagedSessionCreated& result, std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kManagedSessionCreated;
+  object["session_id"] = result.session_id;
+  object["workspace_id"] = result.workspace_id;
+  object["workspace_kind"] = result.workspace_kind;
+  object["repo"] = result.repo;
+  object["base_ref"] = result.base_ref;
+  object["branch"] = result.branch;
+  object["head_commit"] = result.head_commit;
+  object["runtime"] = result.runtime;
+  object["runtime_protocol_version"] = result.runtime_protocol_version;
+  if (!result.agent_name.empty()) {
+    object["agent_name"] = result.agent_name;
+  }
+  if (!result.agent_version.empty()) {
+    object["agent_version"] = result.agent_version;
+  }
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<ManagedSessionCreated> ParseManagedSessionCreated(
+    const boost::json::object& message) {
+  ManagedSessionCreated result;
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok() || !IsValidResourceName(session_id.value())) {
+    return common::Result<ManagedSessionCreated>::Failure(
+        "invalid session_id");
+  }
+  result.session_id = std::move(session_id).TakeValue();
+  auto workspace_id = GetPositiveInt64Field(message, "workspace_id");
+  if (!workspace_id.ok()) {
+    return common::Result<ManagedSessionCreated>::Failure(
+        workspace_id.error());
+  }
+  result.workspace_id = workspace_id.value();
+  auto kind = GetStringField(message, "workspace_kind");
+  if (!kind.ok() || (kind.value() != "git" && kind.value() != "scratch")) {
+    return common::Result<ManagedSessionCreated>::Failure(
+        "workspace_kind must be git or scratch");
+  }
+  result.workspace_kind = std::move(kind).TakeValue();
+  auto repo = GetOptionalStringField(message, "repo");
+  if (!repo.ok()) {
+    return common::Result<ManagedSessionCreated>::Failure(repo.error());
+  }
+  result.repo = std::move(repo).TakeValue();
+  auto base_ref = GetOptionalStringField(message, "base_ref");
+  if (!base_ref.ok()) {
+    return common::Result<ManagedSessionCreated>::Failure(base_ref.error());
+  }
+  result.base_ref = std::move(base_ref).TakeValue();
+  auto branch = GetOptionalStringField(message, "branch");
+  if (!branch.ok()) {
+    return common::Result<ManagedSessionCreated>::Failure(branch.error());
+  }
+  result.branch = std::move(branch).TakeValue();
+  auto head = GetOptionalStringField(message, "head_commit");
+  if (!head.ok()) {
+    return common::Result<ManagedSessionCreated>::Failure(head.error());
+  }
+  result.head_commit = std::move(head).TakeValue();
+  auto runtime = GetStringField(message, "runtime");
+  if (!runtime.ok() || !IsValidResourceName(runtime.value())) {
+    return common::Result<ManagedSessionCreated>::Failure("invalid runtime");
+  }
+  result.runtime = std::move(runtime).TakeValue();
+  auto version = GetInt64Field(message, "runtime_protocol_version");
+  if (!version.ok() || version.value() < 1 || version.value() > 1000000) {
+    return common::Result<ManagedSessionCreated>::Failure(
+        "invalid runtime_protocol_version");
+  }
+  result.runtime_protocol_version = static_cast<int>(version.value());
+  if (result.workspace_kind == "git" &&
+      (result.branch.empty() || result.head_commit.empty())) {
+    return common::Result<ManagedSessionCreated>::Failure(
+        "git workspace result requires branch and head_commit");
+  }
+  auto agent_name = GetOptionalStringField(message, "agent_name");
+  if (!agent_name.ok()) {
+    return common::Result<ManagedSessionCreated>::Failure(agent_name.error());
+  }
+  result.agent_name = std::move(agent_name).TakeValue();
+  auto agent_version = GetOptionalStringField(message, "agent_version");
+  if (!agent_version.ok()) {
+    return common::Result<ManagedSessionCreated>::Failure(
+        agent_version.error());
+  }
+  result.agent_version = std::move(agent_version).TakeValue();
+  return common::Result<ManagedSessionCreated>::Success(std::move(result));
+}
+
+std::string BuildManagedSessionPrompt(
+    const ManagedSessionPromptRequest& request,
+    std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kManagedSessionPrompt;
+  object["session_id"] = request.session_id;
+  object["turn_id"] = request.turn_id;
+  object["prompt"] = request.prompt;
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<ManagedSessionPromptRequest> ParseManagedSessionPrompt(
+    const boost::json::object& message) {
+  ManagedSessionPromptRequest request;
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok() || !IsValidResourceName(session_id.value())) {
+    return common::Result<ManagedSessionPromptRequest>::Failure(
+        "invalid session_id");
+  }
+  request.session_id = std::move(session_id).TakeValue();
+  auto turn_id = GetStringField(message, "turn_id");
+  if (!turn_id.ok() || !IsValidResourceName(turn_id.value())) {
+    return common::Result<ManagedSessionPromptRequest>::Failure(
+        "invalid turn_id");
+  }
+  request.turn_id = std::move(turn_id).TakeValue();
+  auto prompt = GetStringField(message, "prompt");
+  if (!prompt.ok() || prompt.value().empty() ||
+      prompt.value().size() > kMaxPromptBytes) {
+    return common::Result<ManagedSessionPromptRequest>::Failure(
+        "invalid prompt");
+  }
+  request.prompt = std::move(prompt).TakeValue();
+  return common::Result<ManagedSessionPromptRequest>::Success(
+      std::move(request));
+}
+
+std::string BuildManagedSessionPromptAccepted(
+    const ManagedSessionActionAccepted& accepted,
+    std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kManagedSessionPromptAccepted;
+  object["session_id"] = accepted.session_id;
+  object["turn_id"] = accepted.turn_id;
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<ManagedSessionActionAccepted>
+ParseManagedSessionPromptAccepted(const boost::json::object& message) {
+  ManagedSessionActionAccepted accepted;
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok() || !IsValidResourceName(session_id.value())) {
+    return common::Result<ManagedSessionActionAccepted>::Failure(
+        "invalid session_id");
+  }
+  accepted.session_id = std::move(session_id).TakeValue();
+  auto turn_id = GetStringField(message, "turn_id");
+  if (!turn_id.ok() || !IsValidResourceName(turn_id.value())) {
+    return common::Result<ManagedSessionActionAccepted>::Failure(
+        "invalid turn_id");
+  }
+  accepted.turn_id = std::move(turn_id).TakeValue();
+  return common::Result<ManagedSessionActionAccepted>::Success(
+      std::move(accepted));
+}
+
+std::string BuildManagedSessionCancel(
+    const ManagedSessionCancelRequest& request,
+    std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kManagedSessionCancel;
+  object["session_id"] = request.session_id;
+  if (!request.turn_id.empty()) {
+    object["turn_id"] = request.turn_id;
+  }
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<ManagedSessionCancelRequest> ParseManagedSessionCancel(
+    const boost::json::object& message) {
+  ManagedSessionCancelRequest request;
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok() || !IsValidResourceName(session_id.value())) {
+    return common::Result<ManagedSessionCancelRequest>::Failure(
+        "invalid session_id");
+  }
+  request.session_id = std::move(session_id).TakeValue();
+  auto turn_id = GetOptionalStringField(message, "turn_id");
+  if (!turn_id.ok()) {
+    return common::Result<ManagedSessionCancelRequest>::Failure(
+        turn_id.error());
+  }
+  if (!turn_id.value().empty() && !IsValidResourceName(turn_id.value())) {
+    return common::Result<ManagedSessionCancelRequest>::Failure(
+        "invalid turn_id");
+  }
+  request.turn_id = std::move(turn_id).TakeValue();
+  return common::Result<ManagedSessionCancelRequest>::Success(
+      std::move(request));
+}
+
+std::string BuildManagedSessionCancelAccepted(
+    const ManagedSessionActionAccepted& accepted,
+    std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kManagedSessionCancelAccepted;
+  object["session_id"] = accepted.session_id;
+  if (!accepted.turn_id.empty()) {
+    object["turn_id"] = accepted.turn_id;
+  }
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<ManagedSessionActionAccepted>
+ParseManagedSessionCancelAccepted(const boost::json::object& message) {
+  ManagedSessionActionAccepted accepted;
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok() || !IsValidResourceName(session_id.value())) {
+    return common::Result<ManagedSessionActionAccepted>::Failure(
+        "invalid session_id");
+  }
+  accepted.session_id = std::move(session_id).TakeValue();
+  auto turn_id = GetOptionalStringField(message, "turn_id");
+  if (!turn_id.ok()) {
+    return common::Result<ManagedSessionActionAccepted>::Failure(
+        turn_id.error());
+  }
+  accepted.turn_id = std::move(turn_id).TakeValue();
+  return common::Result<ManagedSessionActionAccepted>::Success(
+      std::move(accepted));
+}
+
+std::string BuildManagedSessionClose(
+    const ManagedSessionCloseRequest& request,
+    std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kManagedSessionClose;
+  object["session_id"] = request.session_id;
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<ManagedSessionCloseRequest> ParseManagedSessionClose(
+    const boost::json::object& message) {
+  ManagedSessionCloseRequest request;
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok() || !IsValidResourceName(session_id.value())) {
+    return common::Result<ManagedSessionCloseRequest>::Failure(
+        "invalid session_id");
+  }
+  request.session_id = std::move(session_id).TakeValue();
+  return common::Result<ManagedSessionCloseRequest>::Success(
+      std::move(request));
+}
+
+std::string BuildManagedSessionClosed(
+    const ManagedSessionClosed& closed, std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kManagedSessionClosed;
+  object["session_id"] = closed.session_id;
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<ManagedSessionClosed> ParseManagedSessionClosed(
+    const boost::json::object& message) {
+  ManagedSessionClosed closed;
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok() || !IsValidResourceName(session_id.value())) {
+    return common::Result<ManagedSessionClosed>::Failure(
+        "invalid session_id");
+  }
+  closed.session_id = std::move(session_id).TakeValue();
+  return common::Result<ManagedSessionClosed>::Success(std::move(closed));
+}
+
+std::string BuildSessionItemUpsert(const SessionItemUpsert& upsert) {
+  boost::json::object object;
+  object["type"] = message_type::kSessionItemUpsert;
+  object["session_id"] = upsert.session_id;
+  object["outbox_seq"] = upsert.outbox_seq;
+  object["item"] = SessionItemToJson(upsert.item);
+  return SerializeJson(object);
+}
+
+common::Result<SessionItemUpsert> ParseSessionItemUpsert(
+    const boost::json::object& message) {
+  SessionItemUpsert upsert;
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok() || !IsValidResourceName(session_id.value())) {
+    return common::Result<SessionItemUpsert>::Failure(
+        "invalid session_id");
+  }
+  upsert.session_id = std::move(session_id).TakeValue();
+  auto outbox_seq = GetPositiveInt64Field(message, "outbox_seq");
+  if (!outbox_seq.ok()) {
+    return common::Result<SessionItemUpsert>::Failure(outbox_seq.error());
+  }
+  upsert.outbox_seq = outbox_seq.value();
+  auto item = GetObjectField(message, "item");
+  if (!item.ok()) {
+    return common::Result<SessionItemUpsert>::Failure(item.error());
+  }
+  auto parsed = ParseSessionItem(item.value());
+  if (!parsed.ok()) {
+    return common::Result<SessionItemUpsert>::Failure(parsed.error());
+  }
+  upsert.item = std::move(parsed).TakeValue();
+  return common::Result<SessionItemUpsert>::Success(std::move(upsert));
+}
+
+std::string BuildSessionItemAck(const SessionItemAck& ack,
+                                std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kSessionItemAck;
+  object["session_id"] = ack.session_id;
+  object["acked_outbox_seq"] = ack.acked_outbox_seq;
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<SessionItemAck> ParseSessionItemAck(
+    const boost::json::object& message) {
+  SessionItemAck ack;
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok() || !IsValidResourceName(session_id.value())) {
+    return common::Result<SessionItemAck>::Failure("invalid session_id");
+  }
+  ack.session_id = std::move(session_id).TakeValue();
+  auto acked = GetInt64Field(message, "acked_outbox_seq");
+  if (!acked.ok() || acked.value() < 0) {
+    return common::Result<SessionItemAck>::Failure(
+        "invalid acked_outbox_seq");
+  }
+  ack.acked_outbox_seq = acked.value();
+  return common::Result<SessionItemAck>::Success(std::move(ack));
+}
+
+std::string BuildSessionDelta(const SessionDelta& delta) {
+  boost::json::object object;
+  object["type"] = message_type::kSessionDelta;
+  object["session_id"] = delta.session_id;
+  if (!delta.turn_id.empty()) {
+    object["turn_id"] = delta.turn_id;
+  }
+  object["item_id"] = delta.item_id;
+  object["item_seq"] = delta.item_seq;
+  object["kind"] = delta.kind;
+  object["delta"] = delta.delta;
+  return SerializeJson(object);
+}
+
+common::Result<SessionDelta> ParseSessionDelta(
+    const boost::json::object& message) {
+  SessionDelta delta;
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok() || !IsValidResourceName(session_id.value())) {
+    return common::Result<SessionDelta>::Failure("invalid session_id");
+  }
+  delta.session_id = std::move(session_id).TakeValue();
+  auto turn_id = GetOptionalStringField(message, "turn_id");
+  if (!turn_id.ok()) {
+    return common::Result<SessionDelta>::Failure(turn_id.error());
+  }
+  delta.turn_id = std::move(turn_id).TakeValue();
+  auto item_id = GetStringField(message, "item_id");
+  if (!item_id.ok() || item_id.value().empty()) {
+    return common::Result<SessionDelta>::Failure("invalid item_id");
+  }
+  delta.item_id = std::move(item_id).TakeValue();
+  auto item_seq = GetPositiveInt64Field(message, "item_seq");
+  if (!item_seq.ok()) {
+    return common::Result<SessionDelta>::Failure(item_seq.error());
+  }
+  delta.item_seq = item_seq.value();
+  auto kind = GetStringField(message, "kind");
+  if (!kind.ok() || kind.value().empty()) {
+    return common::Result<SessionDelta>::Failure("invalid kind");
+  }
+  delta.kind = std::move(kind).TakeValue();
+  auto text = GetStringField(message, "delta");
+  if (!text.ok()) {
+    return common::Result<SessionDelta>::Failure(text.error());
+  }
+  delta.delta = std::move(text).TakeValue();
+  return common::Result<SessionDelta>::Success(std::move(delta));
+}
+
+std::string BuildSessionTurnCompleted(
+    const SessionTurnCompleted& completed) {
+  boost::json::object object;
+  object["type"] = message_type::kSessionTurnCompleted;
+  object["session_id"] = completed.session_id;
+  object["turn_id"] = completed.turn_id;
+  object["stop_reason"] = completed.stop_reason;
+  if (!completed.error_code.empty()) {
+    object["error_code"] = completed.error_code;
+  }
+  if (!completed.error_message.empty()) {
+    object["error_message"] = completed.error_message;
+  }
+  return SerializeJson(object);
+}
+
+common::Result<SessionTurnCompleted> ParseSessionTurnCompleted(
+    const boost::json::object& message) {
+  SessionTurnCompleted completed;
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok() || !IsValidResourceName(session_id.value())) {
+    return common::Result<SessionTurnCompleted>::Failure(
+        "invalid session_id");
+  }
+  completed.session_id = std::move(session_id).TakeValue();
+  auto turn_id = GetStringField(message, "turn_id");
+  if (!turn_id.ok() || !IsValidResourceName(turn_id.value())) {
+    return common::Result<SessionTurnCompleted>::Failure("invalid turn_id");
+  }
+  completed.turn_id = std::move(turn_id).TakeValue();
+  auto stop_reason = GetStringField(message, "stop_reason");
+  if (!stop_reason.ok() || stop_reason.value().empty() ||
+      stop_reason.value().size() > 64) {
+    return common::Result<SessionTurnCompleted>::Failure(
+        "invalid stop_reason");
+  }
+  completed.stop_reason = std::move(stop_reason).TakeValue();
+  auto error_code = GetOptionalStringField(message, "error_code");
+  if (!error_code.ok()) {
+    return common::Result<SessionTurnCompleted>::Failure(error_code.error());
+  }
+  completed.error_code = std::move(error_code).TakeValue();
+  auto error_message = GetOptionalStringField(message, "error_message");
+  if (!error_message.ok()) {
+    return common::Result<SessionTurnCompleted>::Failure(
+        error_message.error());
+  }
+  completed.error_message = std::move(error_message).TakeValue();
+  return common::Result<SessionTurnCompleted>::Success(
+      std::move(completed));
+}
+
+std::string BuildSessionLost(const SessionLost& lost) {
+  boost::json::object object;
+  object["type"] = message_type::kSessionLost;
+  object["session_id"] = lost.session_id;
+  object["reason"] = lost.reason;
+  if (!lost.message.empty()) {
+    object["message"] = lost.message;
+  }
+  return SerializeJson(object);
+}
+
+common::Result<SessionLost> ParseSessionLost(
+    const boost::json::object& message) {
+  SessionLost lost;
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok() || !IsValidResourceName(session_id.value())) {
+    return common::Result<SessionLost>::Failure("invalid session_id");
+  }
+  lost.session_id = std::move(session_id).TakeValue();
+  auto reason = GetStringField(message, "reason");
+  if (!reason.ok() || reason.value().empty() || reason.value().size() > 128) {
+    return common::Result<SessionLost>::Failure("invalid reason");
+  }
+  lost.reason = std::move(reason).TakeValue();
+  auto text = GetOptionalStringField(message, "message");
+  if (!text.ok() || text.value().size() > 1024) {
+    return common::Result<SessionLost>::Failure("invalid message");
+  }
+  lost.message = std::move(text).TakeValue();
+  return common::Result<SessionLost>::Success(std::move(lost));
+}
+
+std::string BuildPermissionRequestFrame(
+    const PermissionRequest& request, std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kPermissionRequest;
+  object["session_id"] = request.session_id;
+  object["permission_id"] = request.permission_id;
+  object["tool_call"] = request.tool_call;
+  object["options"] = request.options;
+  object["risk_reason"] = request.risk_reason;
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<PermissionRequest> ParsePermissionRequest(
+    const boost::json::object& message) {
+  PermissionRequest request;
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok() || !IsValidResourceName(session_id.value())) {
+    return common::Result<PermissionRequest>::Failure("invalid session_id");
+  }
+  request.session_id = std::move(session_id).TakeValue();
+  auto permission_id = GetStringField(message, "permission_id");
+  if (!permission_id.ok() || permission_id.value().empty() ||
+      permission_id.value().size() > 128) {
+    return common::Result<PermissionRequest>::Failure(
+        "invalid permission_id");
+  }
+  request.permission_id = std::move(permission_id).TakeValue();
+  auto tool_call = GetObjectField(message, "tool_call");
+  if (!tool_call.ok()) {
+    return common::Result<PermissionRequest>::Failure(tool_call.error());
+  }
+  request.tool_call = std::move(tool_call).TakeValue();
+  const boost::json::value* options = message.if_contains("options");
+  if (options == nullptr || !options->is_array()) {
+    return common::Result<PermissionRequest>::Failure(
+        "options must be an array");
+  }
+  for (const boost::json::value& option : options->get_array()) {
+    if (!option.is_object()) {
+      return common::Result<PermissionRequest>::Failure(
+          "options entries must be objects");
+    }
+    auto option_id = GetStringField(option.as_object(), "optionId");
+    if (!option_id.ok() || option_id.value().empty()) {
+      return common::Result<PermissionRequest>::Failure(
+          "optionId is required for each option");
+    }
+  }
+  request.options = options->get_array();
+  auto risk_reason = GetStringField(message, "risk_reason");
+  if (!risk_reason.ok() || risk_reason.value().empty() ||
+      risk_reason.value().size() > 512) {
+    return common::Result<PermissionRequest>::Failure(
+        "invalid risk_reason");
+  }
+  request.risk_reason = std::move(risk_reason).TakeValue();
+  return common::Result<PermissionRequest>::Success(std::move(request));
+}
+
+std::string BuildManagedSessionNotification(std::string_view session_id) {
+  boost::json::object object;
+  object["type"] = message_type::kManagedSessionNotification;
+  object["session_id"] = session_id;
+  return SerializeJson(object);
+}
+
+std::string BuildSessionItemNotification(std::string_view session_id,
+                                         const SessionItem& item) {
+  boost::json::object object;
+  object["type"] = message_type::kSessionItemNotification;
+  object["session_id"] = session_id;
+  object["item"] = SessionItemToJson(item);
   return SerializeJson(object);
 }
 

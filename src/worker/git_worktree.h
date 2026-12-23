@@ -18,6 +18,7 @@ struct WorktreeRequest {
   std::string worktree_root;
   std::string machine_id;
   std::int64_t task_id = 0;
+  std::string worktree_key;
   std::string branch;
   std::string base_ref;
 };
@@ -26,6 +27,12 @@ struct WorktreeResult {
   bool ok = false;
   std::string path;
   std::string head_commit;
+  std::string error_code;
+  std::string error;
+};
+
+struct RepositoryCheckResult {
+  bool ok = false;
   std::string error;
 };
 
@@ -49,6 +56,10 @@ struct PushResult {
   std::string head_commit;
   std::string error;
 };
+
+boost::asio::awaitable<RepositoryCheckResult> CheckGitRepository(
+    ProcessExecutor* executor, const std::string& git_command,
+    const std::string& repo_path);
 
 // Creates or reuses a git worktree for a task branch under the worker's
 // worktree root. Runs git directly with argv arrays and never a shell string.

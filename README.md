@@ -45,6 +45,21 @@ Implemented and exercised by the black-box test suite:
   Auto-claim candidates must also match a `repo:<repo>` capability token,
   which workers advertise automatically for each configured `--repo
   NAME=PATH`.
+- Managed sessions (M1a backend): protocol version 2 workers advertise
+  repository and ACP runtime descriptors in `hello`; `POST
+  /api/managed-sessions` validates the machine/runtime/repository descriptor
+  and launches an ACP runtime subprocess in a per-session Git worktree
+  (`agent/<machine>-w<workspace_id>`) or explicit scratch directory;
+  `GET /api/managed-sessions` and `GET /api/managed-sessions/{id}` expose
+  metadata and turns, `GET /api/managed-sessions/{id}/items` provides
+  cursor-paginated durable session items, and `POST .../prompt`, `.../cancel`
+  and `.../close` drive the runtime. `session/request_permission` binds to the
+  existing gate ledger with `task_id=0`, including approve/deny/expiry push
+  back to the worker. Worker item upserts use a durable outbox with
+  `session_item_ack` deduplication and replay on reconnect; ephemeral
+  `session_delta` frames, `session_turn_completed` and `session_lost` update
+  hub state. The v2 React WebUI is not built yet; the existing v1 WebUI remains
+  the operator interface.
 - Worker WebSocket `/ws/worker`: bearer-token auth (with persisted revocation),
   `hello` → `welcome`, heartbeat, sequenced `events` batches deduped by the
   per-session `acked_seq` high-water cursor (retries/replays at or below it
@@ -52,8 +67,9 @@ Implemented and exercised by the black-box test suite:
   `(machine_id, session_id, seq)` constraint, `cursor_ack` replies and
   echoed `correlation_id` values.
 - WebUI WebSocket `/ws/ui`: HttpOnly-cookie auth, live `machine`, `event`,
-  `task`, `lease`, `gate`, `checkpoint`, `alert` and `agent_message`
-  notifications, bounded per-client queue that disconnects slow consumers.
+  `task`, `lease`, `gate`, `checkpoint`, `alert`, `agent_message`,
+  `managed_session`, `session_item` and `session_delta` notifications, bounded
+  per-client queue that disconnects slow consumers.
 - WebUI panels surface the coordination workflow: create and cancel tasks,
   inspect and revoke leases, and inspect the exact proposed operation JSON
   before approving or denying a gate. Activity includes a Sessions browser
@@ -72,8 +88,9 @@ Implemented and exercised by the black-box test suite:
   id, branch, message and details JSON); filters persist across snapshot
   refreshes and live `alert` notifications, and the list shows `No alerts match
   the current filters.` when alerts exist but are all filtered out.
-- SQLite (vendored 3.55.0 amalgamation) in WAL mode with the full v1 schema,
-  an FTS5 event index, one database worker thread behind a bounded queue,
+- SQLite (vendored 3.55.0 amalgamation) in WAL mode with the full schema
+  (user_version 8, including workspace, managed-session, turn and session-item
+  tables), an FTS5 event index, one database worker thread behind a bounded queue,
   read-only snapshot connections and transactional startup migrations.
   Snapshot queries run on the database worker thread, never on the
   io_context, and all database handlers complete asynchronously. A steady
@@ -544,6 +561,9 @@ set; local/file remotes push without them. Other options:
 `--worktree-root PATH`, `--git-command PATH`, `--task-poll-ms N`,
 `--task-request-timeout-ms N`, `--protected-branch NAME` (repeatable), and
 `--network-allowlist HOST` (repeatable; exact host or `*.suffix` wildcard).
+Managed ACP sessions are configured with `--acp-runtime NAME=COMMAND` and
+`--acp-runtime-arg NAME=VALUE` (repeatable; commands resolve to an executable
+at startup and are advertised to the hub in `hello`).
 Each configured `--repo` adds a `repo:<name>` token to the worker's hello
 capabilities for auto-claim eligibility. Shell argv operations also require
 the task to declare the matching `shell:*` capability and use an explicit
@@ -782,7 +802,9 @@ forwards arbitrary transcript events.
   execution loop, process executor, git worktree manager and gate policy.
 - `third_party/sqlite/` – vendored SQLite amalgamation (3.55.0).
 - `tests/` – process-level black-box suite: spawns the real hub and worker
-  binaries and drives them through the public HTTP/WS protocol.
+  binaries and drives them through the public HTTP/WS protocol, including the
+  deterministic Node ACP runtime fixture (`tests/fake_acp_agent.mjs`) when
+  Node is available.
 - `cmake/embed_asset.cmake` – build-time generator that embeds WebUI assets.
 - `.scratch/agent-hub/spec.md` – product spec for the project.
 

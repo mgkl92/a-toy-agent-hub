@@ -47,6 +47,7 @@ class WorkerRuntime {
   WorkerConfig config_;
   boost::asio::strand<boost::asio::io_context::executor_type> strand_;
   Spool spool_;
+  Spool item_spool_;
   std::unique_ptr<IngestServer> ingest_;
   std::shared_ptr<boost::asio::ssl::context> tls_context_;
   std::weak_ptr<ConnectionControl> active_connection_;

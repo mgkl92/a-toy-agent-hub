@@ -15,9 +15,12 @@
 
 namespace agent_hub::protocol {
 
-inline constexpr int kProtocolVersion = 1;
+inline constexpr int kProtocolVersion = 2;
+inline constexpr int kAcpProtocolVersion = 1;
 inline constexpr std::size_t kMaxEventsPerBatch = 256;
 inline constexpr std::size_t kMaxAgentMessageBodyBytes = 64 * 1024;
+inline constexpr std::size_t kMaxPromptBytes = 64 * 1024;
+inline constexpr std::size_t kMaxSessionItemPayloadBytes = 256 * 1024;
 inline constexpr std::string_view kCorrelationIdField = "correlation_id";
 inline constexpr std::string_view kExecutionModeLaunch = "launch";
 inline constexpr std::string_view kExecutionModeAttach = "attach";
@@ -44,6 +47,20 @@ inline constexpr std::string_view kCheckpointImported = "checkpoint_imported";
 inline constexpr std::string_view kAgentMessageSend = "agent_message_send";
 inline constexpr std::string_view kAgentInboxFetch = "agent_inbox_fetch";
 inline constexpr std::string_view kAgentMessageConsume = "agent_message_consume";
+inline constexpr std::string_view kManagedSessionCreated =
+    "managed_session_created";
+inline constexpr std::string_view kManagedSessionPromptAccepted =
+    "managed_session_prompt_accepted";
+inline constexpr std::string_view kManagedSessionCancelAccepted =
+    "managed_session_cancel_accepted";
+inline constexpr std::string_view kManagedSessionClosed =
+    "managed_session_closed";
+inline constexpr std::string_view kSessionItemUpsert = "session_item_upsert";
+inline constexpr std::string_view kSessionDelta = "session_delta";
+inline constexpr std::string_view kSessionTurnCompleted =
+    "session_turn_completed";
+inline constexpr std::string_view kSessionLost = "session_lost";
+inline constexpr std::string_view kPermissionRequest = "permission_request";
 
 // Hub -> worker.
 inline constexpr std::string_view kWelcome = "welcome";
@@ -67,6 +84,11 @@ inline constexpr std::string_view kAgentMessageConsumed =
     "agent_message_consumed";
 inline constexpr std::string_view kAgentMessage = "agent_message";
 inline constexpr std::string_view kAgentInbox = "agent_inbox";
+inline constexpr std::string_view kManagedSessionCreate = "managed_session_create";
+inline constexpr std::string_view kManagedSessionPrompt = "managed_session_prompt";
+inline constexpr std::string_view kManagedSessionCancel = "managed_session_cancel";
+inline constexpr std::string_view kManagedSessionClose = "managed_session_close";
+inline constexpr std::string_view kSessionItemAck = "session_item_ack";
 
 // Hub -> WebUI notifications.
 inline constexpr std::string_view kMachine = "machine";
@@ -78,8 +100,24 @@ inline constexpr std::string_view kCheckpoint = "checkpoint";
 inline constexpr std::string_view kAlert = "alert";
 inline constexpr std::string_view kAgentMessageNotification =
     "agent_message";
+inline constexpr std::string_view kManagedSessionNotification =
+    "managed_session";
+inline constexpr std::string_view kSessionItemNotification = "session_item";
 
 }  // namespace message_type
+
+struct RepositoryDescriptor {
+  std::string name;
+  std::string default_base_ref;
+};
+
+struct RuntimeDescriptor {
+  std::string name;
+  int protocol_version = 0;
+  bool available = false;
+  std::string agent_name;
+  std::string agent_version;
+};
 
 struct Hello {
   int protocol_version = 0;
@@ -89,7 +127,10 @@ struct Hello {
   std::string arch;
   std::string worker_version;
   std::vector<std::string> capabilities;
+  std::vector<RepositoryDescriptor> repositories;
+  std::vector<RuntimeDescriptor> runtimes;
   std::map<std::string, std::int64_t> resume_cursors;
+  std::map<std::string, std::int64_t> item_cursors;
 };
 
 struct IncomingEvent {
@@ -277,6 +318,108 @@ struct GateInfo {
   std::int64_t created_at_ms = 0;
 };
 
+struct ManagedSessionCreateRequest {
+  std::string session_id;
+  std::int64_t workspace_id = 0;
+  std::string workspace_kind = "git";
+  std::string repo;
+  std::string base_ref;
+  std::string runtime;
+};
+
+struct ManagedSessionCreated {
+  std::string session_id;
+  std::int64_t workspace_id = 0;
+  std::string workspace_kind = "git";
+  std::string repo;
+  std::string base_ref;
+  std::string branch;
+  std::string head_commit;
+  std::string runtime;
+  int runtime_protocol_version = 0;
+  std::string agent_name;
+  std::string agent_version;
+};
+
+struct ManagedSessionPromptRequest {
+  std::string session_id;
+  std::string turn_id;
+  std::string prompt;
+};
+
+struct ManagedSessionCancelRequest {
+  std::string session_id;
+  std::string turn_id;
+};
+
+struct ManagedSessionCloseRequest {
+  std::string session_id;
+};
+
+struct ManagedSessionActionAccepted {
+  std::string session_id;
+  std::string turn_id;
+};
+
+struct ManagedSessionClosed {
+  std::string session_id;
+};
+
+struct SessionItem {
+  std::string item_id;
+  std::int64_t item_seq = 0;
+  std::string turn_id;
+  std::string kind;
+  boost::json::object payload;
+  bool completed = false;
+  bool truncated = false;
+};
+
+struct SessionItemUpsert {
+  std::string session_id;
+  std::int64_t outbox_seq = 0;
+  SessionItem item;
+};
+
+struct SessionItemAck {
+  std::string session_id;
+  std::int64_t acked_outbox_seq = 0;
+};
+
+struct SessionDelta {
+  std::string session_id;
+  std::string turn_id;
+  std::string item_id;
+  std::int64_t item_seq = 0;
+  std::string kind;
+  std::string delta;
+};
+
+struct SessionTurnCompleted {
+  std::string session_id;
+  std::string turn_id;
+  std::string stop_reason;
+  std::string error_code;
+  std::string error_message;
+};
+
+struct SessionLost {
+  std::string session_id;
+  std::string reason;
+  std::string message;
+};
+
+struct PermissionRequest {
+  std::string session_id;
+  std::string permission_id;
+  boost::json::object tool_call;
+  boost::json::array options;
+  std::string risk_reason;
+};
+
+boost::json::object SessionItemToJson(const SessionItem& item);
+common::Result<SessionItem> ParseSessionItem(const boost::json::object& object);
+
 // JSON text helpers. Parsing never throws; failures are returned as values.
 common::Result<boost::json::value> ParseJson(std::string_view text);
 std::string SerializeJson(const boost::json::value& value);
@@ -354,6 +497,34 @@ common::Result<CheckpointImportResult> ParseCheckpointImported(
 common::Result<AgentMessage> ParseAgentMessageFrame(
     const boost::json::object& message);
 common::Result<AgentInbox> ParseAgentInbox(
+    const boost::json::object& message);
+common::Result<ManagedSessionCreateRequest> ParseManagedSessionCreate(
+    const boost::json::object& message);
+common::Result<ManagedSessionCreated> ParseManagedSessionCreated(
+    const boost::json::object& message);
+common::Result<ManagedSessionPromptRequest> ParseManagedSessionPrompt(
+    const boost::json::object& message);
+common::Result<ManagedSessionActionAccepted>
+ParseManagedSessionPromptAccepted(const boost::json::object& message);
+common::Result<ManagedSessionCancelRequest> ParseManagedSessionCancel(
+    const boost::json::object& message);
+common::Result<ManagedSessionActionAccepted>
+ParseManagedSessionCancelAccepted(const boost::json::object& message);
+common::Result<ManagedSessionCloseRequest> ParseManagedSessionClose(
+    const boost::json::object& message);
+common::Result<ManagedSessionClosed> ParseManagedSessionClosed(
+    const boost::json::object& message);
+common::Result<SessionItemUpsert> ParseSessionItemUpsert(
+    const boost::json::object& message);
+common::Result<SessionItemAck> ParseSessionItemAck(
+    const boost::json::object& message);
+common::Result<SessionDelta> ParseSessionDelta(
+    const boost::json::object& message);
+common::Result<SessionTurnCompleted> ParseSessionTurnCompleted(
+    const boost::json::object& message);
+common::Result<SessionLost> ParseSessionLost(
+    const boost::json::object& message);
+common::Result<PermissionRequest> ParsePermissionRequest(
     const boost::json::object& message);
 
 boost::json::object AgentMessageToJson(const AgentMessage& message);
@@ -436,6 +607,40 @@ std::string BuildAgentMessageConsumed(const boost::json::object& message,
 std::string BuildAgentMessage(const boost::json::object& message);
 std::string BuildAgentInbox(const AgentInbox& inbox,
                             std::string_view correlation_id = {});
+
+// Builds serialized managed-session frames. Command responses echo the
+// correlation id of the request they answer when one was supplied.
+std::string BuildManagedSessionCreate(const ManagedSessionCreateRequest& request,
+                                      std::string_view correlation_id = {});
+std::string BuildManagedSessionCreated(const ManagedSessionCreated& result,
+                                       std::string_view correlation_id = {});
+std::string BuildManagedSessionPrompt(const ManagedSessionPromptRequest& request,
+                                      std::string_view correlation_id = {});
+std::string BuildManagedSessionPromptAccepted(
+    const ManagedSessionActionAccepted& accepted,
+    std::string_view correlation_id = {});
+std::string BuildManagedSessionCancel(const ManagedSessionCancelRequest& request,
+                                      std::string_view correlation_id = {});
+std::string BuildManagedSessionCancelAccepted(
+    const ManagedSessionActionAccepted& accepted,
+    std::string_view correlation_id = {});
+std::string BuildManagedSessionClose(const ManagedSessionCloseRequest& request,
+                                     std::string_view correlation_id = {});
+std::string BuildManagedSessionClosed(const ManagedSessionClosed& closed,
+                                      std::string_view correlation_id = {});
+std::string BuildSessionItemUpsert(const SessionItemUpsert& upsert);
+std::string BuildSessionItemAck(const SessionItemAck& ack,
+                                std::string_view correlation_id = {});
+std::string BuildSessionDelta(const SessionDelta& delta);
+std::string BuildSessionTurnCompleted(const SessionTurnCompleted& completed);
+std::string BuildSessionLost(const SessionLost& lost);
+std::string BuildPermissionRequestFrame(
+    const PermissionRequest& request, std::string_view correlation_id = {});
+
+// Builds serialized hub -> WebUI notifications.
+std::string BuildManagedSessionNotification(std::string_view session_id);
+std::string BuildSessionItemNotification(std::string_view session_id,
+                                         const SessionItem& item);
 
 // Builds serialized hub -> WebUI notification frames.
 std::string BuildMachineNotification(std::string_view machine_id);

@@ -218,6 +218,119 @@ struct ExpireResult {
   std::vector<GateRecord> gates;
 };
 
+struct MachineRecord {
+  std::string machine_id;
+  std::string display_name;
+  std::string os;
+  std::string arch;
+  std::string worker_version;
+  std::vector<std::string> capabilities;
+  std::vector<protocol::RepositoryDescriptor> repositories;
+  std::vector<protocol::RuntimeDescriptor> runtimes;
+  bool revoked = false;
+  std::int64_t first_seen_ms = 0;
+  std::int64_t last_seen_ms = 0;
+};
+
+struct WorkspaceRecord {
+  std::int64_t id = 0;
+  std::string machine_id;
+  std::string kind;
+  std::string repo;
+  std::string base_ref;
+  std::string branch;
+  std::string head_commit;
+  std::string state;
+  std::int64_t created_at_ms = 0;
+  std::int64_t updated_at_ms = 0;
+};
+
+struct ManagedSessionRecord {
+  std::string session_id;
+  std::string machine_id;
+  std::string connection_id;
+  std::int64_t workspace_id = 0;
+  std::string runtime;
+  int runtime_protocol_version = 0;
+  std::string agent_name;
+  std::string agent_version;
+  std::string state;
+  std::string active_turn_id;
+  std::int64_t created_at_ms = 0;
+  std::int64_t updated_at_ms = 0;
+  std::optional<std::int64_t> closed_at_ms;
+  std::string error_code;
+  std::string error_message;
+  std::int64_t last_item_seq = 0;
+  WorkspaceRecord workspace;
+};
+
+struct ManagedSessionTurnRecord {
+  std::string session_id;
+  std::string turn_id;
+  std::int64_t seq = 0;
+  std::string state;
+  std::string stop_reason;
+  std::string error_code;
+  std::string error_message;
+  std::int64_t started_at_ms = 0;
+  std::optional<std::int64_t> completed_at_ms;
+};
+
+struct ManagedSessionDetail {
+  ManagedSessionRecord session;
+  std::vector<ManagedSessionTurnRecord> turns;
+};
+
+struct SessionItemRecord {
+  std::string session_id;
+  std::string item_id;
+  std::int64_t item_seq = 0;
+  std::string turn_id;
+  std::string kind;
+  boost::json::value payload;
+  bool completed = false;
+  bool truncated = false;
+  std::int64_t outbox_seq = 0;
+  std::int64_t created_at_ms = 0;
+  std::int64_t updated_at_ms = 0;
+};
+
+struct SessionItemPage {
+  std::vector<SessionItemRecord> items;
+  std::int64_t next_cursor = 0;
+  bool has_more = false;
+};
+
+struct CreateManagedSessionInput {
+  std::string session_id;
+  std::string machine_id;
+  std::string connection_id;
+  std::string workspace_kind = "git";
+  std::string repo;
+  std::string base_ref;
+  std::string runtime;
+  int runtime_protocol_version = 0;
+};
+
+struct CompleteManagedSessionInput {
+  std::string session_id;
+  std::string workspace_kind = "git";
+  std::string branch;
+  std::string head_commit;
+  int runtime_protocol_version = 0;
+  std::string agent_name;
+  std::string agent_version;
+};
+
+boost::json::object WorkspaceToJson(const WorkspaceRecord& workspace);
+boost::json::object ManagedSessionToJson(const ManagedSessionRecord& session);
+boost::json::object ManagedSessionTurnToJson(
+    const ManagedSessionTurnRecord& turn);
+boost::json::object ManagedSessionDetailToJson(
+    const ManagedSessionDetail& detail);
+boost::json::object SessionItemRecordToJson(const SessionItemRecord& item);
+
 // Filters for the read-only event mirror snapshot.
 struct EventQuery {
   int limit = 200;
@@ -323,6 +436,9 @@ class Store {
       std::string machine_id, ResultCompletion<LeaseReleaseResult> complete);
   void RequestGateAsync(std::string machine_id, protocol::GateRequest request,
                         ResultCompletion<GatePendingResult> complete);
+  void RequestSessionPermissionAsync(std::string machine_id,
+                                      protocol::PermissionRequest request,
+                                      ResultCompletion<GatePendingResult> complete);
   void DecideGateAsync(std::int64_t gate_id, bool approve,
                        ResultCompletion<GateDecisionResult> complete);
   void ExpireLedgerAsync(std::int64_t now_ms,
@@ -394,6 +510,45 @@ class Store {
   void SnapshotCheckpointsAsync(SnapshotCompletion complete);
   void SnapshotAlertsAsync(int limit, SnapshotCompletion complete);
   void SnapshotAgentMessagesAsync(SnapshotCompletion complete);
+  void GetMachineAsync(std::string machine_id,
+                       ResultCompletion<MachineRecord> complete);
+  void SnapshotManagedSessionsAsync(SnapshotCompletion complete);
+  void GetManagedSessionAsync(std::string session_id,
+                              ResultCompletion<ManagedSessionDetail> complete);
+  void CreateManagedSessionProvisioningAsync(
+      CreateManagedSessionInput input,
+      ResultCompletion<ManagedSessionRecord> complete);
+  void CompleteManagedSessionProvisioningAsync(
+      CompleteManagedSessionInput input,
+      ResultCompletion<ManagedSessionRecord> complete);
+  void FailManagedSessionProvisioningAsync(
+      std::string session_id, std::string error_code,
+      std::string error_message, ResultCompletion<ManagedSessionRecord> complete);
+  void StartManagedTurnAsync(
+      std::string session_id, ResultCompletion<ManagedSessionTurnRecord> complete);
+  void AbortManagedTurnStartAsync(std::string session_id,
+                                  std::string turn_id,
+                                  std::string error_code,
+                                  std::string error_message,
+                                  ResultCompletion<ManagedSessionRecord> complete);
+  void UpsertSessionItemAsync(
+      std::string machine_id, protocol::SessionItemUpsert upsert,
+      ResultCompletion<protocol::SessionItemAck> complete);
+  void CompleteManagedTurnAsync(
+      std::string machine_id, protocol::SessionTurnCompleted completed,
+      ResultCompletion<ManagedSessionRecord> complete);
+  void MarkManagedSessionLostAsync(
+      std::string machine_id, protocol::SessionLost lost,
+      ResultCompletion<ManagedSessionRecord> complete);
+  void MarkConnectionManagedSessionsLostAsync(
+      std::string machine_id, std::string connection_id,
+      ResultCompletion<std::vector<std::string>> complete);
+  void CloseManagedSessionAsync(
+      std::string session_id,
+      ResultCompletion<ManagedSessionRecord> complete);
+  void ListSessionItemsAsync(
+      std::string session_id, std::int64_t after_seq, int limit,
+      ResultCompletion<SessionItemPage> complete);
 
   // Re-evaluates clock-driven alerts, resolves cleared alerts and returns
   // alerts created/updated/resolved since the previous sweep (for UI delta
@@ -431,6 +586,7 @@ class Store {
   bool Enqueue(DbOp op);
   void DbWorkerLoop();
   bool Migrate(std::string* error);
+  bool RecoverManagedSessionsOnStartup(std::string* error);
 
   boost::asio::io_context* io_;
   std::string db_path_;

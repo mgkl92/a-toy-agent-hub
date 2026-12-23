@@ -2,10 +2,13 @@
 
 #include <charconv>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <boost/asio/ip/address.hpp>
 #include <boost/system/error_code.hpp>
@@ -131,6 +134,120 @@ bool ParseLoopbackAddress(std::string_view text, std::string* error) {
   return true;
 }
 
+bool IsBatchFile(const std::filesystem::path& path) {
+  std::string extension = path.extension().string();
+  for (char& c : extension) {
+    if (c >= 'A' && c <= 'Z') {
+      c = static_cast<char>(c - 'A' + 'a');
+    }
+  }
+  return extension == ".bat" || extension == ".cmd";
+}
+
+bool TryRegularFile(const std::filesystem::path& path, bool* batch_found) {
+  std::error_code ec;
+  const bool regular = std::filesystem::is_regular_file(path, ec);
+  if (ec || !regular) {
+    return false;
+  }
+  if (IsBatchFile(path)) {
+    *batch_found = true;
+    return false;
+  }
+  return true;
+}
+
+bool ResolveRuntimeCommand(std::string_view command, std::string* resolved,
+                           std::string* error) {
+  const std::filesystem::path configured{std::string(command)};
+  bool batch_found = false;
+  const bool has_directory =
+      command.find('/') != std::string_view::npos ||
+      command.find('\\') != std::string_view::npos ||
+      configured.has_root_name();
+  if (has_directory) {
+    std::error_code ec;
+    std::filesystem::path candidate = configured;
+    if (candidate.is_relative()) {
+      candidate = std::filesystem::absolute(candidate, ec);
+      if (ec) {
+        *error = "unable to resolve --acp-runtime command: " +
+                 std::string(command);
+        return false;
+      }
+    }
+    if (TryRegularFile(candidate, &batch_found)) {
+      *resolved = candidate.string();
+      return true;
+    }
+    if (!candidate.has_extension()) {
+      std::filesystem::path with_exe = candidate;
+      with_exe += ".exe";
+      if (TryRegularFile(with_exe, &batch_found)) {
+        *resolved = with_exe.string();
+        return true;
+      }
+    }
+    if (batch_found) {
+      *error = "batch runtime commands are not supported; configure an "
+               "executable and script argument";
+      return false;
+    }
+    *error = "--acp-runtime command not found: " + std::string(command);
+    return false;
+  }
+
+  const char* path_env = std::getenv("PATH");
+  const std::string_view search_path = path_env == nullptr ? "" : path_env;
+#ifdef _WIN32
+  constexpr char kPathSeparator = ';';
+#else
+  constexpr char kPathSeparator = ':';
+#endif
+  std::size_t start = 0;
+  while (start <= search_path.size()) {
+    const std::size_t end = search_path.find(kPathSeparator, start);
+    const std::string_view entry = end == std::string_view::npos
+                                       ? search_path.substr(start)
+                                       : search_path.substr(start, end - start);
+    if (!entry.empty()) {
+      const std::filesystem::path dir{std::string(entry)};
+      if (TryRegularFile(dir / configured, &batch_found)) {
+        *resolved = (dir / configured).string();
+        return true;
+      }
+#ifdef _WIN32
+      if (configured.extension().empty()) {
+        for (const char* extension : {".exe", ".com"}) {
+          if (TryRegularFile(dir / (std::string(command) + extension),
+                             &batch_found)) {
+            *resolved = (dir / (std::string(command) + extension)).string();
+            return true;
+          }
+        }
+        if (batch_found) {
+          *error = "batch runtime commands are not supported; configure an "
+                   "executable and script argument";
+          return false;
+        }
+      }
+#endif
+    }
+    if (end == std::string_view::npos) {
+      break;
+    }
+    start = end + 1;
+  }
+  if (batch_found) {
+    *error = "batch runtime commands are not supported; configure an "
+             "executable and script argument";
+    return false;
+  }
+  *error = "--acp-runtime command not found on PATH: " +
+           std::string(command);
+  return false;
+}
+
 bool ParseHubUrl(std::string_view url, HubUrl* out, std::string* error) {
   bool secure = false;
   std::string_view rest;
@@ -239,6 +356,7 @@ bool ParseWorkerArgs(int argc, char** argv, WorkerConfig* config, bool* help,
   bool has_token = false;
   bool has_ca_bundle = false;
   std::string ingest_token;
+  std::map<std::string, std::vector<std::string>> pending_runtime_args;
   for (int i = 2; i < argc; ++i) {
     const std::string_view argument = argv[i];
     if (argument == "--help" || argument == "-h") {
@@ -351,8 +469,56 @@ bool ParseWorkerArgs(int argc, char** argv, WorkerConfig* config, bool* help,
         *error = "--repo expects NAME=PATH";
         return false;
       }
-      config->repos[std::string(value.substr(0, equals))] =
-          std::string(value.substr(equals + 1));
+      const std::string_view name = value.substr(0, equals);
+      if (!common::IsValidMachineId(name)) {
+        *error = "--repo name must match [A-Za-z0-9._-]+ and not start "
+                 "with '.'";
+        return false;
+      }
+      if (config->repos.contains(std::string(name))) {
+        *error = "duplicate --repo name: " + std::string(name);
+        return false;
+      }
+      config->repos[std::string(name)] = std::string(value.substr(equals + 1));
+    } else if (argument == "--acp-runtime") {
+      const std::size_t equals = value.find('=');
+      if (equals == std::string_view::npos || equals == 0 ||
+          equals + 1 >= value.size()) {
+        *error = "--acp-runtime expects NAME=COMMAND";
+        return false;
+      }
+      const std::string_view name = value.substr(0, equals);
+      if (!common::IsValidMachineId(name)) {
+        *error = "--acp-runtime name must match [A-Za-z0-9._-]+ and not "
+                 "start with '.'";
+        return false;
+      }
+      const std::string runtime_name(name);
+      if (config->acp_runtimes.contains(runtime_name)) {
+        *error = "duplicate --acp-runtime name: " + runtime_name;
+        return false;
+      }
+      AcpRuntimeConfig runtime;
+      runtime.name = runtime_name;
+      if (!ResolveRuntimeCommand(value.substr(equals + 1),
+                                 &runtime.resolved_command, error)) {
+        return false;
+      }
+      config->acp_runtimes[runtime_name] = std::move(runtime);
+    } else if (argument == "--acp-runtime-arg") {
+      const std::size_t equals = value.find('=');
+      if (equals == std::string_view::npos || equals == 0) {
+        *error = "--acp-runtime-arg expects NAME=VALUE";
+        return false;
+      }
+      const std::string_view name = value.substr(0, equals);
+      if (!common::IsValidMachineId(name)) {
+        *error = "--acp-runtime-arg name must match [A-Za-z0-9._-]+ and "
+                 "not start with '.'";
+        return false;
+      }
+      pending_runtime_args[std::string(name)].emplace_back(
+          value.substr(equals + 1));
     } else if (argument == "--git-command") {
       if (value.empty()) {
         *error = "--git-command must not be empty";
@@ -456,6 +622,14 @@ bool ParseWorkerArgs(int argc, char** argv, WorkerConfig* config, bool* help,
   if (!config->runtime_args.empty() && config->runtime_command.empty()) {
     *error = "--runtime-arg requires --runtime-command";
     return false;
+  }
+  for (auto& [name, args] : pending_runtime_args) {
+    auto runtime = config->acp_runtimes.find(name);
+    if (runtime == config->acp_runtimes.end()) {
+      *error = "--acp-runtime-arg references unknown runtime: " + name;
+      return false;
+    }
+    runtime->second.args = std::move(args);
   }
   if (config->git_ssh_command.empty() != config->git_ssh_key.empty()) {
     *error = "--git-ssh-command and --git-ssh-key must be provided together";

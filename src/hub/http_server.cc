@@ -176,6 +176,22 @@ bool IsNotFoundMutationCode(std::string_view code) {
          code == "gate_not_found" || code == "checkpoint_not_found";
 }
 
+bool IsValidResourceName(std::string_view value) {
+  if (value.empty() || value.front() == '.') {
+    return false;
+  }
+  for (const char c : value) {
+    const unsigned char byte = static_cast<unsigned char>(c);
+    if (!((byte >= 'a' && byte <= 'z') ||
+          (byte >= 'A' && byte <= 'Z') ||
+          (byte >= '0' && byte <= '9') || c == '.' || c == '_' ||
+          c == '-')) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool ParsePositiveId(std::string_view text, std::int64_t* id) {
   if (text.empty()) {
     return false;
@@ -238,6 +254,38 @@ http::response<http::string_body> MakeCheckpointFailureResponse(
                              "invalid_worker_response", message, request);
   }
   if (code == "session_unavailable" || code == "worker_offline") {
+    return MakeErrorResponse(http::status::conflict, code, message, request);
+  }
+  if (code == "worker_timeout") {
+    return MakeErrorResponse(http::status::gateway_timeout, code, message,
+                             request);
+  }
+  if (code == "worker_busy") {
+    return MakeErrorResponse(http::status::service_unavailable, code, message,
+                             request);
+  }
+  if (code == "invalid_worker_response") {
+    return MakeErrorResponse(http::status::bad_gateway, code, message,
+                             request);
+  }
+  return MakeErrorResponse(http::status::bad_request, code, message, request);
+}
+
+http::response<http::string_body> MakeManagedSessionFailureResponse(
+    std::string_view code, std::string_view message,
+    const http::request<http::string_body>& request,
+    std::string_view log_context) {
+  if (code.empty() || code == "store_error") {
+    LOG(ERROR) << log_context << ": " << message;
+    return MakeErrorResponse(http::status::internal_server_error,
+                             "store_error", log_context, request);
+  }
+  if (code == "session_not_found" || code == "machine_not_found") {
+    return MakeErrorResponse(http::status::not_found, code, message, request);
+  }
+  if (code == "invalid_state" || code == "session_busy" ||
+      code == "machine_offline" || code == "worker_offline" ||
+      code == "session_lost") {
     return MakeErrorResponse(http::status::conflict, code, message, request);
   }
   if (code == "worker_timeout") {
@@ -365,6 +413,7 @@ struct QueryParams {
   std::string machine_id;
   std::string session_id;
   std::int64_t task_id = 0;
+  std::int64_t after_seq = 0;
   std::string q;
 };
 
@@ -405,6 +454,18 @@ common::Result<QueryParams> ParseQueryParams(std::string_view query) {
         return common::Result<QueryParams>::Failure("invalid task_id");
       }
       params.task_id = parsed;
+    } else if (key == "after_seq") {
+      if (value.empty()) {
+        return common::Result<QueryParams>::Failure("invalid after_seq");
+      }
+      std::int64_t parsed = 0;
+      const auto [ptr, ec] =
+          std::from_chars(value.data(), value.data() + value.size(), parsed);
+      if (ec != std::errc() || ptr != value.data() + value.size() ||
+          parsed < 0) {
+        return common::Result<QueryParams>::Failure("invalid after_seq");
+      }
+      params.after_seq = parsed;
     } else if (key == "machine_id") {
       params.machine_id = value;
     } else if (key == "session_id") {
@@ -520,6 +581,19 @@ class Broadcaster {
 
   void NotifyAgentMessage(std::int64_t message_id) {
     Broadcast(protocol::BuildAgentMessageNotification(message_id));
+  }
+
+  void NotifyManagedSession(std::string_view session_id) {
+    Broadcast(protocol::BuildManagedSessionNotification(session_id));
+  }
+
+  void NotifySessionItem(const std::string& session_id,
+                         const protocol::SessionItem& item) {
+    Broadcast(protocol::BuildSessionItemNotification(session_id, item));
+  }
+
+  void NotifySessionDelta(const protocol::SessionDelta& delta) {
+    Broadcast(protocol::BuildSessionDelta(delta));
   }
 
  private:
@@ -701,6 +775,7 @@ struct WorkerConnection : public WsConnectionBase {
   Store* store;
   std::shared_ptr<Broadcaster> broadcaster;
   std::string machine_id;
+  std::string connection_id;
   common::Sha256Digest token_hash;
   bool registered = false;
   std::atomic<bool> ready_for_pushes{false};
@@ -711,6 +786,7 @@ struct WorkerConnection : public WsConnectionBase {
   WorkerConnection(
       std::shared_ptr<WsStream> ws_in, Executor ex, Store* store_in,
       std::shared_ptr<Broadcaster> broadcaster_in, std::string machine_id_in,
+      std::string connection_id_in,
       common::Sha256Digest token_hash_in,
       std::function<void(const std::string&, const std::string&)>
           push_to_machine_in = {})
@@ -718,6 +794,7 @@ struct WorkerConnection : public WsConnectionBase {
         store(store_in),
         broadcaster(std::move(broadcaster_in)),
         machine_id(std::move(machine_id_in)),
+        connection_id(std::move(connection_id_in)),
         token_hash(std::move(token_hash_in)),
         push_to_machine(std::move(push_to_machine_in)) {}
 
@@ -793,13 +870,17 @@ struct WorkerConnection : public WsConnectionBase {
     const std::string_view type = type_result.value();
     const std::string& correlation_id = correlation_result.value();
     if (type == protocol::message_type::kCheckpointExported ||
-        type == protocol::message_type::kCheckpointImported) {
+        type == protocol::message_type::kCheckpointImported ||
+        type == protocol::message_type::kManagedSessionCreated ||
+        type == protocol::message_type::kManagedSessionPromptAccepted ||
+        type == protocol::message_type::kManagedSessionCancelAccepted ||
+        type == protocol::message_type::kManagedSessionClosed) {
       if (!RequireRegistered(type, correlation_id)) {
         return;
       }
       if (correlation_id.empty()) {
         SendError("invalid_response",
-                  "worker checkpoint response requires correlation_id");
+                  "worker response requires correlation_id");
         return;
       }
       auto pending = pending_requests.find(correlation_id);
@@ -835,6 +916,16 @@ struct WorkerConnection : public WsConnectionBase {
       HandleLeaseRelease(object, correlation_id);
     } else if (type == protocol::message_type::kGateRequest) {
       HandleGateRequest(object, correlation_id);
+    } else if (type == protocol::message_type::kSessionItemUpsert) {
+      HandleSessionItemUpsert(object, correlation_id);
+    } else if (type == protocol::message_type::kSessionDelta) {
+      HandleSessionDelta(object, correlation_id);
+    } else if (type == protocol::message_type::kSessionTurnCompleted) {
+      HandleSessionTurnCompleted(object, correlation_id);
+    } else if (type == protocol::message_type::kSessionLost) {
+      HandleSessionLost(object, correlation_id);
+    } else if (type == protocol::message_type::kPermissionRequest) {
+      HandlePermissionRequest(object, correlation_id);
     } else if (type == protocol::message_type::kAttachSession) {
       HandleAttachSession(object, correlation_id);
     } else if (type == protocol::message_type::kAgentMessageSend) {
@@ -1357,6 +1448,180 @@ struct WorkerConnection : public WsConnectionBase {
         });
   }
 
+  void HandleSessionItemUpsert(const json::object& object,
+                               std::string_view correlation_id) {
+    if (!RequireRegistered(protocol::message_type::kSessionItemUpsert,
+                           correlation_id)) {
+      return;
+    }
+    auto parsed = protocol::ParseSessionItemUpsert(object);
+    if (!parsed.ok()) {
+      SendError("invalid_session_item", parsed.error(), correlation_id);
+      return;
+    }
+    auto upsert =
+        std::make_shared<protocol::SessionItemUpsert>(std::move(parsed).TakeValue());
+    auto self = std::static_pointer_cast<WorkerConnection>(shared_from_this());
+    std::string correlation(correlation_id);
+    store->UpsertSessionItemAsync(
+        machine_id, *upsert,
+        [self, upsert, correlation = std::move(correlation)](
+            common::Result<protocol::SessionItemAck> result) {
+          asio::post(
+              self->executor,
+              [self, upsert = std::move(upsert), result = std::move(result),
+               correlation = std::move(correlation)]() {
+                if (!result.ok()) {
+                  self->HandleStoreError(
+                      result, "failed to upsert session item", correlation);
+                  return;
+                }
+                self->PushFrame(protocol::BuildSessionItemAck(
+                    result.value(), correlation));
+                if (self->broadcaster != nullptr) {
+                  self->broadcaster->NotifySessionItem(upsert->session_id,
+                                                       upsert->item);
+                }
+              });
+        });
+  }
+
+  void HandleSessionDelta(const json::object& object,
+                          std::string_view correlation_id) {
+    if (!RequireRegistered(protocol::message_type::kSessionDelta,
+                           correlation_id)) {
+      return;
+    }
+    auto parsed = protocol::ParseSessionDelta(object);
+    if (!parsed.ok()) {
+      SendError("invalid_session_delta", parsed.error(), correlation_id);
+      return;
+    }
+    if (broadcaster != nullptr) {
+      broadcaster->NotifySessionDelta(parsed.value());
+    }
+  }
+
+  void HandleSessionTurnCompleted(const json::object& object,
+                                  std::string_view correlation_id) {
+    if (!RequireRegistered(protocol::message_type::kSessionTurnCompleted,
+                           correlation_id)) {
+      return;
+    }
+    auto parsed = protocol::ParseSessionTurnCompleted(object);
+    if (!parsed.ok()) {
+      SendError("invalid_turn_completed", parsed.error(), correlation_id);
+      return;
+    }
+    auto completed =
+        std::make_shared<protocol::SessionTurnCompleted>(
+            std::move(parsed).TakeValue());
+    auto self = std::static_pointer_cast<WorkerConnection>(shared_from_this());
+    store->CompleteManagedTurnAsync(
+        machine_id, *completed,
+        [self, completed](common::Result<ManagedSessionRecord> result) {
+          asio::post(
+              self->executor,
+              [self, completed = std::move(completed),
+               result = std::move(result)]() {
+                if (!result.ok()) {
+                  LOG(WARNING)
+                      << "failed to complete managed turn: session_id="
+                      << completed->session_id
+                      << " turn_id=" << completed->turn_id
+                      << " error_code=" << result.error_code()
+                      << " error=" << result.error();
+                  return;
+                }
+                if (self->broadcaster != nullptr) {
+                  self->broadcaster->NotifyManagedSession(
+                      completed->session_id);
+                }
+              });
+        });
+  }
+
+  void HandleSessionLost(const json::object& object,
+                         std::string_view correlation_id) {
+    if (!RequireRegistered(protocol::message_type::kSessionLost,
+                           correlation_id)) {
+      return;
+    }
+    auto parsed = protocol::ParseSessionLost(object);
+    if (!parsed.ok()) {
+      SendError("invalid_session_lost", parsed.error(), correlation_id);
+      return;
+    }
+    auto lost = std::make_shared<protocol::SessionLost>(
+        std::move(parsed).TakeValue());
+    auto self = std::static_pointer_cast<WorkerConnection>(shared_from_this());
+    store->MarkManagedSessionLostAsync(
+        machine_id, *lost,
+        [self, lost](common::Result<ManagedSessionRecord> result) {
+          asio::post(self->executor,
+                     [self, lost = std::move(lost),
+                      result = std::move(result)]() {
+                       if (!result.ok()) {
+                         LOG(WARNING)
+                             << "failed to mark managed session lost: "
+                             << "session_id=" << lost->session_id
+                             << " error_code=" << result.error_code()
+                             << " error=" << result.error();
+                         return;
+                       }
+                       if (self->broadcaster != nullptr) {
+                         self->broadcaster->NotifyManagedSession(
+                             lost->session_id);
+                       }
+                     });
+        });
+  }
+
+  void HandlePermissionRequest(const json::object& object,
+                               std::string_view correlation_id) {
+    if (!RequireRegistered(protocol::message_type::kPermissionRequest,
+                           correlation_id)) {
+      return;
+    }
+    auto parsed = protocol::ParsePermissionRequest(object);
+    if (!parsed.ok()) {
+      SendError("invalid_permission_request", parsed.error(),
+                correlation_id);
+      return;
+    }
+    auto request = std::make_shared<protocol::PermissionRequest>(
+        std::move(parsed).TakeValue());
+    auto self = std::static_pointer_cast<WorkerConnection>(shared_from_this());
+    std::string correlation(correlation_id);
+    store->RequestSessionPermissionAsync(
+        machine_id, *request,
+        [self, request, correlation = std::move(correlation)](
+            common::Result<GatePendingResult> result) {
+          asio::post(
+              self->executor,
+              [self, request = std::move(request), result = std::move(result),
+               correlation = std::move(correlation)]() {
+                if (!result.ok()) {
+                  self->HandleStoreError(
+                      result, "failed to request permission gate",
+                      correlation);
+                  return;
+                }
+                const GatePendingResult& pending = result.value();
+                self->PushFrame(protocol::BuildGatePending(
+                    GateToJson(pending.gate), correlation));
+                if (self->broadcaster != nullptr) {
+                  self->broadcaster->NotifyGate(pending.gate.id);
+                  self->broadcaster->NotifyManagedSession(
+                      request->session_id);
+                }
+                LOG(INFO) << "permission gate requested: gate_id="
+                          << pending.gate.id
+                          << " session_id=" << request->session_id;
+              });
+        });
+  }
+
   void HandleWorkerError(const json::object& object,
                          std::string_view correlation_id) {
     auto error = protocol::ParseError(object);
@@ -1369,6 +1634,18 @@ struct WorkerConnection : public WsConnectionBase {
                  << " message=" << error.value().message;
     if (!registered) {
       RequestCloseAfterFlush();
+      return;
+    }
+    if (!correlation_id.empty()) {
+      auto pending = pending_requests.find(std::string(correlation_id));
+      if (pending != pending_requests.end()) {
+        auto complete = std::move(pending->second);
+        pending_requests.erase(pending);
+        if (complete) {
+          complete(common::Result<boost::json::object>::Failure(
+              error.value().code, error.value().message));
+        }
+      }
     }
   }
 
@@ -1595,6 +1872,12 @@ void StartSnapshotMachines(Store* store, std::int64_t now_ms,
   store->SnapshotMachinesAsync(now_ms, std::move(complete));
 }
 
+void StartSnapshotManagedSessions(Store* store, std::int64_t /*now_ms*/,
+                                  const QueryParams& /*params*/,
+                                  Store::SnapshotCompletion complete) {
+  store->SnapshotManagedSessionsAsync(std::move(complete));
+}
+
 void StartSnapshotSessions(Store* store, std::int64_t /*now_ms*/,
                            const QueryParams& /*params*/,
                            Store::SnapshotCompletion complete) {
@@ -1651,6 +1934,7 @@ void StartSnapshotMessages(Store* store, std::int64_t /*now_ms*/,
 
 constexpr SnapshotRoute kSnapshotRoutes[] = {
     {"/api/machines", &StartSnapshotMachines},
+    {"/api/managed-sessions", &StartSnapshotManagedSessions},
     {"/api/sessions", &StartSnapshotSessions},
     {"/api/events", &StartSnapshotEvents},
     {"/api/tasks", &StartSnapshotTasks},
@@ -1757,6 +2041,24 @@ class HttpServer::Impl {
   asio::awaitable<http::response<http::string_body>> HandleImportCheckpoint(
       std::int64_t checkpoint_id,
       const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>> HandleCreateManagedSession(
+      const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>> HandleGetManagedSession(
+      const std::string& session_id,
+      const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>> HandlePromptManagedSession(
+      const std::string& session_id,
+      const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>> HandleCancelManagedSession(
+      const std::string& session_id,
+      const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>> HandleCloseManagedSession(
+      const std::string& session_id,
+      const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>>
+  HandleListManagedSessionItems(const std::string& session_id,
+                                std::string_view query,
+                                const http::request<http::string_body>& request);
   asio::awaitable<common::Result<boost::json::object>> SendWorkerRequest(
       const Executor& waiting_executor,
       std::shared_ptr<WorkerConnection> worker, std::string frame,
@@ -2047,7 +2349,7 @@ asio::awaitable<void> HttpServer::Impl::HandleUpgrade(
     }
     auto connection = std::make_shared<WorkerConnection>(
         std::move(ws), executor, store_, broadcaster_, credential.machine_id,
-        credential.token_hash,
+        common::RandomHex(16), credential.token_hash,
         [this](const std::string& machine_id, const std::string& frame) {
           PushFrameToMachine(machine_id, frame);
         });
@@ -2068,6 +2370,26 @@ asio::awaitable<void> HttpServer::Impl::HandleUpgrade(
     connection->FailPendingRequests();
     LOG(INFO) << "worker disconnected: machine_id=" << credential.machine_id;
     const bool other_worker = UnregisterWorker(connection);
+    const std::string connection_id = connection->connection_id;
+    auto lost_sessions = co_await RunAsync<std::vector<std::string>>(
+        executor,
+        [this, machine_id = credential.machine_id,
+         connection_id](Store::ResultCompletion<std::vector<std::string>>
+                            complete) {
+          store_->MarkConnectionManagedSessionsLostAsync(
+              machine_id, connection_id, std::move(complete));
+        });
+    if (lost_sessions.ok()) {
+      for (const std::string& session_id : lost_sessions.value()) {
+        broadcaster_->NotifyManagedSession(session_id);
+        LOG(INFO) << "managed session lost on disconnect: session_id="
+                  << session_id
+                  << " machine_id=" << credential.machine_id;
+      }
+    } else if (lost_sessions.error_code().empty()) {
+      LOG(WARNING) << "failed to mark managed sessions lost: "
+                   << lost_sessions.error();
+    }
     if (!other_worker) {
       auto release = co_await RunAsync<LeaseReleaseResult>(
           executor,
@@ -2481,10 +2803,16 @@ asio::awaitable<void> HttpServer::Impl::MaintenanceLoop() {
 void HttpServer::Impl::HandleExpirations(const ExpireResult& result) {
   for (const GateRecord& gate : result.gates) {
     broadcaster_->NotifyGate(gate.id);
-    broadcaster_->NotifyTask(gate.task_id);
+    if (gate.task_id > 0) {
+      broadcaster_->NotifyTask(gate.task_id);
+    } else if (!gate.session_id.empty()) {
+      broadcaster_->NotifyManagedSession(gate.session_id);
+    }
     PushGateDecision(gate);
     LOG(INFO) << "gate expired: gate_id=" << gate.id
-              << " task_id=" << gate.task_id << " state=" << gate.state;
+              << " task_id=" << gate.task_id
+              << " session_id=" << gate.session_id
+              << " state=" << gate.state;
   }
   for (const LeaseRecord& lease : result.leases) {
     broadcaster_->NotifyLease(lease.id);
@@ -3015,6 +3343,570 @@ HttpServer::Impl::HandleRevokeLease(
 }
 
 asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleCreateManagedSession(
+    const http::request<http::string_body>& request) {
+  auto parsed = ParseJsonObject(request.body());
+  if (!parsed.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_json",
+                                parsed.error(), request);
+  }
+  const json::object object = std::move(parsed).TakeValue();
+  auto machine_id = GetNonEmptyStringField(object, "machine_id");
+  if (!machine_id.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                machine_id.error(), request);
+  }
+  auto runtime = GetNonEmptyStringField(object, "runtime");
+  if (!runtime.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                runtime.error(), request);
+  }
+  std::string workspace_kind = "git";
+  if (const json::value* kind_value = object.if_contains("workspace_kind")) {
+    if (!kind_value->is_string()) {
+      co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                  "workspace_kind must be a string", request);
+    }
+    workspace_kind = std::string(kind_value->as_string());
+  }
+  std::string repo;
+  if (const json::value* repo_value = object.if_contains("repo")) {
+    if (!repo_value->is_string()) {
+      co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                  "repo must be a string", request);
+    }
+    repo = std::string(repo_value->as_string());
+  }
+  std::string base_ref;
+  if (const json::value* base_ref_value = object.if_contains("base_ref")) {
+    if (!base_ref_value->is_string()) {
+      co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                  "base_ref must be a string", request);
+    }
+    base_ref = std::string(base_ref_value->as_string());
+  }
+  if (!IsValidResourceName(machine_id.value()) ||
+      !IsValidResourceName(runtime.value())) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                "machine_id or runtime is invalid", request);
+  }
+  if (workspace_kind == "git") {
+    if (!IsValidResourceName(repo) || base_ref.empty() ||
+        base_ref.size() > 256) {
+      co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                  "git workspace requires repo and base_ref",
+                                  request);
+    }
+  } else if (workspace_kind == "scratch") {
+    if (!repo.empty() || !base_ref.empty()) {
+      co_return MakeErrorResponse(
+          http::status::bad_request, "invalid_request",
+          "scratch workspace must not specify repo or base_ref", request);
+    }
+  } else {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                "workspace_kind must be git or scratch",
+                                request);
+  }
+  const Executor executor = co_await asio::this_coro::executor;
+  auto machine = co_await RunAsync<MachineRecord>(
+      executor,
+      [this, machine_id = machine_id.value()](
+          Store::ResultCompletion<MachineRecord> complete) {
+        store_->GetMachineAsync(machine_id, std::move(complete));
+      });
+  if (!machine.ok()) {
+    co_return MakeManagedSessionFailureResponse(
+        machine.error_code(), machine.error(), request,
+        "managed session create failed");
+  }
+  bool runtime_available = false;
+  for (const protocol::RuntimeDescriptor& descriptor :
+       machine.value().runtimes) {
+    if (descriptor.name == runtime.value() && descriptor.available) {
+      runtime_available = true;
+      break;
+    }
+  }
+  if (!runtime_available) {
+    co_return MakeErrorResponse(http::status::bad_request,
+                                "runtime_unavailable",
+                                "runtime is not available on machine",
+                                request);
+  }
+  if (workspace_kind == "git") {
+    bool repo_available = false;
+    for (const protocol::RepositoryDescriptor& descriptor :
+         machine.value().repositories) {
+      if (descriptor.name == repo) {
+        repo_available = true;
+        break;
+      }
+    }
+    if (!repo_available) {
+      co_return MakeErrorResponse(http::status::bad_request,
+                                  "repository_unavailable",
+                                  "repository is not advertised by machine",
+                                  request);
+    }
+  }
+  auto worker = FindReadyWorkerForMachine(machine_id.value());
+  if (worker == nullptr) {
+    co_return MakeErrorResponse(http::status::conflict, "machine_offline",
+                                "machine has no online worker", request);
+  }
+  const std::string session_id = "sess-" + common::RandomHex(8);
+  if (session_id == "sess-") {
+    co_return MakeErrorResponse(http::status::internal_server_error,
+                                "store_error", "failed to allocate session id",
+                                request);
+  }
+  CreateManagedSessionInput input;
+  input.session_id = session_id;
+  input.machine_id = machine_id.value();
+  input.connection_id = worker->connection_id;
+  input.workspace_kind = workspace_kind;
+  input.repo = repo;
+  input.base_ref = base_ref;
+  input.runtime = runtime.value();
+  input.runtime_protocol_version = protocol::kAcpProtocolVersion;
+  auto created = co_await RunAsync<ManagedSessionRecord>(
+      executor,
+      [this, input = std::move(input)](
+          Store::ResultCompletion<ManagedSessionRecord> complete) mutable {
+        store_->CreateManagedSessionProvisioningAsync(std::move(input),
+                                                      std::move(complete));
+      });
+  if (!created.ok()) {
+    co_return MakeManagedSessionFailureResponse(
+        created.error_code(), created.error(), request,
+        "managed session create failed");
+  }
+  const ManagedSessionRecord provisioning = created.value();
+  broadcaster_->NotifyManagedSession(session_id);
+  protocol::ManagedSessionCreateRequest worker_request;
+  worker_request.session_id = session_id;
+  worker_request.workspace_id = provisioning.workspace_id;
+  worker_request.workspace_kind = workspace_kind;
+  worker_request.repo = repo;
+  worker_request.base_ref = base_ref;
+  worker_request.runtime = runtime.value();
+  const std::string correlation = "create-" + session_id;
+  auto worker_result = co_await SendWorkerRequest(
+      executor, worker,
+      protocol::BuildManagedSessionCreate(worker_request, correlation),
+      correlation);
+  if (!worker_result.ok()) {
+    const std::string fail_code = worker_result.error_code().empty()
+                                      ? "worker_failed"
+                                      : worker_result.error_code();
+    auto failed = co_await RunAsync<ManagedSessionRecord>(
+        executor,
+        [this, session_id, fail_code,
+         fail_message = worker_result.error()](
+            Store::ResultCompletion<ManagedSessionRecord> complete) {
+          store_->FailManagedSessionProvisioningAsync(
+              session_id, fail_code, fail_message, std::move(complete));
+        });
+    if (failed.ok()) {
+      broadcaster_->NotifyManagedSession(session_id);
+    }
+    co_return MakeManagedSessionFailureResponse(
+        worker_result.error_code(), worker_result.error(), request,
+        "managed session create failed");
+  }
+  auto worker_created =
+      protocol::ParseManagedSessionCreated(worker_result.value());
+  if (!worker_created.ok()) {
+    const std::string message = worker_created.error();
+    auto failed = co_await RunAsync<ManagedSessionRecord>(
+        executor,
+        [this, session_id, message](
+            Store::ResultCompletion<ManagedSessionRecord> complete) {
+          store_->FailManagedSessionProvisioningAsync(
+              session_id, "invalid_worker_response", message,
+              std::move(complete));
+        });
+    if (failed.ok()) {
+      broadcaster_->NotifyManagedSession(session_id);
+    }
+    co_return MakeManagedSessionFailureResponse(
+        "invalid_worker_response", message, request,
+        "managed session create failed");
+  }
+  const protocol::ManagedSessionCreated& worker_session =
+      worker_created.value();
+  if (worker_session.session_id != session_id ||
+      worker_session.workspace_id != provisioning.workspace_id ||
+      worker_session.workspace_kind != workspace_kind ||
+      worker_session.repo != repo ||
+      worker_session.base_ref != base_ref ||
+      worker_session.runtime != runtime.value()) {
+    const std::string message =
+        "worker managed session result does not match request";
+    auto failed = co_await RunAsync<ManagedSessionRecord>(
+        executor,
+        [this, session_id, message](
+            Store::ResultCompletion<ManagedSessionRecord> complete) {
+          store_->FailManagedSessionProvisioningAsync(
+              session_id, "invalid_worker_response", message,
+              std::move(complete));
+        });
+    if (failed.ok()) {
+      broadcaster_->NotifyManagedSession(session_id);
+    }
+    co_return MakeManagedSessionFailureResponse(
+        "invalid_worker_response", message, request,
+        "managed session create failed");
+  }
+  CompleteManagedSessionInput complete_input;
+  complete_input.session_id = session_id;
+  complete_input.workspace_kind = worker_session.workspace_kind;
+  complete_input.branch = worker_session.branch;
+  complete_input.head_commit = worker_session.head_commit;
+  complete_input.runtime_protocol_version =
+      worker_session.runtime_protocol_version;
+  complete_input.agent_name = worker_session.agent_name;
+  complete_input.agent_version = worker_session.agent_version;
+  auto ready = co_await RunAsync<ManagedSessionRecord>(
+      executor,
+      [this, complete_input = std::move(complete_input)](
+          Store::ResultCompletion<ManagedSessionRecord> complete) mutable {
+        store_->CompleteManagedSessionProvisioningAsync(
+            std::move(complete_input), std::move(complete));
+      });
+  if (!ready.ok()) {
+    co_return MakeManagedSessionFailureResponse(
+        ready.error_code(), ready.error(), request,
+        "managed session create failed");
+  }
+  const ManagedSessionRecord& record = ready.value();
+  broadcaster_->NotifyManagedSession(session_id);
+  LOG(INFO) << "managed session created: session_id=" << session_id
+            << " machine_id=" << record.machine_id
+            << " runtime=" << record.runtime
+            << " workspace_id=" << record.workspace_id;
+  json::object body;
+  body["ok"] = true;
+  body["session"] = ManagedSessionToJson(record);
+  co_return MakeJsonResponse(http::status::ok, json::value(std::move(body)),
+                             request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleGetManagedSession(
+    const std::string& session_id,
+    const http::request<http::string_body>& request) {
+  const Executor executor = co_await asio::this_coro::executor;
+  auto result = co_await RunAsync<ManagedSessionDetail>(
+      executor,
+      [this, session_id](Store::ResultCompletion<ManagedSessionDetail> complete) {
+        store_->GetManagedSessionAsync(session_id, std::move(complete));
+      });
+  if (!result.ok()) {
+    co_return MakeManagedSessionFailureResponse(
+        result.error_code(), result.error(), request,
+        "managed session lookup failed");
+  }
+  co_return MakeJsonResponse(
+      http::status::ok,
+      json::value(ManagedSessionDetailToJson(result.value())), request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandlePromptManagedSession(
+    const std::string& session_id,
+    const http::request<http::string_body>& request) {
+  auto parsed = ParseJsonObject(request.body());
+  if (!parsed.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_json",
+                                parsed.error(), request);
+  }
+  auto prompt = GetNonEmptyStringField(parsed.value(), "prompt");
+  if (!prompt.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                prompt.error(), request);
+  }
+  if (prompt.value().size() > protocol::kMaxPromptBytes) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                "prompt exceeds maximum size", request);
+  }
+  const Executor executor = co_await asio::this_coro::executor;
+  auto detail = co_await RunAsync<ManagedSessionDetail>(
+      executor,
+      [this, session_id](Store::ResultCompletion<ManagedSessionDetail> complete) {
+        store_->GetManagedSessionAsync(session_id, std::move(complete));
+      });
+  if (!detail.ok()) {
+    co_return MakeManagedSessionFailureResponse(
+        detail.error_code(), detail.error(), request,
+        "managed session prompt failed");
+  }
+  const ManagedSessionRecord session = detail.value().session;
+  if (session.state == "running" || session.state == "waiting_gate") {
+    co_return MakeErrorResponse(http::status::conflict, "session_busy",
+                                "session already has an active turn", request);
+  }
+  if (session.state != "idle") {
+    co_return MakeErrorResponse(http::status::conflict, "invalid_state",
+                                "session is " + session.state, request);
+  }
+  auto turn_result = co_await RunAsync<ManagedSessionTurnRecord>(
+      executor,
+      [this, session_id](
+          Store::ResultCompletion<ManagedSessionTurnRecord> complete) {
+        store_->StartManagedTurnAsync(session_id, std::move(complete));
+      });
+  if (!turn_result.ok()) {
+    co_return MakeManagedSessionFailureResponse(
+        turn_result.error_code(), turn_result.error(), request,
+        "managed session prompt failed");
+  }
+  const ManagedSessionTurnRecord turn = turn_result.value();
+  broadcaster_->NotifyManagedSession(session_id);
+  auto worker = FindReadyWorkerForMachine(session.machine_id);
+  if (worker == nullptr || worker->connection_id != session.connection_id) {
+    auto aborted = co_await RunAsync<ManagedSessionRecord>(
+        executor,
+        [this, session_id, turn_id = turn.turn_id](
+            Store::ResultCompletion<ManagedSessionRecord> complete) {
+          store_->AbortManagedTurnStartAsync(
+              session_id, turn_id, "worker_offline", "worker is not connected",
+              std::move(complete));
+        });
+    if (aborted.ok()) {
+      broadcaster_->NotifyManagedSession(session_id);
+    }
+    co_return MakeManagedSessionFailureResponse(
+        "worker_offline", "worker is not connected", request,
+        "managed session prompt failed");
+  }
+  protocol::ManagedSessionPromptRequest worker_request;
+  worker_request.session_id = session_id;
+  worker_request.turn_id = turn.turn_id;
+  worker_request.prompt = prompt.value();
+  const std::string correlation =
+      "prompt-" + session_id + "-" + turn.turn_id;
+  auto worker_result = co_await SendWorkerRequest(
+      executor, worker,
+      protocol::BuildManagedSessionPrompt(worker_request, correlation),
+      correlation);
+  auto fail_turn = [&](std::string_view code,
+                       std::string_view message) -> asio::awaitable<void> {
+    const std::string fail_code =
+        code.empty() ? std::string("worker_error") : std::string(code);
+    auto aborted = co_await RunAsync<ManagedSessionRecord>(
+        executor,
+        [this, session_id, turn_id = turn.turn_id, fail_code,
+         fail_message = std::string(message)](
+            Store::ResultCompletion<ManagedSessionRecord> complete) mutable {
+          store_->AbortManagedTurnStartAsync(
+              session_id, turn_id, fail_code, fail_message,
+              std::move(complete));
+        });
+    if (aborted.ok()) {
+      broadcaster_->NotifyManagedSession(session_id);
+    } else {
+      LOG(WARNING) << "failed to abort managed turn start: session_id="
+                   << session_id << " turn_id=" << turn.turn_id
+                   << " error=" << aborted.error();
+    }
+    co_return;
+  };
+  if (!worker_result.ok()) {
+    const std::string error_code = worker_result.error_code();
+    const std::string error_message = worker_result.error();
+    co_await fail_turn(error_code, error_message);
+    co_return MakeManagedSessionFailureResponse(
+        error_code, error_message, request,
+        "managed session prompt failed");
+  }
+  auto accepted =
+      protocol::ParseManagedSessionPromptAccepted(worker_result.value());
+  if (!accepted.ok() || accepted.value().session_id != session_id ||
+      accepted.value().turn_id != turn.turn_id) {
+    const std::string message =
+        accepted.ok() ? "worker prompt acceptance does not match request"
+                      : accepted.error();
+    co_await fail_turn("invalid_worker_response", message);
+    co_return MakeManagedSessionFailureResponse(
+        "invalid_worker_response", message, request,
+        "managed session prompt failed");
+  }
+  LOG(INFO) << "managed session prompt accepted: session_id=" << session_id
+            << " turn_id=" << turn.turn_id;
+  json::object body;
+  body["ok"] = true;
+  body["session_id"] = session_id;
+  body["turn_id"] = turn.turn_id;
+  body["turn"] = ManagedSessionTurnToJson(turn);
+  co_return MakeJsonResponse(http::status::ok, json::value(std::move(body)),
+                             request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleCancelManagedSession(
+    const std::string& session_id,
+    const http::request<http::string_body>& request) {
+  const Executor executor = co_await asio::this_coro::executor;
+  auto detail = co_await RunAsync<ManagedSessionDetail>(
+      executor,
+      [this, session_id](Store::ResultCompletion<ManagedSessionDetail> complete) {
+        store_->GetManagedSessionAsync(session_id, std::move(complete));
+      });
+  if (!detail.ok()) {
+    co_return MakeManagedSessionFailureResponse(
+        detail.error_code(), detail.error(), request,
+        "managed session cancel failed");
+  }
+  const ManagedSessionRecord session = detail.value().session;
+  if ((session.state != "running" && session.state != "waiting_gate") ||
+      session.active_turn_id.empty()) {
+    co_return MakeErrorResponse(http::status::conflict, "invalid_state",
+                                "session has no active turn", request);
+  }
+  auto worker = FindReadyWorkerForMachine(session.machine_id);
+  if (worker == nullptr || worker->connection_id != session.connection_id) {
+    co_return MakeManagedSessionFailureResponse(
+        "worker_offline", "worker is not connected", request,
+        "managed session cancel failed");
+  }
+  protocol::ManagedSessionCancelRequest worker_request;
+  worker_request.session_id = session_id;
+  worker_request.turn_id = session.active_turn_id;
+  const std::string correlation =
+      "cancel-" + session_id + "-" + session.active_turn_id;
+  auto worker_result = co_await SendWorkerRequest(
+      executor, worker,
+      protocol::BuildManagedSessionCancel(worker_request, correlation),
+      correlation);
+  if (!worker_result.ok()) {
+    co_return MakeManagedSessionFailureResponse(
+        worker_result.error_code(), worker_result.error(), request,
+        "managed session cancel failed");
+  }
+  auto accepted =
+      protocol::ParseManagedSessionCancelAccepted(worker_result.value());
+  if (!accepted.ok() || accepted.value().session_id != session_id ||
+      accepted.value().turn_id != session.active_turn_id) {
+    const std::string message =
+        accepted.ok() ? "worker cancel acceptance does not match request"
+                      : accepted.error();
+    co_return MakeManagedSessionFailureResponse(
+        "invalid_worker_response", message, request,
+        "managed session cancel failed");
+  }
+  json::object body;
+  body["ok"] = true;
+  body["session_id"] = session_id;
+  body["turn_id"] = session.active_turn_id;
+  body["accepted"] = true;
+  co_return MakeJsonResponse(http::status::ok, json::value(std::move(body)),
+                             request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleCloseManagedSession(
+    const std::string& session_id,
+    const http::request<http::string_body>& request) {
+  const Executor executor = co_await asio::this_coro::executor;
+  auto detail = co_await RunAsync<ManagedSessionDetail>(
+      executor,
+      [this, session_id](Store::ResultCompletion<ManagedSessionDetail> complete) {
+        store_->GetManagedSessionAsync(session_id, std::move(complete));
+      });
+  if (!detail.ok()) {
+    co_return MakeManagedSessionFailureResponse(
+        detail.error_code(), detail.error(), request,
+        "managed session close failed");
+  }
+  const ManagedSessionRecord session = detail.value().session;
+  ManagedSessionRecord closed = session;
+  if (session.state != "closed") {
+    auto closed_result = co_await RunAsync<ManagedSessionRecord>(
+        executor,
+        [this, session_id](
+            Store::ResultCompletion<ManagedSessionRecord> complete) {
+          store_->CloseManagedSessionAsync(session_id, std::move(complete));
+        });
+    if (!closed_result.ok()) {
+      co_return MakeManagedSessionFailureResponse(
+          closed_result.error_code(), closed_result.error(), request,
+          "managed session close failed");
+    }
+    closed = closed_result.value();
+    broadcaster_->NotifyManagedSession(session_id);
+    auto worker = FindReadyWorkerForMachine(session.machine_id);
+    if (worker != nullptr && worker->connection_id == session.connection_id) {
+      protocol::ManagedSessionCloseRequest worker_request;
+      worker_request.session_id = session_id;
+      const std::string correlation = "close-" + session_id;
+      auto worker_result = co_await SendWorkerRequest(
+          executor, worker,
+          protocol::BuildManagedSessionClose(worker_request, correlation),
+          correlation);
+      if (!worker_result.ok()) {
+        LOG(WARNING) << "worker close request failed: session_id="
+                     << session_id
+                     << " error_code=" << worker_result.error_code()
+                     << " error=" << worker_result.error();
+      } else {
+        auto worker_closed =
+            protocol::ParseManagedSessionClosed(worker_result.value());
+        if (!worker_closed.ok() ||
+            worker_closed.value().session_id != session_id) {
+          LOG(WARNING) << "worker close response invalid: session_id="
+                       << session_id;
+        }
+      }
+    }
+  }
+  json::object body;
+  body["ok"] = true;
+  body["session"] = ManagedSessionToJson(closed);
+  co_return MakeJsonResponse(http::status::ok, json::value(std::move(body)),
+                             request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleListManagedSessionItems(
+    const std::string& session_id, std::string_view query,
+    const http::request<http::string_body>& request) {
+  auto params = ParseQueryParams(query);
+  if (!params.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_query",
+                                params.error(), request);
+  }
+  const Executor executor = co_await asio::this_coro::executor;
+  const std::int64_t after_seq = params.value().after_seq;
+  const int limit = params.value().limit;
+  auto result = co_await RunAsync<SessionItemPage>(
+      executor,
+      [this, session_id, after_seq, limit](
+          Store::ResultCompletion<SessionItemPage> complete) {
+        store_->ListSessionItemsAsync(session_id, after_seq, limit,
+                                      std::move(complete));
+      });
+  if (!result.ok()) {
+    co_return MakeManagedSessionFailureResponse(
+        result.error_code(), result.error(), request,
+        "managed session items lookup failed");
+  }
+  const SessionItemPage& page = result.value();
+  json::array items;
+  for (const SessionItemRecord& item : page.items) {
+    items.push_back(SessionItemRecordToJson(item));
+  }
+  json::object body;
+  body["ok"] = true;
+  body["items"] = std::move(items);
+  body["next_cursor"] = page.next_cursor;
+  body["has_more"] = page.has_more;
+  co_return MakeJsonResponse(http::status::ok, json::value(std::move(body)),
+                             request);
+}
+
+asio::awaitable<http::response<http::string_body>>
 HttpServer::Impl::HandleDecideGate(
     std::int64_t gate_id, bool approve,
     const http::request<http::string_body>& request) {
@@ -3029,7 +3921,11 @@ HttpServer::Impl::HandleDecideGate(
         result.error_code(), result.error(), request, "gate decision failed");
   }
   const GateDecisionResult& decided = result.value();
-  broadcaster_->NotifyTask(decided.task.id);
+  if (decided.gate.task_id > 0) {
+    broadcaster_->NotifyTask(decided.task.id);
+  } else if (!decided.gate.session_id.empty()) {
+    broadcaster_->NotifyManagedSession(decided.gate.session_id);
+  }
   broadcaster_->NotifyGate(decided.gate.id);
   PushGateDecision(decided.gate);
   for (const LeaseRecord& lease : decided.released_leases) {
@@ -3038,11 +3934,16 @@ HttpServer::Impl::HandleDecideGate(
   }
   LOG(INFO) << (approve ? "approved" : "denied")
             << " gate: gate_id=" << decided.gate.id
-            << " task_id=" << decided.task.id;
+            << " task_id=" << decided.gate.task_id
+            << " session_id=" << decided.gate.session_id;
   json::object body;
   body["ok"] = true;
   body["gate"] = GateToJson(decided.gate);
-  body["task"] = TaskToJson(decided.task);
+  if (decided.gate.task_id > 0) {
+    body["task"] = TaskToJson(decided.task);
+  } else {
+    body["task"] = nullptr;
+  }
   co_return MakeJsonResponse(http::status::ok,
                              json::value(std::move(body)), request);
 }
@@ -3366,6 +4267,58 @@ HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
     if (!IsOperatorAuthorized(request)) {
       co_return MakeErrorResponse(http::status::unauthorized, "unauthorized",
                                   "operator login required", request);
+    }
+    if (is_post && path == "/api/managed-sessions") {
+      co_return co_await HandleCreateManagedSession(request);
+    }
+    if (is_post && path.starts_with("/api/managed-sessions/")) {
+      std::string_view suffix;
+      if (path.ends_with("/prompt")) {
+        suffix = "/prompt";
+      } else if (path.ends_with("/cancel")) {
+        suffix = "/cancel";
+      } else if (path.ends_with("/close")) {
+        suffix = "/close";
+      }
+      if (!suffix.empty()) {
+        const std::string_view session_id =
+            MatchIdPath(path, "/api/managed-sessions/", suffix);
+        if (IsValidResourceName(session_id)) {
+          const std::string id(session_id);
+          if (suffix == "/prompt") {
+            co_return co_await HandlePromptManagedSession(id, request);
+          }
+          if (suffix == "/cancel") {
+            co_return co_await HandleCancelManagedSession(id, request);
+          }
+          co_return co_await HandleCloseManagedSession(id, request);
+        }
+      }
+      co_return MakeErrorResponse(http::status::not_found,
+                                  "session_not_found",
+                                  "managed session not found", request);
+    }
+    if (is_get && path.starts_with("/api/managed-sessions/")) {
+      if (path.ends_with("/items")) {
+        const std::string_view session_id =
+            MatchIdPath(path, "/api/managed-sessions/", "/items");
+        if (IsValidResourceName(session_id)) {
+          co_return co_await HandleListManagedSessionItems(
+              std::string(session_id), query, request);
+        }
+        co_return MakeErrorResponse(http::status::not_found,
+                                    "session_not_found",
+                                    "managed session not found", request);
+      }
+      const std::string_view session_id =
+          path.substr(std::string_view("/api/managed-sessions/").size());
+      if (IsValidResourceName(session_id)) {
+        co_return co_await HandleGetManagedSession(std::string(session_id),
+                                                   request);
+      }
+      co_return MakeErrorResponse(http::status::not_found,
+                                  "session_not_found",
+                                  "managed session not found", request);
     }
     if (is_post && path.starts_with("/api/machines/") &&
         path.ends_with("/revoke")) {
