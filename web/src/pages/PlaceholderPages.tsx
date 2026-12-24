@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 import { AppLink } from "../router";
-import { ExternalIcon } from "../components/Icons";
 
 function PageFrame({ children }: { children: ReactNode }) {
   return (
@@ -17,8 +16,7 @@ export function NotFoundPage() {
         <div className="text-3xl font-semibold text-slate-700">404</div>
         <h1 className="mt-2 text-base font-semibold text-slate-200">Console route not found</h1>
         <p className="mt-1 text-sm text-slate-500">
-          This console route does not exist yet. Continue with managed sessions or open the legacy
-          console.
+          This console route does not exist. Continue with sessions, tasks, or operations.
         </p>
         <div className="mt-5 flex flex-wrap justify-center gap-2">
           <AppLink
@@ -27,13 +25,18 @@ export function NotFoundPage() {
           >
             Go to Sessions
           </AppLink>
-          <a
-            href="/"
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300 transition hover:bg-slate-800"
+          <AppLink
+            to="/console/tasks"
+            className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300 transition hover:bg-slate-800"
           >
-            <ExternalIcon className="h-3.5 w-3.5" />
-            Legacy console
-          </a>
+            Open Tasks
+          </AppLink>
+          <AppLink
+            to="/console/activity"
+            className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300 transition hover:bg-slate-800"
+          >
+            Open Activity
+          </AppLink>
         </div>
       </div>
     </PageFrame>

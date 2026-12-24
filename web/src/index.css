@@ -7,6 +7,10 @@
     height: 100%;
   }
 
+  html {
+    color-scheme: dark;
+  }
+
   body {
     margin: 0;
     background-color: #020617;
@@ -27,6 +31,18 @@
   textarea {
     font: inherit;
   }
+
+  ::selection {
+    background-color: rgb(99 102 241 / 0.35);
+    color: #f8fafc;
+  }
+}
+
+.console-shell {
+  background:
+    radial-gradient(circle at 18% -10%, rgb(79 70 229 / 0.12), transparent 36rem),
+    radial-gradient(circle at 100% 0%, rgb(14 116 144 / 0.08), transparent 32rem),
+    #020617;
 }
 
 .console-scrollbar {
@@ -42,4 +58,8 @@
 .console-scrollbar::-webkit-scrollbar-thumb {
   background-color: #334155;
   border-radius: 9999px;
+}
+
+.console-scrollbar::-webkit-scrollbar-thumb:hover {
+  background-color: #475569;
 }

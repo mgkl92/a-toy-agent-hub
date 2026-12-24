@@ -3,7 +3,12 @@ import { describeError, isUnauthorized, listMachines } from "./api";
 import { LoginScreen } from "./components/LoginScreen";
 import { Shell } from "./components/Shell";
 import { Spinner } from "./components/Spinner";
+import { ActivityPage } from "./pages/ActivityPage";
+import { AlertsPage } from "./pages/AlertsPage";
+import { CheckpointsPage } from "./pages/CheckpointsPage";
+import { LeasesPage } from "./pages/LeasesPage";
 import { MachinesPage } from "./pages/MachinesPage";
+import { MessagesPage } from "./pages/MessagesPage";
 import { ApprovalsPage } from "./pages/ApprovalsPage";
 import { NotFoundPage } from "./pages/PlaceholderPages";
 import { SessionsPage } from "./pages/SessionsPage";
@@ -13,8 +18,14 @@ import type { HubNotification, Machine } from "./types";
 import { useHubSocket } from "./useHubSocket";
 
 function ConsoleApp() {
-  const { pathname } = useRouter();
+  const { pathname, navigate } = useRouter();
   const route = parseConsoleRoute(pathname);
+
+  useEffect(() => {
+    if (pathname === "/") {
+      navigate("/console", { replace: true });
+    }
+  }, [navigate, pathname]);
 
   const [auth, setAuth] = useState<"checking" | "loggedOut" | "loggedIn">("checking");
   const [bootNotice, setBootNotice] = useState<string | null>(null);
@@ -155,6 +166,7 @@ function ConsoleApp() {
           loading={machinesLoading}
           error={machinesError}
           onRefresh={() => void refreshMachines()}
+          onUnauthorized={handleUnauthorized}
         />
       ) : route.page === "tasks" ? (
         <TasksPage
@@ -166,6 +178,38 @@ function ConsoleApp() {
         />
       ) : route.page === "approvals" ? (
         <ApprovalsPage
+          subscribeNotifications={subscribeNotifications}
+          reconnectTick={reconnectTick}
+          onUnauthorized={handleUnauthorized}
+        />
+      ) : route.page === "activity" ? (
+        <ActivityPage
+          subscribeNotifications={subscribeNotifications}
+          reconnectTick={reconnectTick}
+          onUnauthorized={handleUnauthorized}
+        />
+      ) : route.page === "alerts" ? (
+        <AlertsPage
+          subscribeNotifications={subscribeNotifications}
+          reconnectTick={reconnectTick}
+          onUnauthorized={handleUnauthorized}
+        />
+      ) : route.page === "leases" ? (
+        <LeasesPage
+          subscribeNotifications={subscribeNotifications}
+          reconnectTick={reconnectTick}
+          onUnauthorized={handleUnauthorized}
+        />
+      ) : route.page === "messages" ? (
+        <MessagesPage
+          machines={machines}
+          subscribeNotifications={subscribeNotifications}
+          reconnectTick={reconnectTick}
+          onUnauthorized={handleUnauthorized}
+        />
+      ) : route.page === "checkpoints" ? (
+        <CheckpointsPage
+          machines={machines}
           subscribeNotifications={subscribeNotifications}
           reconnectTick={reconnectTick}
           onUnauthorized={handleUnauthorized}

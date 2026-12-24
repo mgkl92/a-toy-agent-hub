@@ -5135,21 +5135,14 @@ HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
                                json::value(std::move(body)), request);
   }
 
-  if (path == "/" || path == "/app.js" || path == "/app.css") {
+  if (path == "/") {
     if (!is_get) {
       co_return MakeErrorResponse(http::status::method_not_allowed,
                                   "method_not_allowed", "GET required",
                                   request);
     }
-    if (path == "/") {
-      co_return MakeAssetResponse(kIndexHtml, "text/html; charset=utf-8",
-                                  request);
-    }
-    if (path == "/app.js") {
-      co_return MakeAssetResponse(kAppJs, "text/javascript; charset=utf-8",
-                                  request);
-    }
-    co_return MakeAssetResponse(kAppCss, "text/css; charset=utf-8", request);
+    co_return MakeAssetResponse(kConsoleIndexHtml,
+                                "text/html; charset=utf-8", request);
   }
 
   if (path == "/console" || path.starts_with("/console/")) {

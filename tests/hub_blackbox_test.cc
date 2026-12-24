@@ -1788,73 +1788,20 @@ TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
 
   ASSERT_TRUE(HttpRequest(port_, "GET", "/", "", {}, &response));
   EXPECT_EQ(response.status, 200u);
-  EXPECT_NE(response.body.find("Agent Hub"), std::string::npos);
-  EXPECT_NE(response.body.find("alerts-list"), std::string::npos);
-  EXPECT_NE(response.body.find("sessions-panel"), std::string::npos);
-  EXPECT_NE(response.body.find("session-detail"), std::string::npos);
-  EXPECT_NE(response.body.find("checkpoints-panel"), std::string::npos);
-  EXPECT_NE(response.body.find("attach-code-panel"), std::string::npos);
-  EXPECT_NE(response.body.find("message-send-form"), std::string::npos);
-  EXPECT_NE(response.body.find("message-target-machine"), std::string::npos);
-  EXPECT_NE(response.body.find("message-filter-form"), std::string::npos);
-  EXPECT_NE(response.body.find("message-filter-state"), std::string::npos);
-  EXPECT_NE(response.body.find("message-filter-machine"), std::string::npos);
-  EXPECT_NE(response.body.find("message-filter-session"), std::string::npos);
-  EXPECT_NE(response.body.find("message-filter-q"), std::string::npos);
-  EXPECT_NE(response.body.find("message-filter-clear"), std::string::npos);
-  EXPECT_NE(response.body.find("alert-filter-form"), std::string::npos);
-  EXPECT_NE(response.body.find("alert-filter-state"), std::string::npos);
-  EXPECT_NE(response.body.find("alert-filter-type"), std::string::npos);
-  EXPECT_NE(response.body.find("alert-filter-machine"), std::string::npos);
-  EXPECT_NE(response.body.find("alert-filter-session"), std::string::npos);
-  EXPECT_NE(response.body.find("alert-filter-q"), std::string::npos);
-  EXPECT_NE(response.body.find("alert-filter-clear"), std::string::npos);
-  EXPECT_NE(response.body.find("session-detail-message"), std::string::npos);
-  EXPECT_NE(response.body.find("session-detail-alerts"), std::string::npos);
+  EXPECT_EQ(response.content_type, "text/html; charset=utf-8");
+  EXPECT_NE(response.body.find("Agent Hub Console"), std::string::npos);
+  EXPECT_NE(response.body.find("/console/assets/app.js"), std::string::npos);
+  EXPECT_NE(response.body.find("/console/assets/app.css"), std::string::npos);
+  EXPECT_NE(response.body.find("<div id=\"root\">"), std::string::npos);
+  EXPECT_EQ(response.body.find("alerts-list"), std::string::npos);
+  EXPECT_EQ(response.body.find("message-send-form"), std::string::npos);
 
   ASSERT_TRUE(HttpRequest(port_, "GET", "/app.js", "", {}, &response));
-  EXPECT_EQ(response.status, 200u);
-  EXPECT_NE(response.body.find("connectWebSocket"), std::string::npos);
-  EXPECT_NE(response.body.find("/api/alerts"), std::string::npos);
-  EXPECT_NE(response.body.find("refreshAlerts"), std::string::npos);
-  EXPECT_NE(response.body.find("/api/sessions"), std::string::npos);
-  EXPECT_NE(response.body.find("/api/checkpoints"), std::string::npos);
-  EXPECT_NE(response.body.find("refreshSessions"), std::string::npos);
-  EXPECT_NE(response.body.find("showAttachCode"), std::string::npos);
-  EXPECT_NE(response.body.find("exportCheckpoint"), std::string::npos);
-  EXPECT_NE(response.body.find("importCheckpoint"), std::string::npos);
-  EXPECT_NE(response.body.find("handleSendOperatorMessage"),
-            std::string::npos);
-  EXPECT_NE(response.body.find("/api/messages"), std::string::npos);
-  EXPECT_NE(response.body.find("matchesMessageFilters"),
-            std::string::npos);
-  EXPECT_NE(response.body.find("applyMessageFilters"),
-            std::string::npos);
-  EXPECT_NE(response.body.find("clearMessageFilters"),
-            std::string::npos);
-  EXPECT_NE(response.body.find("No agent messages match the current filters."),
-            std::string::npos);
-  EXPECT_NE(response.body.find("matchesAlertFilters"),
-            std::string::npos);
-  EXPECT_NE(response.body.find("applyAlertFilters"), std::string::npos);
-  EXPECT_NE(response.body.find("clearAlertFilters"), std::string::npos);
-  EXPECT_NE(response.body.find("No alerts match the current filters."),
-            std::string::npos);
-  EXPECT_NE(response.body.find("renderSessionDetailAlerts"),
-            std::string::npos);
-  EXPECT_NE(response.body.find("appendRelatedAlertButtons"),
-            std::string::npos);
-  EXPECT_NE(response.body.find("locateAlert"), std::string::npos);
-  EXPECT_NE(response.body.find("focusTask"), std::string::npos);
-  EXPECT_NE(response.body.find("View session"), std::string::npos);
-  EXPECT_NE(response.body.find("View task"), std::string::npos);
-
+  EXPECT_EQ(response.status, 404u);
   ASSERT_TRUE(HttpRequest(port_, "GET", "/app.css", "", {}, &response));
-  EXPECT_EQ(response.status, 200u);
-  EXPECT_NE(response.body.find("highlighted-alert"), std::string::npos);
-  EXPECT_NE(response.body.find("highlighted-task"), std::string::npos);
-  EXPECT_NE(response.body.find("related-alerts"), std::string::npos);
-  EXPECT_NE(response.body.find("alert-filters"), std::string::npos);
+  EXPECT_EQ(response.status, 404u);
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/legacy", "", {}, &response));
+  EXPECT_EQ(response.status, 404u);
 
   ASSERT_TRUE(HttpRequest(port_, "GET", "/console", "", {}, &response));
   EXPECT_EQ(response.status, 200u);
@@ -1888,6 +1835,48 @@ TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
   EXPECT_NE(response.body.find("Waiting approval"), std::string::npos);
   EXPECT_NE(response.body.find("Load more items"), std::string::npos);
 
+  EXPECT_NE(response.body.find("Task actions"), std::string::npos);
+  EXPECT_NE(response.body.find("Activity"), std::string::npos);
+  EXPECT_NE(response.body.find("No alerts match the current filters."),
+            std::string::npos);
+  EXPECT_NE(response.body.find("No agent messages match the current filters."),
+            std::string::npos);
+  EXPECT_NE(response.body.find("No leases yet."), std::string::npos);
+  EXPECT_NE(response.body.find("No checkpoints yet."), std::string::npos);
+  EXPECT_NE(response.body.find("Revoke token"), std::string::npos);
+  EXPECT_NE(response.body.find("Export checkpoint"), std::string::npos);
+  EXPECT_NE(response.body.find("/api/events"), std::string::npos);
+  EXPECT_NE(response.body.find("/api/checkpoints"), std::string::npos);
+
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/console/activity", "", {},
+                          &response));
+  EXPECT_EQ(response.status, 200u);
+  EXPECT_NE(response.body.find("Agent Hub Console"), std::string::npos);
+
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/console/audit", "", {},
+                          &response));
+  EXPECT_EQ(response.status, 200u);
+
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/console/alerts", "", {},
+                          &response));
+  EXPECT_EQ(response.status, 200u);
+
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/console/leases", "", {},
+                          &response));
+  EXPECT_EQ(response.status, 200u);
+
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/console/messages", "", {},
+                          &response));
+  EXPECT_EQ(response.status, 200u);
+
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/console/checkpoints", "", {},
+                          &response));
+  EXPECT_EQ(response.status, 200u);
+
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/console/gates", "", {},
+                          &response));
+  EXPECT_EQ(response.status, 200u);
+
   ASSERT_TRUE(HttpRequest(port_, "GET", "/console/assets/app.css", "", {},
                           &response));
   EXPECT_EQ(response.status, 200u);
@@ -1900,6 +1889,9 @@ TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
   EXPECT_EQ(response.status, 404u);
 
   ASSERT_TRUE(HttpRequest(port_, "POST", "/console", "", {}, &response));
+  EXPECT_EQ(response.status, 405u);
+
+  ASSERT_TRUE(HttpRequest(port_, "POST", "/", "", {}, &response));
   EXPECT_EQ(response.status, 405u);
 
   ASSERT_TRUE(HttpRequest(port_, "GET", "/api/machines", "", {}, &response));

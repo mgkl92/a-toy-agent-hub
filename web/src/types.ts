@@ -292,6 +292,94 @@ export interface CreateManagedSessionResponse {
   session: ManagedSession;
 }
 
+export interface EventRecord {
+  id: number;
+  machine_id: string;
+  session_id: string;
+  seq: number;
+  event_type: string;
+  payload: Record<string, unknown>;
+  received_at_ms: number;
+}
+
+export interface Lease {
+  id: number;
+  repo: string;
+  path_glob: string;
+  holder_machine: string;
+  holder_session: string;
+  task_id: number;
+  granted_at_ms: number;
+  expires_at_ms: number;
+  state: string;
+}
+
+export interface AgentMessage {
+  id: number;
+  from_machine_id: string;
+  from_session_id: string;
+  to_machine_id: string;
+  to_session_id: string;
+  body: string;
+  state: string;
+  created_at_ms: number;
+  delivered_at_ms: number | null;
+  consumed_at_ms: number | null;
+}
+
+export interface Checkpoint {
+  id: number;
+  task_id: number;
+  source_machine: string;
+  payload: Record<string, unknown>;
+  dropped_fields_note: string;
+  created_at_ms: number;
+}
+
+export interface ExportCheckpointResponse {
+  ok: boolean;
+  checkpoint: Checkpoint;
+}
+
+export interface ImportCheckpointResponse {
+  ok: boolean;
+  checkpoint_id: number;
+  task_id: number;
+  source_machine: string;
+  machine_id: string;
+  session_id: string;
+  dropped_fields_note: string;
+}
+
+export interface RevokeMachineResponse {
+  ok: boolean;
+  machine_id: string;
+  revoked: boolean;
+}
+
+export interface RevokeLeaseResponse {
+  ok: boolean;
+  lease: Lease;
+  revoked: boolean;
+}
+
+export interface SendAgentMessageResponse {
+  ok: boolean;
+  message: AgentMessage;
+}
+
+export interface RotateAttachCodeResponse {
+  ok: boolean;
+  task_id: number;
+  attach_code: string;
+  expires_at_ms?: number;
+}
+
+export interface BulletActionResponse {
+  ok: boolean;
+  task?: Task;
+}
+
 export interface HubNotification {
   type: string;
   task_id?: number;
@@ -306,4 +394,13 @@ export interface HubNotification {
   delta?: string;
   gate_id?: number;
   machine_id?: string;
+  id?: number;
+  event_id?: number;
+  seq?: number;
+  event_type?: string;
+  payload?: Record<string, unknown>;
+  received_at_ms?: number;
+  lease_id?: number;
+  checkpoint_id?: number;
+  message_id?: number;
 }

@@ -87,6 +87,31 @@ const STATE_META: Record<string, StateMeta> = {
     badge: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
     dot: "bg-emerald-400",
   },
+  queued: {
+    label: "Queued",
+    badge: "border-sky-500/30 bg-sky-500/10 text-sky-300",
+    dot: "bg-sky-400",
+  },
+  delivered: {
+    label: "Delivered",
+    badge: "border-indigo-400/40 bg-indigo-500/15 text-indigo-200",
+    dot: "bg-indigo-400",
+  },
+  consumed: {
+    label: "Consumed",
+    badge: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
+    dot: "bg-emerald-400",
+  },
+  released: {
+    label: "Released",
+    badge: "border-slate-600 bg-slate-800 text-slate-300",
+    dot: "bg-slate-500",
+  },
+  revoked: {
+    label: "Revoked",
+    badge: "border-rose-500/30 bg-rose-500/10 text-rose-300",
+    dot: "bg-rose-400",
+  },
 };
 
 export function stateMeta(state: string): StateMeta {

@@ -11,16 +11,21 @@ import {
 
 interface RouterValue {
   pathname: string;
+  search: string;
   navigate: (to: string, options?: { replace?: boolean }) => void;
 }
 
 const RouterContext = createContext<RouterValue | null>(null);
 
 export function RouterProvider({ children }: { children: ReactNode }) {
-  const [pathname, setPathname] = useState(() => window.location.pathname);
+  const [location, setLocation] = useState(() => ({
+    pathname: window.location.pathname,
+    search: window.location.search,
+  }));
 
   useEffect(() => {
-    const handlePopState = () => setPathname(window.location.pathname);
+    const handlePopState = () =>
+      setLocation({ pathname: window.location.pathname, search: window.location.search });
     window.addEventListener("popstate", handlePopState);
     return () => window.removeEventListener("popstate", handlePopState);
   }, []);
@@ -31,10 +36,13 @@ export function RouterProvider({ children }: { children: ReactNode }) {
     } else {
       window.history.pushState({}, "", to);
     }
-    setPathname(window.location.pathname);
+    setLocation({ pathname: window.location.pathname, search: window.location.search });
   }, []);
 
-  const value = useMemo(() => ({ pathname, navigate }), [pathname, navigate]);
+  const value = useMemo(
+    () => ({ pathname: location.pathname, search: location.search, navigate }),
+    [location.pathname, location.search, navigate],
+  );
   return <RouterContext.Provider value={value}>{children}</RouterContext.Provider>;
 }
 
@@ -84,6 +92,11 @@ export type ConsoleRoute =
   | { page: "machines" }
   | { page: "tasks"; taskId: string | null }
   | { page: "approvals" }
+  | { page: "activity" }
+  | { page: "alerts" }
+  | { page: "leases" }
+  | { page: "messages" }
+  | { page: "checkpoints" }
   | { page: "not_found" };
 
 export function sessionPath(sessionId: string): string {
@@ -94,7 +107,7 @@ export function parseConsoleRoute(pathname: string): ConsoleRoute {
   const clean =
     pathname.length > 1 && pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
 
-  if (clean === "/console" || clean === "/console/sessions") {
+  if (clean === "/" || clean === "/console" || clean === "/console/sessions") {
     return { page: "sessions", sessionId: null };
   }
   if (clean.startsWith("/console/sessions/")) {
@@ -127,8 +140,23 @@ export function parseConsoleRoute(pathname: string): ConsoleRoute {
       return { page: "tasks", taskId };
     }
   }
-  if (clean === "/console/approvals") {
+  if (clean === "/console/approvals" || clean === "/console/gates") {
     return { page: "approvals" };
+  }
+  if (clean === "/console/activity" || clean === "/console/audit") {
+    return { page: "activity" };
+  }
+  if (clean === "/console/alerts") {
+    return { page: "alerts" };
+  }
+  if (clean === "/console/leases") {
+    return { page: "leases" };
+  }
+  if (clean === "/console/messages") {
+    return { page: "messages" };
+  }
+  if (clean === "/console/checkpoints") {
+    return { page: "checkpoints" };
   }
   return { page: "not_found" };
 }

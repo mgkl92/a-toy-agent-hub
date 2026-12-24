@@ -136,3 +136,46 @@ export function AlertIcon(props: IconProps) {
     </IconBase>
   );
 }
+
+export function ActivityIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M3 12h4l2.5-7 5 14L17 12h4" />
+    </IconBase>
+  );
+}
+
+export function AlertsIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M6 9a6 6 0 1 1 12 0c0 4 1.5 5.5 2 6H4c.5-.5 2-2 2-6Z" />
+      <path d="M10 19a2 2 0 0 0 4 0" />
+    </IconBase>
+  );
+}
+
+export function LeasesIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <circle cx="8" cy="15" r="3.5" />
+      <path d="m10.5 12.5 8-8M16 7l2 2M13.5 9.5l1.5 1.5" />
+    </IconBase>
+  );
+}
+
+export function MessagesIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <rect x="3.5" y="5.5" width="17" height="13" rx="2" />
+      <path d="m4 7 8 6 8-6" />
+    </IconBase>
+  );
+}
+
+export function CheckpointsIcon(props: IconProps) {
+  return (
+    <IconBase {...props}>
+      <path d="M6 4h12v16l-6-4-6 4V4Z" />
+    </IconBase>
+  );
+}

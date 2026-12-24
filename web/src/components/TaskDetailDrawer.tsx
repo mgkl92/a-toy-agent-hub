@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   cancelTask,
+  createPullRequest,
   describeError,
+  exportTaskCheckpoint,
   getTaskDetail,
   isUnauthorized,
+  refreshPullRequest,
+  rotateAttachCode,
 } from "../api";
 import { AppLink, sessionPath } from "../router";
 import {
@@ -95,6 +99,10 @@ export function TaskDetailDrawer({
   const [cancelling, setCancelling] = useState(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [attachCode, setAttachCode] = useState<string | null>(null);
+  const [checkpointPrompt, setCheckpointPrompt] = useState("");
 
   const load = useCallback(async () => {
     try {
@@ -117,6 +125,10 @@ export function TaskDetailDrawer({
     setDetail(null);
     setError(null);
     setActionError(null);
+    setActionNotice(null);
+    setBusyAction(null);
+    setAttachCode(null);
+    setCheckpointPrompt("");
     setConfirmCancel(false);
     setLocalTick(0);
   }, [taskId]);
@@ -152,6 +164,56 @@ export function TaskDetailDrawer({
     } finally {
       setCancelling(false);
     }
+  };
+
+  const runAction = async (key: string, action: () => Promise<string>) => {
+    setBusyAction(key);
+    setActionError(null);
+    setActionNotice(null);
+    try {
+      const notice = await action();
+      setActionNotice(notice);
+      setLocalTick((value) => value + 1);
+      onChanged();
+    } catch (actionFailure) {
+      if (isUnauthorized(actionFailure)) {
+        onUnauthorized();
+        return;
+      }
+      setActionError(describeError(actionFailure));
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRotateAttach = () => {
+    void runAction("attach", async () => {
+      const result = await rotateAttachCode(taskId);
+      setAttachCode(result.attach_code);
+      return `Rotated attach code for task #${taskId}.`;
+    });
+  };
+
+  const handleCreatePr = () => {
+    void runAction("pr", async () => {
+      await createPullRequest(taskId);
+      return `Pull request created for task #${taskId}.`;
+    });
+  };
+
+  const handleRefreshPr = () => {
+    void runAction("pr", async () => {
+      await refreshPullRequest(taskId);
+      return `Refreshed pull request for task #${taskId}.`;
+    });
+  };
+
+  const handleExportCheckpoint = () => {
+    void runAction("checkpoint", async () => {
+      const result = await exportTaskCheckpoint(taskId, checkpointPrompt);
+      setCheckpointPrompt("");
+      return `Exported checkpoint #${result.checkpoint.id} from task #${taskId}.`;
+    });
   };
 
   const pendingGates = detail?.gates.filter((gate) => gate.state === "pending") ?? [];
@@ -283,6 +345,92 @@ export function TaskDetailDrawer({
                 <p className="mt-2 whitespace-pre-wrap break-words text-sm leading-relaxed text-slate-200">
                   {detail.goal}
                 </p>
+              </section>
+
+              <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  Task actions
+                </h3>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  {detail.execution_mode === "attach" && detail.state === "pending" ? (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={handleRotateAttach}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      {busyAction === "attach" ? <Spinner className="h-3.5 w-3.5" /> : null}
+                      New attach code
+                    </button>
+                  ) : null}
+                  {detail.pull_request ? (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={handleRefreshPr}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      {busyAction === "pr" ? <Spinner className="h-3.5 w-3.5" /> : null}
+                      Refresh PR
+                    </button>
+                  ) : detail.branch ? (
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={handleCreatePr}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      {busyAction === "pr" ? <Spinner className="h-3.5 w-3.5" /> : null}
+                      Create PR
+                    </button>
+                  ) : null}
+                  {detail.owner_session ? (
+                    <div className="flex w-full flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={checkpointPrompt}
+                        onChange={(event) => setCheckpointPrompt(event.target.value)}
+                        placeholder="Optional system prompt for checkpoint"
+                        aria-label="Checkpoint system prompt"
+                        className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950/60 px-2.5 py-1.5 text-xs text-slate-200 placeholder:text-slate-600 focus:border-indigo-400/60 focus:outline-none sm:max-w-xs"
+                      />
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={handleExportCheckpoint}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        {busyAction === "checkpoint" ? (
+                          <Spinner className="h-3.5 w-3.5" />
+                        ) : null}
+                        Export checkpoint
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+                {attachCode !== null ? (
+                  <div className="mt-3 rounded-lg border border-indigo-400/30 bg-indigo-500/10 px-3 py-2">
+                    <div className="text-[11px] text-indigo-200">
+                      One-time attach code for task #{detail.id}:
+                    </div>
+                    <code className="mt-1 block break-all font-mono text-xs text-indigo-100">
+                      {attachCode}
+                    </code>
+                  </div>
+                ) : null}
+                {actionNotice !== null ? (
+                  <div className="mt-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+                    <span>{actionNotice}</span>
+                    {actionNotice.startsWith("Exported checkpoint") ? (
+                      <AppLink
+                        to="/console/checkpoints"
+                        className="ml-2 text-emerald-100 underline decoration-emerald-300/50 underline-offset-2 hover:text-white"
+                      >
+                        View checkpoints
+                      </AppLink>
+                    ) : null}
+                  </div>
+                ) : null}
               </section>
 
               <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">

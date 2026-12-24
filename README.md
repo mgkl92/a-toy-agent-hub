@@ -16,10 +16,10 @@ with the M0 proof notes in
 
 Implemented and exercised by the black-box test suite:
 
-- Hub HTTP API on Boost.Asio/Beast: `GET /healthz`, embedded legacy
-  WebUI (`/`, `/app.js`, `/app.css`), embedded v2 console
-  (`/console`, `/console/assets/app.js`, `/console/assets/app.css` with
-  browser-history fallback for `/console/...` routes), cookie login
+- Hub HTTP API on Boost.Asio/Beast: `GET /healthz`, embedded v2 console
+  (`/` and `/console`, `/console/assets/app.js`, `/console/assets/app.css`
+  with browser-history fallback for `/console/...` routes; the legacy v1
+  page and `/app.js`/`/app.css` routes are retired and return 404), cookie login
   `POST /api/login`, and JSON snapshots for machines, sessions, events,
   tasks, leases, gates, checkpoints, alerts and agent messages
   (`GET /api/messages`). Event
@@ -99,27 +99,42 @@ Implemented and exercised by the black-box test suite:
   `launch` and `attach` task creation remains the default when no mode or
   managed fields are supplied, and the worker `--runtime-command` path is
   unchanged.
-- Web console (M1b/M2/M3): `web/` is a typed React 19 + Vite + Tailwind CSS app
-  built by CMake (`npm ci` and `npm run build`) with production assets
+- Web console (M1b/M2/M3/M4): `web/` is a typed React 19 + Vite + Tailwind CSS
+  app built by CMake (`npm ci` and `npm run build`) with production assets
   embedded into the hub. Served at `/console`, it provides token login, a
-  persistent navigation shell (Sessions, Tasks, Machines, Approvals and a
-  Legacy console link), a separate read-only Observed sessions list for legacy
-  telemetry records, managed session creation for Git worktree or scratch
-  workspaces, durable conversation items with cursor pagination and live
+  persistent navigation shell (primary Sessions, Tasks, Machines, Approvals and
+  secondary Operations entries for Activity/Audit, Alerts, Leases, Messages and
+  Checkpoints; no v1 link), a separate read-only Observed sessions list for
+  legacy telemetry records with links to Activity and operator messaging,
+  managed session creation for Git worktree or scratch workspaces, durable
+  conversation items with cursor pagination and live
   `session_item`/`session_delta` merging, prompt/cancel/close controls,
   inline approval of session-scoped permission gates, workspace metadata and
   turns, a read-only Files tab (directory browser with text preview and
   structured binary/oversized states), a Diff tab (git status, untracked list
   and unified diff, with a scratch-workspace message), a Workspace tab with an
-  explicit remove-workspace action and refusal reasons, a Machines
-  descriptor view, a Tasks board with lifecycle columns (Pending, Claimed,
-  Running, Waiting gate, Done, Failed, Cancelled), a task creation modal that
-  defaults to managed-session execution with a legacy launch fallback, and a
-  task detail drawer linking the managed session, workspace Files/Diff tabs,
-  approvals, alerts and pull request. The Approvals page is a unified inbox
-  for pending task- and session-scoped gates with approve/deny actions and
-  recent decisions. The legacy v1 WebUI remains served at `/` for unmigrated
-  panels. CTest includes a `frontend_assets` check for the built bundle.
+  explicit remove-workspace action and refusal reasons, a Machines descriptor
+  view with explicit token revocation, a Tasks board with lifecycle columns
+  (Pending, Claimed, Running, Waiting gate, Done, Failed, Cancelled), a task
+  creation modal that defaults to managed-session execution with a legacy
+  launch fallback, and a task detail drawer linking the managed session,
+  workspace Files/Diff tabs, approvals, alerts, pull request, attach-code
+  rotation and checkpoint export. The Approvals page is a unified inbox for
+  pending task- and session-scoped gates with approve/deny actions and recent
+  decisions (also reachable at `/console/gates`). M4 migrations add:
+  Activity/Audit event search with machine/session/task/keyword filters, live
+  event tailing and a selected-session detail linking to messages and alerts;
+  an Alerts inbox with client-side state/type/machine/session/keyword filters,
+  live refresh, payload inspection and session/task links; a Leases ledger
+  with state/search filters and confirmed revocation; an Agent messages page
+  with operator compose form, observed/managed target suggestions and
+  state/machine/session/keyword filters; and a Checkpoints page with task
+  export, neutral payload inspection and destination-machine import with a
+  link to the imported session. `/console/audit` and `/console/gates` are
+  aliases. The legacy v1 page is retired: `/` serves the v2 console, the old
+  `/app.js` and `/app.css` routes return 404, and the v1 sources under
+  `src/hub/web/` remain untouched for reference. CTest includes a
+  `frontend_assets` check for the built bundle.
 - Worker WebSocket `/ws/worker`: bearer-token auth (with persisted revocation),
   `hello` → `welcome`, heartbeat, sequenced `events` batches deduped by the
   per-session `acked_seq` high-water cursor (retries/replays at or below it
@@ -130,24 +145,22 @@ Implemented and exercised by the black-box test suite:
   `task`, `lease`, `gate`, `checkpoint`, `alert`, `agent_message`,
   `managed_session`, `session_item` and `session_delta` notifications, bounded
   per-client queue that disconnects slow consumers.
-- WebUI panels surface the coordination workflow: create and cancel tasks,
-  inspect and revoke leases, and inspect the exact proposed operation JSON
-  before approving or denying a gate. Activity includes a Sessions browser
-  (metadata, owning task and sequence-ordered events), pending attach tasks
-  expose a rotatable attach code, checkpoints can be exported from the
-  selected task/session and imported onto a chosen machine, and agent
-  messages show sender/target sessions with queued/delivered/consumed state
-  and delivery/consumption timestamps plus client-side state, machine/session
-  and keyword filters that survive refreshes, and the Agent messages form
-  sends an operator message directly through `POST /api/messages` (a selected
-  session's Message button prefills the target machine/session fields).
-  Alerts offer `View session` and `View task` navigation, while session detail
-  and task cards list related alerts that highlight and scroll to the matching
-  entry in the alerts list. Alerts can be filtered client-side by state, type,
-  machine/session substring and keyword (matching id, type, machine/session/task
-  id, branch, message and details JSON); filters persist across snapshot
-  refreshes and live `alert` notifications, and the list shows `No alerts match
-  the current filters.` when alerts exist but are all filtered out.
+- Console operations (M4): create and cancel tasks, inspect and revoke leases,
+  rotate pending attach codes, create/refresh pull requests, and inspect the
+  exact proposed operation JSON before approving or denying a gate. Activity
+  supports full-text/keyword, machine, session and task filters with a live
+  event tail and a selected-session detail that links to messaging and alerts.
+  Alerts can be filtered client-side by state, type, machine/session substring
+  and keyword (matching id, type, machine/session/task id, branch, message and
+  details JSON) with `View session` and `View task` navigation. Agent messages
+  show sender/target sessions with queued/delivered/consumed state and
+  delivery/consumption timestamps, support client-side state/machine/session
+  and keyword filters, and the operator form sends a message directly through
+  `POST /api/messages` with observed/managed target suggestions (an observed
+  session's Message link prefills the target fields). Checkpoints can be
+  exported from a task with an optional system prompt, inspected as neutral
+  payloads, and imported onto a chosen machine with a link to the created
+  session.
 - SQLite (vendored 3.55.0 amalgamation) in WAL mode with the full schema
   (user_version 8, including workspace, managed-session, turn and session-item
   tables), an FTS5 event index, one database worker thread behind a bounded queue,
@@ -859,9 +872,10 @@ forwards arbitrary transcript events.
   frame builders.
 - `src/hub/` – hub executable, HTTP/WebSocket server, SQLite wrapper, ledger
   store, forge pull-request client, managed git hooks/audit ingestion and the
-  embedded legacy WebUI assets (`src/hub/web/`) plus `web_assets.cc`.
+  embedded UI assets (`src/hub/web/` retains the retired v1 sources;
+  `web_assets.cc` embeds both trees).
 - `web/` – React + Vite + Tailwind TypeScript console source, built into the
-  hub as the `/console` WebUI (`package.json`, `package-lock.json` and
+  hub as the `/` and `/console` WebUI (`package.json`, `package-lock.json` and
   `src/`).
 - `src/worker/` – worker executable, outbound WebSocket client, heartbeat and
   reconnect manager, durable event spool, loopback ingestion endpoint, task

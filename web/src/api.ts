@@ -1,12 +1,24 @@
 import type {
+  AgentMessage,
+  AlertRecord,
+  BulletActionResponse,
+  Checkpoint,
   CreateManagedSessionRequest,
   CreateManagedSessionResponse,
   CreateTaskRequest,
   CreateTaskResponse,
+  EventRecord,
+  ExportCheckpointResponse,
   Gate,
+  ImportCheckpointResponse,
+  Lease,
   Machine,
   ManagedSession,
   ObservedSession,
+  RevokeLeaseResponse,
+  RevokeMachineResponse,
+  RotateAttachCodeResponse,
+  SendAgentMessageResponse,
   SessionDetail,
   SessionItemPage,
   Task,
@@ -260,6 +272,125 @@ export function listGates(signal?: AbortSignal): Promise<Gate[]> {
 export function decideGate(gateId: number, approve: boolean): Promise<{ ok: boolean }> {
   return apiRequest<{ ok: boolean }>(
     `/api/gates/${gateId}/${approve ? "approve" : "deny"}`,
+    { method: "POST", body: {} },
+  );
+}
+
+export function revokeMachine(machineId: string): Promise<RevokeMachineResponse> {
+  return apiRequest<RevokeMachineResponse>(
+    `/api/machines/${encodeURIComponent(machineId)}/revoke`,
+    { method: "POST", body: {} },
+  );
+}
+
+export interface EventQuery {
+  q?: string;
+  machine_id?: string;
+  session_id?: string;
+  task_id?: string;
+  limit?: number;
+}
+
+export function listEvents(
+  query: EventQuery = {},
+  signal?: AbortSignal,
+): Promise<EventRecord[]> {
+  const params = new URLSearchParams();
+  params.set("limit", String(query.limit ?? 200));
+  if (query.q) {
+    params.set("q", query.q);
+  }
+  if (query.machine_id) {
+    params.set("machine_id", query.machine_id);
+  }
+  if (query.session_id) {
+    params.set("session_id", query.session_id);
+  }
+  if (query.task_id) {
+    params.set("task_id", query.task_id);
+  }
+  return apiRequest<EventRecord[]>(`/api/events?${params.toString()}`, { signal });
+}
+
+export function listAlerts(limit = 500, signal?: AbortSignal): Promise<AlertRecord[]> {
+  return apiRequest<AlertRecord[]>(`/api/alerts?limit=${encodeURIComponent(String(limit))}`, {
+    signal,
+  });
+}
+
+export function listLeases(signal?: AbortSignal): Promise<Lease[]> {
+  return apiRequest<Lease[]>("/api/leases", { signal });
+}
+
+export function revokeLease(leaseId: number): Promise<RevokeLeaseResponse> {
+  return apiRequest<RevokeLeaseResponse>(
+    `/api/leases/${encodeURIComponent(String(leaseId))}/revoke`,
+    { method: "POST", body: {} },
+  );
+}
+
+export function listAgentMessages(signal?: AbortSignal): Promise<AgentMessage[]> {
+  return apiRequest<AgentMessage[]>("/api/messages", { signal });
+}
+
+export function sendOperatorMessage(request: {
+  target_machine_id: string;
+  target_session_id: string;
+  body: string;
+}): Promise<SendAgentMessageResponse> {
+  return apiRequest<SendAgentMessageResponse>("/api/messages", {
+    method: "POST",
+    body: request,
+  });
+}
+
+export function listCheckpoints(signal?: AbortSignal): Promise<Checkpoint[]> {
+  return apiRequest<Checkpoint[]>("/api/checkpoints", { signal });
+}
+
+export function exportTaskCheckpoint(
+  taskId: number,
+  systemPrompt = "",
+): Promise<ExportCheckpointResponse> {
+  return apiRequest<ExportCheckpointResponse>(
+    `/api/tasks/${encodeURIComponent(String(taskId))}/checkpoint`,
+    {
+      method: "POST",
+      body: systemPrompt.trim().length > 0 ? { system_prompt: systemPrompt } : {},
+    },
+  );
+}
+
+export function importCheckpoint(
+  checkpointId: number,
+  machineId: string,
+): Promise<ImportCheckpointResponse> {
+  return apiRequest<ImportCheckpointResponse>(
+    `/api/checkpoints/${encodeURIComponent(String(checkpointId))}/import`,
+    { method: "POST", body: { machine_id: machineId } },
+  );
+}
+
+export function rotateAttachCode(taskId: number): Promise<RotateAttachCodeResponse> {
+  return apiRequest<RotateAttachCodeResponse>(
+    `/api/tasks/${encodeURIComponent(String(taskId))}/attach-code`,
+    { method: "POST", body: {} },
+  );
+}
+
+export function createPullRequest(
+  taskId: number,
+  request: { title?: string; body?: string } = {},
+): Promise<BulletActionResponse> {
+  return apiRequest<BulletActionResponse>(
+    `/api/tasks/${encodeURIComponent(String(taskId))}/pull-request`,
+    { method: "POST", body: request },
+  );
+}
+
+export function refreshPullRequest(taskId: number): Promise<BulletActionResponse> {
+  return apiRequest<BulletActionResponse>(
+    `/api/tasks/${encodeURIComponent(String(taskId))}/pull-request/refresh`,
     { method: "POST", body: {} },
   );
 }

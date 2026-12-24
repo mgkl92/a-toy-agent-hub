@@ -35,8 +35,15 @@ foreach(marker "Managed sessions" "Observed sessions" "New session" "Permission 
   endif()
 endforeach()
 
+foreach(marker "Activity" "Alerts" "Leases" "Messages" "Checkpoints" "Operator message" "Send message" "No alerts match the current filters." "No agent messages match the current filters." "No leases yet." "No checkpoints yet." "No gates yet." "Revoke token" "Confirm revoke" "New attach code" "Create PR" "Refresh PR" "Export checkpoint" "Neutral payload" "Destination machine id" "View session" "View task" "Search alerts" "Search messages" "Search leases" "/api/events" "/api/leases" "/api/checkpoints" "/api/messages" "/api/machines/")
+  string(FIND "${app_js}" "${marker}" marker_pos)
+  if(marker_pos EQUAL -1)
+    message(FATAL_ERROR "Built app.js is missing M4 marker: ${marker}")
+  endif()
+endforeach()
+
 file(READ "${css_file}" app_css)
-foreach(marker "bg-slate-950" "--tw-")
+foreach(marker "bg-slate-950" "--tw-" "console-shell")
   string(FIND "${app_css}" "${marker}" marker_pos)
   if(marker_pos EQUAL -1)
     message(FATAL_ERROR "Built app.css is missing marker: ${marker}")

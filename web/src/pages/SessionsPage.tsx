@@ -45,7 +45,7 @@ import {
   sessionWorkspaceSummary,
   shortId,
 } from "../format";
-import { sessionPath, useRouter } from "../router";
+import { AppLink, sessionPath, useRouter } from "../router";
 import type {
   Gate,
   HubNotification,
@@ -806,10 +806,10 @@ export function SessionsPage({
         {listScope === "observed" ? (
           <div className="mx-3 mt-3 rounded-lg border border-slate-800 bg-slate-900/40 px-3 py-2 text-[11px] leading-relaxed text-slate-500">
             Observed sessions are legacy telemetry-only records from Pi/Kilocode integrations; the
-            hub does not control their runtime. Inspect their events in the{" "}
-            <a href="/" className="text-indigo-300 hover:text-indigo-200">
-              legacy console
-            </a>
+            hub does not control their runtime. Inspect their events in{" "}
+            <AppLink to="/console/activity" className="text-indigo-300 hover:text-indigo-200">
+              Activity
+            </AppLink>
             .
           </div>
         ) : null}
@@ -916,37 +916,61 @@ export function SessionsPage({
                   }
                   return left.session_id.localeCompare(right.session_id);
                 })
-                .map((session) => (
-                  <div
-                    key={`${session.machine_id}:${session.session_id}`}
-                    className="rounded-xl border border-slate-800/70 bg-slate-900/40 p-3"
-                    title={session.working_dir}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className="truncate font-mono text-xs text-slate-200"
-                        title={session.session_id}
-                      >
-                        {shortId(session.session_id, 26)}
-                      </span>
-                      <span className="shrink-0 rounded-full border border-slate-700 bg-slate-800/70 px-2 py-0.5 text-[11px] text-slate-300">
-                        {session.state || "observed"}
-                      </span>
+                .map((session) => {
+                  const activityTarget = `/console/activity?${new URLSearchParams({
+                    machine_id: session.machine_id,
+                    session_id: session.session_id,
+                  }).toString()}`;
+                  const messageTarget = `/console/messages?${new URLSearchParams({
+                    target_machine_id: session.machine_id,
+                    target_session_id: session.session_id,
+                  }).toString()}`;
+                  return (
+                    <div
+                      key={`${session.machine_id}:${session.session_id}`}
+                      className="rounded-xl border border-slate-800/70 bg-slate-900/40 p-3"
+                      title={session.working_dir}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className="truncate font-mono text-xs text-slate-200"
+                          title={session.session_id}
+                        >
+                          {shortId(session.session_id, 26)}
+                        </span>
+                        <span className="shrink-0 rounded-full border border-slate-700 bg-slate-800/70 px-2 py-0.5 text-[11px] text-slate-300">
+                          {session.state || "observed"}
+                        </span>
+                      </div>
+                      <div className="mt-1.5 truncate text-xs text-slate-400">
+                        {session.machine_id} · {session.runtime || "unknown"}
+                        {session.label ? ` · ${session.label}` : ""}
+                      </div>
+                      <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                        <span>read-only · acked seq {session.acked_seq}</span>
+                        <span>
+                          {session.last_event_ms
+                            ? formatRelativeTime(session.last_event_ms)
+                            : "no events"}
+                        </span>
+                      </div>
+                      <div className="mt-2 flex items-center gap-3 text-[11px]">
+                        <AppLink
+                          to={activityTarget}
+                          className="text-indigo-300 transition hover:text-indigo-200"
+                        >
+                          View events
+                        </AppLink>
+                        <AppLink
+                          to={messageTarget}
+                          className="text-slate-400 transition hover:text-slate-200"
+                        >
+                          Message
+                        </AppLink>
+                      </div>
                     </div>
-                    <div className="mt-1.5 truncate text-xs text-slate-400">
-                      {session.machine_id} · {session.runtime || "unknown"}
-                      {session.label ? ` · ${session.label}` : ""}
-                    </div>
-                    <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-slate-500">
-                      <span>read-only · acked seq {session.acked_seq}</span>
-                      <span>
-                        {session.last_event_ms
-                          ? formatRelativeTime(session.last_event_ms)
-                          : "no events"}
-                      </span>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
             </div>
           )}
         </div>
