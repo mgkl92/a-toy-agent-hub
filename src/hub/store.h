@@ -331,6 +331,16 @@ boost::json::object ManagedSessionDetailToJson(
     const ManagedSessionDetail& detail);
 boost::json::object SessionItemRecordToJson(const SessionItemRecord& item);
 
+struct TaskDetailRecord {
+  TaskRecord task;
+  bool has_session = false;
+  ManagedSessionDetail session;
+  std::vector<GateRecord> gates;
+  std::vector<AlertRecord> alerts;
+};
+
+boost::json::object TaskDetailToJson(const TaskDetailRecord& detail);
+
 // Filters for the read-only event mirror snapshot.
 struct EventQuery {
   int limit = 200;
@@ -394,6 +404,15 @@ class Store {
   void CreateTaskAsync(NewTask task, ResultCompletion<TaskRecord> complete);
   void GetTaskAsync(std::int64_t task_id,
                     ResultCompletion<TaskRecord> complete);
+  void GetTaskDetailAsync(std::int64_t task_id,
+                          ResultCompletion<TaskDetailRecord> complete);
+  // Links a pending managed task to its provisioned managed session and
+  // marks it running.
+  void LinkManagedTaskAsync(std::int64_t task_id, std::string session_id,
+                            ResultCompletion<TaskRecord> complete);
+  // Updates a non-terminal managed task state, used when turn startup fails.
+  void UpdateManagedTaskStateAsync(std::int64_t task_id, std::string state,
+                                   ResultCompletion<TaskRecord> complete);
   // Links a freshly created forge pull request to a task that already has a
   // branch. A task can only have one associated pull request.
   void CreatePullRequestAsync(std::int64_t task_id, std::int64_t number,

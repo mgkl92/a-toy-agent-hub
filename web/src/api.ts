@@ -1,12 +1,16 @@
 import type {
   CreateManagedSessionRequest,
   CreateManagedSessionResponse,
+  CreateTaskRequest,
+  CreateTaskResponse,
   Gate,
   Machine,
   ManagedSession,
   ObservedSession,
   SessionDetail,
   SessionItemPage,
+  Task,
+  TaskDetail,
   WorkspaceFileContent,
   WorkspaceFileList,
   WorkspaceGitDiff,
@@ -222,6 +226,30 @@ export function removeManagedWorkspace(sessionId: string): Promise<WorkspaceRemo
   return apiRequest<WorkspaceRemoveResponse>(
     `/api/managed-sessions/${encodeURIComponent(sessionId)}/workspace`,
     { method: "DELETE" },
+  );
+}
+
+export function listTasks(signal?: AbortSignal): Promise<Task[]> {
+  return apiRequest<Task[]>("/api/tasks", { signal });
+}
+
+export function getTaskDetail(taskId: number, signal?: AbortSignal): Promise<TaskDetail> {
+  return apiRequest<TaskDetail>(`/api/tasks/${encodeURIComponent(String(taskId))}`, {
+    signal,
+  });
+}
+
+export function createTask(request: CreateTaskRequest): Promise<CreateTaskResponse> {
+  return apiRequest<CreateTaskResponse>("/api/tasks", {
+    method: "POST",
+    body: request,
+  });
+}
+
+export function cancelTask(taskId: number): Promise<{ ok: boolean; task: Task }> {
+  return apiRequest<{ ok: boolean; task: Task }>(
+    `/api/tasks/${encodeURIComponent(String(taskId))}/cancel`,
+    { method: "POST", body: {} },
   );
 }
 

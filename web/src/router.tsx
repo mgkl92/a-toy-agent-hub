@@ -82,7 +82,7 @@ export function AppLink({ to, className, title, children, onClick }: AppLinkProp
 export type ConsoleRoute =
   | { page: "sessions"; sessionId: string | null }
   | { page: "machines" }
-  | { page: "tasks" }
+  | { page: "tasks"; taskId: string | null }
   | { page: "approvals" }
   | { page: "not_found" };
 
@@ -113,7 +113,19 @@ export function parseConsoleRoute(pathname: string): ConsoleRoute {
     return { page: "machines" };
   }
   if (clean === "/console/tasks") {
-    return { page: "tasks" };
+    return { page: "tasks", taskId: null };
+  }
+  if (clean.startsWith("/console/tasks/")) {
+    const raw = clean.slice("/console/tasks/".length);
+    if (raw.length > 0 && !raw.includes("/")) {
+      let taskId = raw;
+      try {
+        taskId = decodeURIComponent(raw);
+      } catch {
+        // Keep the raw segment when percent-decoding fails.
+      }
+      return { page: "tasks", taskId };
+    }
   }
   if (clean === "/console/approvals") {
     return { page: "approvals" };

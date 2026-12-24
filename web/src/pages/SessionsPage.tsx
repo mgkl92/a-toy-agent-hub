@@ -72,6 +72,14 @@ type SessionScope = "managed" | "observed";
 const MAX_PROMPT_BYTES = 64 * 1024;
 const INITIAL_ITEM_PAGES = 10;
 
+function sessionTabFromLocation(): SessionTab {
+  const tab = new URLSearchParams(window.location.search).get("tab");
+  if (tab === "workspace" || tab === "files" || tab === "diff" || tab === "conversation") {
+    return tab;
+  }
+  return "conversation";
+}
+
 function itemTextEncoderBytes(value: string): number {
   return new TextEncoder().encode(value).length;
 }
@@ -168,7 +176,7 @@ export function SessionsPage({
 
   const [actionError, setActionError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
-  const [activeTab, setActiveTab] = useState<SessionTab>("conversation");
+  const [activeTab, setActiveTab] = useState<SessionTab>(() => sessionTabFromLocation());
   const [composerText, setComposerText] = useState("");
   const [sendingPrompt, setSendingPrompt] = useState(false);
   const [cancelling, setCancelling] = useState(false);
@@ -365,7 +373,7 @@ export function SessionsPage({
     setItemsLoadingMore(false);
     setActionError(null);
     setComposerText("");
-    setActiveTab("conversation");
+    setActiveTab(sessionTabFromLocation());
     stickToBottomRef.current = true;
 
     const loadDetailAndGates = async () => {
@@ -586,6 +594,17 @@ export function SessionsPage({
 
   const openSession = (id: string) => {
     navigate(sessionPath(id));
+  };
+
+  const selectTab = (tab: SessionTab) => {
+    setActiveTab(tab);
+    if (sessionId !== null) {
+      const target =
+        tab === "conversation"
+          ? sessionPath(sessionId)
+          : `${sessionPath(sessionId)}?tab=${tab}`;
+      window.history.replaceState({}, "", target);
+    }
   };
 
   const handleCreated = (session: ManagedSession) => {
@@ -1093,7 +1112,7 @@ export function SessionsPage({
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => setActiveTab(tab.id)}
+                  onClick={() => selectTab(tab.id)}
                   className={`relative px-3 py-2.5 text-xs font-medium transition ${
                     activeTab === tab.id
                       ? "text-slate-100"

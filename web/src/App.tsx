@@ -4,8 +4,10 @@ import { LoginScreen } from "./components/LoginScreen";
 import { Shell } from "./components/Shell";
 import { Spinner } from "./components/Spinner";
 import { MachinesPage } from "./pages/MachinesPage";
-import { ApprovalsPage, NotFoundPage, TasksPage } from "./pages/PlaceholderPages";
+import { ApprovalsPage } from "./pages/ApprovalsPage";
+import { NotFoundPage } from "./pages/PlaceholderPages";
 import { SessionsPage } from "./pages/SessionsPage";
+import { TasksPage } from "./pages/TasksPage";
 import { parseConsoleRoute, RouterProvider, useRouter } from "./router";
 import type { HubNotification, Machine } from "./types";
 import { useHubSocket } from "./useHubSocket";
@@ -155,9 +157,19 @@ function ConsoleApp() {
           onRefresh={() => void refreshMachines()}
         />
       ) : route.page === "tasks" ? (
-        <TasksPage />
+        <TasksPage
+          taskId={route.taskId}
+          machines={machines}
+          subscribeNotifications={subscribeNotifications}
+          reconnectTick={reconnectTick}
+          onUnauthorized={handleUnauthorized}
+        />
       ) : route.page === "approvals" ? (
-        <ApprovalsPage />
+        <ApprovalsPage
+          subscribeNotifications={subscribeNotifications}
+          reconnectTick={reconnectTick}
+          onUnauthorized={handleUnauthorized}
+        />
       ) : (
         <NotFoundPage />
       )}

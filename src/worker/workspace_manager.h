@@ -20,6 +20,7 @@ struct ManagedWorkspaceSpec {
   std::string repo_name;
   std::string repo_path;
   std::string base_ref;
+  std::string branch;
   std::string worktree_root;
   std::string git_command;
 };

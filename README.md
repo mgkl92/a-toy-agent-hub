@@ -80,7 +80,26 @@ Implemented and exercised by the black-box test suite:
   `invalid_request`, `session_not_found`, `workspace_not_ready`,
   `workspace_busy`, `worker_timeout`, `path_outside_workspace`,
   `file_too_large`, `binary_file` and `git_error`.
-- Web console (M1b): `web/` is a typed React 19 + Vite + Tailwind CSS app
+- Tasks and managed-session integration (M3): `POST /api/tasks` accepts
+  `"execution_mode": "managed"` (and infers managed mode when `machine_id`
+  and `runtime` are supplied). Before creating a managed task the hub
+  validates the machine, runtime and repository descriptors, then allocates
+  the task branch `agent/<machine_id>-<task_id>`, provisions a managed
+  session and Git worktree through the same runtime/workspace manager as
+  standalone sessions, links `owner_machine`, `owner_session` and `branch`,
+  and sends the task goal as the first session prompt. `GET /api/tasks/{id}`
+  returns the task plus linked `session`, `workspace`, `gates` and `alerts`;
+  `GET /api/tasks` includes linked `session_state` and `workspace_state` for
+  board cards. Task state follows its linked managed session: permission
+  requests move it to `waiting_gate` and gate decisions resume `running`,
+  turn completion maps to `done`/`failed`/`cancelled`, runtime loss or worker
+  disconnect marks it `failed`, and session close marks an active task
+  `cancelled`. Cancelling a managed task denies its pending session-scoped
+  gates and sends `session/cancel` to the worker (best effort). Legacy
+  `launch` and `attach` task creation remains the default when no mode or
+  managed fields are supplied, and the worker `--runtime-command` path is
+  unchanged.
+- Web console (M1b/M2/M3): `web/` is a typed React 19 + Vite + Tailwind CSS app
   built by CMake (`npm ci` and `npm run build`) with production assets
   embedded into the hub. Served at `/console`, it provides token login, a
   persistent navigation shell (Sessions, Tasks, Machines, Approvals and a
@@ -92,8 +111,14 @@ Implemented and exercised by the black-box test suite:
   turns, a read-only Files tab (directory browser with text preview and
   structured binary/oversized states), a Diff tab (git status, untracked list
   and unified diff, with a scratch-workspace message), a Workspace tab with an
-  explicit remove-workspace action and refusal reasons, and a Machines
-  descriptor view. The legacy v1 WebUI remains served at `/` for unmigrated
+  explicit remove-workspace action and refusal reasons, a Machines
+  descriptor view, a Tasks board with lifecycle columns (Pending, Claimed,
+  Running, Waiting gate, Done, Failed, Cancelled), a task creation modal that
+  defaults to managed-session execution with a legacy launch fallback, and a
+  task detail drawer linking the managed session, workspace Files/Diff tabs,
+  approvals, alerts and pull request. The Approvals page is a unified inbox
+  for pending task- and session-scoped gates with approve/deny actions and
+  recent decisions. The legacy v1 WebUI remains served at `/` for unmigrated
   panels. CTest includes a `frontend_assets` check for the built bundle.
 - Worker WebSocket `/ws/worker`: bearer-token auth (with persisted revocation),
   `hello` → `welcome`, heartbeat, sequenced `events` batches deduped by the
@@ -225,8 +250,10 @@ Implemented and exercised by the black-box test suite:
 - Hub-hosted bare repositories via `--git-repo NAME=PATH` (repeatable): on
   startup the hub installs a managed `pre-receive` hook that rejects pushes to
   configured protected branches (default `main`, `master`, extendable with
-  `--protected-branch NAME`), refs outside `agent/<machine_id>-<task_id>`,
-  deletions and non-fast-forward updates. The hook appends JSON audit lines
+  `--protected-branch NAME`), refs outside the task convention
+  `agent/<machine_id>-<task_id>` or standalone managed workspace convention
+  `agent/<machine_id>-w<workspace_id>`, deletions and non-fast-forward
+  updates. The hook appends JSON audit lines
   which the hub ingests idempotently into the ledger as `git_push_accepted` /
   `git_push_rejected` events under synthetic machine `hub-git` and session
   `git:<repo>`, including parsed `machine_id` and `task_id` when the branch

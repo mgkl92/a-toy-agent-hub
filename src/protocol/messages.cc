@@ -1964,6 +1964,9 @@ std::string BuildManagedSessionCreate(
   if (!request.base_ref.empty()) {
     object["base_ref"] = request.base_ref;
   }
+  if (!request.branch.empty()) {
+    object["branch"] = request.branch;
+  }
   object["runtime"] = request.runtime;
   SetCorrelationId(&object, correlation_id);
   return SerializeJson(object);
@@ -2001,6 +2004,31 @@ common::Result<ManagedSessionCreateRequest> ParseManagedSessionCreate(
         base_ref.error());
   }
   request.base_ref = std::move(base_ref).TakeValue();
+  auto branch = GetOptionalStringField(message, "branch");
+  if (!branch.ok()) {
+    return common::Result<ManagedSessionCreateRequest>::Failure(
+        branch.error());
+  }
+  request.branch = std::move(branch).TakeValue();
+  if (!request.branch.empty()) {
+    if (request.branch.size() > 256 ||
+        !request.branch.starts_with("agent/") ||
+        request.branch.find("..") != std::string::npos ||
+        request.branch.ends_with("/") ||
+        request.branch.ends_with(".") ||
+        request.branch.ends_with(".lock")) {
+      return common::Result<ManagedSessionCreateRequest>::Failure(
+          "invalid branch");
+    }
+    for (const char c : request.branch) {
+      const unsigned char byte = static_cast<unsigned char>(c);
+      if (byte <= 0x20 || byte == 0x7f || c == '\\' || c == '~' ||
+          c == '^' || c == ':' || c == '?' || c == '*' || c == '[') {
+        return common::Result<ManagedSessionCreateRequest>::Failure(
+            "invalid branch");
+      }
+    }
+  }
   if (request.workspace_kind == "git") {
     if (!IsValidResourceName(request.repo)) {
       return common::Result<ManagedSessionCreateRequest>::Failure(

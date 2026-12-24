@@ -42,6 +42,51 @@ const STATE_META: Record<string, StateMeta> = {
     badge: "border-slate-600 bg-slate-800 text-slate-300",
     dot: "bg-slate-500",
   },
+  pending: {
+    label: "Pending",
+    badge: "border-slate-600 bg-slate-800 text-slate-300",
+    dot: "bg-slate-400",
+  },
+  claimed: {
+    label: "Claimed",
+    badge: "border-sky-500/30 bg-sky-500/10 text-sky-300",
+    dot: "bg-sky-400",
+  },
+  done: {
+    label: "Done",
+    badge: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
+    dot: "bg-emerald-400",
+  },
+  cancelled: {
+    label: "Cancelled",
+    badge: "border-slate-600 bg-slate-800 text-slate-300",
+    dot: "bg-slate-500",
+  },
+  approved: {
+    label: "Approved",
+    badge: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
+    dot: "bg-emerald-400",
+  },
+  denied: {
+    label: "Denied",
+    badge: "border-rose-500/30 bg-rose-500/10 text-rose-300",
+    dot: "bg-rose-400",
+  },
+  expired: {
+    label: "Expired",
+    badge: "border-slate-600 bg-slate-800 text-slate-300",
+    dot: "bg-slate-500",
+  },
+  active: {
+    label: "Active",
+    badge: "border-rose-500/30 bg-rose-500/10 text-rose-300",
+    dot: "bg-rose-400",
+  },
+  resolved: {
+    label: "Resolved",
+    badge: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
+    dot: "bg-emerald-400",
+  },
 };
 
 export function stateMeta(state: string): StateMeta {

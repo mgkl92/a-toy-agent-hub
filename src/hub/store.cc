@@ -1631,6 +1631,33 @@ bool ExpirePendingSessionGatesOnDb(sqlite3* db, std::string_view session_id,
   return CheckStep(stmt.Step(), SQLITE_DONE, ec);
 }
 
+bool UpdateManagedTaskStateForSessionOnDb(sqlite3* db,
+                                          std::string_view session_id,
+                                          std::string_view from_state,
+                                          std::string_view to_state,
+                                          std::int64_t now_ms,
+                                          ErrorCode* ec) {
+  std::string sql =
+      "UPDATE tasks SET state = ?, updated_at_ms = ? "
+      "WHERE owner_session = ? AND execution_mode = 'managed' "
+      "AND state NOT IN ('done', 'failed', 'cancelled')";
+  if (!from_state.empty()) {
+    sql += " AND state = ?";
+  }
+  sql += ";";
+  SqliteStatement stmt = PrepareOn(db, sql, ec);
+  if (!stmt) {
+    return false;
+  }
+  stmt.BindText(1, to_state);
+  stmt.BindInt64(2, now_ms);
+  stmt.BindText(3, session_id);
+  if (!from_state.empty()) {
+    stmt.BindText(4, from_state);
+  }
+  return CheckStep(stmt.Step(), SQLITE_DONE, ec);
+}
+
 bool RefreshSessionRunningAfterGateOnDb(sqlite3* db,
                                         std::string_view session_id,
                                         std::int64_t now_ms,
@@ -1648,7 +1675,16 @@ bool RefreshSessionRunningAfterGateOnDb(sqlite3* db,
   stmt.BindInt64(1, now_ms);
   stmt.BindText(2, session_id);
   stmt.BindText(3, session_id);
-  return CheckStep(stmt.Step(), SQLITE_DONE, ec);
+  if (!CheckStep(stmt.Step(), SQLITE_DONE, ec)) {
+    return false;
+  }
+  if (sqlite3_changes(db) > 0) {
+    if (!UpdateManagedTaskStateForSessionOnDb(
+            db, session_id, "waiting_gate", "running", now_ms, ec)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool CompleteActiveTurnRuntimeLostOnDb(sqlite3* db,
@@ -1759,6 +1795,33 @@ boost::json::object TaskToJson(const TaskRecord& task) {
   } else {
     object["pull_request"] = nullptr;
   }
+  return object;
+}
+
+boost::json::object TaskDetailToJson(const TaskDetailRecord& detail) {
+  boost::json::object task_json = TaskToJson(detail.task);
+  boost::json::object object = task_json;
+  object["ok"] = true;
+  object["task"] = std::move(task_json);
+  if (detail.has_session) {
+    object["session"] = ManagedSessionDetailToJson(detail.session);
+    object["workspace"] =
+        WorkspaceToJson(detail.session.session.workspace);
+    object["session_id"] = detail.session.session.session_id;
+  } else {
+    object["session"] = nullptr;
+    object["workspace"] = nullptr;
+  }
+  boost::json::array gates;
+  for (const GateRecord& gate : detail.gates) {
+    gates.push_back(GateToJson(gate));
+  }
+  object["gates"] = std::move(gates);
+  boost::json::array alerts;
+  for (const AlertRecord& alert : detail.alerts) {
+    alerts.push_back(AlertToJson(alert));
+  }
+  object["alerts"] = std::move(alerts);
   return object;
 }
 
@@ -2989,10 +3052,15 @@ void Store::SnapshotTasksAsync(SnapshotCompletion complete) {
       [](SqliteConnection* db) {
         return QueryRows(
             db,
-            "SELECT id, title, goal, repo, base_ref, branch, "
-            "required_capabilities_json, path_scope_json, state, owner_machine, "
-            "owner_session, created_at_ms, updated_at_ms, execution_mode, "
-            "pull_request_json FROM tasks ORDER BY id DESC;",
+            "SELECT t.id, t.title, t.goal, t.repo, t.base_ref, t.branch, "
+            "t.required_capabilities_json, t.path_scope_json, t.state, "
+            "t.owner_machine, t.owner_session, t.created_at_ms, "
+            "t.updated_at_ms, t.execution_mode, t.pull_request_json, "
+            "COALESCE(ms.state, ''), COALESCE(w.state, '') "
+            "FROM tasks t "
+            "LEFT JOIN managed_sessions ms ON ms.session_id = t.owner_session "
+            "LEFT JOIN workspaces w ON w.id = ms.workspace_id "
+            "ORDER BY t.id DESC;",
             [](SqliteStatement&) {},
             [](SqliteStatement& stmt) -> boost::json::value {
               boost::json::object object;
@@ -3019,6 +3087,8 @@ void Store::SnapshotTasksAsync(SnapshotCompletion complete) {
               } else {
                 object["pull_request"] = nullptr;
               }
+              object["session_state"] = stmt.ColumnText(15);
+              object["workspace_state"] = stmt.ColumnText(16);
               return boost::json::value(std::move(object));
             });
       },
@@ -3976,6 +4046,17 @@ void Store::CompleteManagedTurnAsync(
             return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
           }
         }
+        std::string task_state = "done";
+        if (completed.stop_reason == "cancelled") {
+          task_state = "cancelled";
+        } else if (completed.stop_reason == "error" ||
+                   completed.stop_reason == "runtime_lost") {
+          task_state = "failed";
+        }
+        if (!UpdateManagedTaskStateForSessionOnDb(
+                db, completed.session_id, "", task_state, now_ms, &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+        }
         if (!ExpirePendingSessionGatesOnDb(db, completed.session_id, now_ms,
                                            &ec)) {
           return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
@@ -4049,6 +4130,10 @@ void Store::MarkManagedSessionLostAsync(
                                                message, now_ms, &ec)) {
           return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
         }
+        if (!UpdateManagedTaskStateForSessionOnDb(
+                db, lost.session_id, "", "failed", now_ms, &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
+        }
         if (!CommitTransaction(db, &ec)) {
           return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
         }
@@ -4117,6 +4202,11 @@ void Store::MarkConnectionManagedSessionsLostAsync(
           if (!CompleteActiveTurnRuntimeLostOnDb(
                   db, session, "runtime_lost", "worker connection closed",
                   now_ms, &ec)) {
+            return RollbackDbFailure<std::vector<std::string>>(
+                db, ec.message());
+          }
+          if (!UpdateManagedTaskStateForSessionOnDb(
+                  db, session_id, "", "failed", now_ms, &ec)) {
             return RollbackDbFailure<std::vector<std::string>>(
                 db, ec.message());
           }
@@ -4219,6 +4309,10 @@ void Store::CloseManagedSessionAsync(
           if (!CheckStep(session_stmt.Step(), SQLITE_DONE, &ec)) {
             return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
           }
+        }
+        if (!UpdateManagedTaskStateForSessionOnDb(
+                db, session_id, "", "cancelled", now_ms, &ec)) {
+          return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
         }
         if (!CommitTransaction(db, &ec)) {
           return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
@@ -4485,6 +4579,11 @@ void Store::RequestSessionPermissionAsync(
             return RollbackBusinessFailure<GatePendingResult>(
                 db, "invalid_state", "session state changed");
           }
+        }
+        if (!UpdateManagedTaskStateForSessionOnDb(
+                db, request.session_id, "running", "waiting_gate", now_ms,
+                &ec)) {
+          return RollbackDbFailure<GatePendingResult>(db, ec.message());
         }
         GatePendingResult result;
         if (!LoadGateById(db, gate_id, &result.gate, &found, &ec)) {
@@ -5223,6 +5322,229 @@ void Store::GetTaskAsync(std::int64_t task_id,
         if (!found) {
           return common::Result<TaskRecord>::Failure("task_not_found",
                                                      "task not found");
+        }
+        return common::Result<TaskRecord>::Success(std::move(task));
+      },
+      std::move(complete));
+}
+
+void Store::GetTaskDetailAsync(
+    std::int64_t task_id, ResultCompletion<TaskDetailRecord> complete) {
+  SubmitDb<TaskDetailRecord>(
+      [task_id](sqlite3* db) {
+        ErrorCode ec;
+        TaskRecord task;
+        bool found = false;
+        if (!LoadTaskById(db, task_id, &task, &found, &ec)) {
+          return common::Result<TaskDetailRecord>::Failure(ec.message());
+        }
+        if (!found) {
+          return common::Result<TaskDetailRecord>::Failure(
+              "task_not_found", "task not found");
+        }
+        TaskDetailRecord detail;
+        detail.task = task;
+        if (!task.owner_session.empty()) {
+          ManagedSessionRecord session;
+          bool session_found = false;
+          if (!LoadManagedSessionById(db, task.owner_session, &session,
+                                      &session_found, &ec)) {
+            return common::Result<TaskDetailRecord>::Failure(ec.message());
+          }
+          if (session_found) {
+            detail.has_session = true;
+            detail.session.session = std::move(session);
+            if (!LoadManagedSessionTurns(db, task.owner_session,
+                                         &detail.session.turns, &ec)) {
+              return common::Result<TaskDetailRecord>::Failure(ec.message());
+            }
+          }
+        }
+        {
+          SqliteStatement gates_stmt = PrepareOn(
+              db,
+              "SELECT id, task_id, machine_id, session_id, operation_json, "
+              "risk_reason, state, decided_by, decided_at_ms, created_at_ms "
+              "FROM gates WHERE task_id = ? OR "
+              "(task_id = 0 AND session_id = ? AND session_id != '') "
+              "ORDER BY id DESC LIMIT 100;",
+              &ec);
+          if (!gates_stmt) {
+            return common::Result<TaskDetailRecord>::Failure(ec.message());
+          }
+          gates_stmt.BindInt64(1, task_id);
+          gates_stmt.BindText(2, task.owner_session);
+          int rc = SQLITE_OK;
+          while ((rc = gates_stmt.Step()) == SQLITE_ROW) {
+            detail.gates.push_back(ReadGateRow(gates_stmt));
+          }
+          if (rc != SQLITE_DONE) {
+            return common::Result<TaskDetailRecord>::Failure(
+                SqlError(rc).message());
+          }
+        }
+        {
+          SqliteStatement alerts_stmt = PrepareOn(
+              db,
+              AlertSelectSql(
+                  "FROM alerts WHERE task_id = ? OR "
+                  "(machine_id = ? AND session_id = ? AND session_id != '') "
+                  "ORDER BY CASE WHEN state = 'active' THEN 0 ELSE 1 END, "
+                  "last_triggered_at_ms DESC, id DESC LIMIT 100;"),
+              &ec);
+          if (!alerts_stmt) {
+            return common::Result<TaskDetailRecord>::Failure(ec.message());
+          }
+          alerts_stmt.BindInt64(1, task_id);
+          alerts_stmt.BindText(2, task.owner_machine);
+          alerts_stmt.BindText(3, task.owner_session);
+          int rc = SQLITE_OK;
+          while ((rc = alerts_stmt.Step()) == SQLITE_ROW) {
+            detail.alerts.push_back(ReadAlertRow(alerts_stmt));
+          }
+          if (rc != SQLITE_DONE) {
+            return common::Result<TaskDetailRecord>::Failure(
+                SqlError(rc).message());
+          }
+        }
+        return common::Result<TaskDetailRecord>::Success(std::move(detail));
+      },
+      std::move(complete));
+}
+
+void Store::LinkManagedTaskAsync(
+    std::int64_t task_id, std::string session_id,
+    ResultCompletion<TaskRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<TaskRecord>(
+      [task_id, session_id = std::move(session_id), now_ms](
+          sqlite3* db) mutable {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<TaskRecord>::Failure(ec.message());
+        }
+        TaskRecord task;
+        bool found = false;
+        if (!LoadTaskById(db, task_id, &task, &found, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<TaskRecord>(
+              db, "task_not_found", "task not found");
+        }
+        if (task.execution_mode != protocol::kExecutionModeManaged) {
+          return RollbackBusinessFailure<TaskRecord>(
+              db, "invalid_state", "task is not a managed task");
+        }
+        if (IsTerminalTaskState(task.state)) {
+          return RollbackBusinessFailure<TaskRecord>(
+              db, "invalid_state", "task is already " + task.state);
+        }
+        ManagedSessionRecord session;
+        bool session_found = false;
+        if (!LoadManagedSessionById(db, session_id, &session, &session_found,
+                                    &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        if (!session_found) {
+          return RollbackBusinessFailure<TaskRecord>(
+              db, "session_not_found", "managed session not found");
+        }
+        if (session.state == "provisioning" || session.state == "failed" ||
+            (session.workspace.kind == "git" &&
+             session.workspace.branch.empty())) {
+          return RollbackBusinessFailure<TaskRecord>(
+              db, "invalid_state", "managed session is not ready");
+        }
+        {
+          SqliteStatement stmt = PrepareOn(
+              db,
+              "UPDATE tasks SET owner_machine = ?, owner_session = ?, "
+              "branch = ?, state = 'running', updated_at_ms = ? "
+              "WHERE id = ? AND state = 'pending';",
+              &ec);
+          if (!stmt) {
+            return RollbackDbFailure<TaskRecord>(db, ec.message());
+          }
+          stmt.BindText(1, session.machine_id);
+          stmt.BindText(2, session_id);
+          stmt.BindText(3, session.workspace.branch);
+          stmt.BindInt64(4, now_ms);
+          stmt.BindInt64(5, task_id);
+          if (!CheckStep(stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<TaskRecord>(db, ec.message());
+          }
+          if (sqlite3_changes(db) != 1) {
+            return RollbackBusinessFailure<TaskRecord>(
+                db, "invalid_state", "task state changed");
+          }
+        }
+        TaskRecord updated;
+        if (!LoadTaskById(db, task_id, &updated, &found, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackDbFailure<TaskRecord>(db, "updated task not found");
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        return common::Result<TaskRecord>::Success(std::move(updated));
+      },
+      std::move(complete));
+}
+
+void Store::UpdateManagedTaskStateAsync(
+    std::int64_t task_id, std::string state,
+    ResultCompletion<TaskRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<TaskRecord>(
+      [task_id, state = std::move(state), now_ms](sqlite3* db) mutable {
+        if (state != "failed" && state != "cancelled") {
+          return common::Result<TaskRecord>::Failure(
+              "invalid_request", "unsupported managed task state");
+        }
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<TaskRecord>::Failure(ec.message());
+        }
+        TaskRecord task;
+        bool found = false;
+        if (!LoadTaskById(db, task_id, &task, &found, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<TaskRecord>(
+              db, "task_not_found", "task not found");
+        }
+        if (task.execution_mode != protocol::kExecutionModeManaged) {
+          return RollbackBusinessFailure<TaskRecord>(
+              db, "invalid_state", "task is not a managed task");
+        }
+        if (!IsTerminalTaskState(task.state)) {
+          SqliteStatement stmt = PrepareOn(
+              db,
+              "UPDATE tasks SET state = ?, updated_at_ms = ? "
+              "WHERE id = ? AND state NOT IN ('done', 'failed', 'cancelled');",
+              &ec);
+          if (!stmt) {
+            return RollbackDbFailure<TaskRecord>(db, ec.message());
+          }
+          stmt.BindText(1, state);
+          stmt.BindInt64(2, now_ms);
+          stmt.BindInt64(3, task_id);
+          if (!CheckStep(stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<TaskRecord>(db, ec.message());
+          }
+        }
+        if (!LoadTaskById(db, task_id, &task, &found, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackDbFailure<TaskRecord>(db, "updated task not found");
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<TaskRecord>(db, ec.message());
         }
         return common::Result<TaskRecord>::Success(std::move(task));
       },
@@ -5973,16 +6295,21 @@ void Store::CancelTaskAsync(std::int64_t task_id,
           SqliteStatement gates_stmt = PrepareOn(
               db,
               "UPDATE gates SET state = 'denied', decided_by = "
-              "'task_cancelled', decided_at_ms = ? WHERE task_id = ? AND "
-              "state = 'pending' RETURNING id, task_id, machine_id, "
-              "session_id, operation_json, risk_reason, state, decided_by, "
-              "decided_at_ms, created_at_ms;",
+              "'task_cancelled', decided_at_ms = ? WHERE state = 'pending' "
+              "AND (task_id = ? OR (task_id = 0 AND session_id = ? AND "
+              "session_id != '')) "
+              "RETURNING id, task_id, machine_id, session_id, operation_json, "
+              "risk_reason, state, decided_by, decided_at_ms, created_at_ms;",
               &ec);
           if (!gates_stmt) {
             return RollbackDbFailure<TaskCancelResult>(db, ec.message());
           }
           gates_stmt.BindInt64(1, now_ms);
           gates_stmt.BindInt64(2, task_id);
+          gates_stmt.BindText(
+              3, task.execution_mode == protocol::kExecutionModeManaged
+                     ? std::string_view(task.owner_session)
+                     : std::string_view());
           int rc = SQLITE_OK;
           while ((rc = gates_stmt.Step()) == SQLITE_ROW) {
             result.denied_gates.push_back(ReadGateRow(gates_stmt));

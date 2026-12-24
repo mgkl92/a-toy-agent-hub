@@ -241,6 +241,7 @@ class ManagedSessionHost
     spec.repo_name = request_.repo;
     spec.repo_path = repo_path_;
     spec.base_ref = request_.base_ref;
+    spec.branch = request_.branch;
     spec.worktree_root = config_->worktree_root;
     spec.git_command = config_->git_command;
     auto workspace = co_await PrepareManagedWorkspace(&process_executor_, spec);

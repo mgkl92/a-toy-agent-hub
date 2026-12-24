@@ -30,6 +30,7 @@ inline constexpr int kMaxWorkspaceTreeEntries = 2000;
 inline constexpr std::string_view kCorrelationIdField = "correlation_id";
 inline constexpr std::string_view kExecutionModeLaunch = "launch";
 inline constexpr std::string_view kExecutionModeAttach = "attach";
+inline constexpr std::string_view kExecutionModeManaged = "managed";
 // Reserved sender identity for operator-originated agent messages.
 inline constexpr std::string_view kHubOperatorMachineId = "hub";
 inline constexpr std::string_view kHubOperatorSessionId = "operator";
@@ -342,6 +343,7 @@ struct ManagedSessionCreateRequest {
   std::string workspace_kind = "git";
   std::string repo;
   std::string base_ref;
+  std::string branch;
   std::string runtime;
 };
 

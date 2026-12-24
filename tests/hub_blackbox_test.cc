@@ -1658,6 +1658,48 @@ class HubBlackBoxTest : public ::testing::Test {
     }
   }
 
+  bool CreateManagedTask(const std::string& cookie,
+                         const std::string& title,
+                         const std::string& goal,
+                         const std::string& repo,
+                         const std::string& machine_id,
+                         const std::string& runtime,
+                         HttpResponse* response) {
+    boost::json::object body;
+    body["title"] = title;
+    body["goal"] = goal;
+    body["repo"] = repo;
+    body["base_ref"] = "main";
+    body["execution_mode"] = "managed";
+    body["machine_id"] = machine_id;
+    body["runtime"] = runtime;
+    return PostApi(cookie, "/api/tasks", protocol::SerializeJson(body),
+                   response);
+  }
+
+  bool WaitForTaskState(const std::string& cookie, std::int64_t task_id,
+                        const std::string& expected_state,
+                        std::chrono::milliseconds timeout,
+                        boost::json::object* out = nullptr) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      boost::json::value value;
+      if (GetApiJson(cookie, "/api/tasks/" + std::to_string(task_id),
+                     &value) &&
+          value.is_object() &&
+          StringFieldOrEmpty(value.as_object(), "state") == expected_state) {
+        if (out != nullptr) {
+          *out = value.as_object();
+        }
+        return true;
+      }
+      if (std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+  }
+
   bool InitGitRepo(const std::string& git_path,
                    const std::string& repo_path) {
     std::error_code ec;
@@ -9623,6 +9665,390 @@ TEST_F(HubBlackBoxTest, ManagedSessionUiNotifications) {
   EXPECT_TRUE(saw_managed_session);
   EXPECT_TRUE(saw_session_item);
   EXPECT_TRUE(saw_session_delta);
+}
+
+TEST_F(HubBlackBoxTest, ManagedTaskLaunchLinksSessionWorkspaceAndDetail) {
+  if (agent_hub::tests::g_node_bin.empty() ||
+      agent_hub::tests::g_fake_acp_agent.empty()) {
+    GTEST_SKIP() << "node and fake ACP agent are required";
+  }
+  const std::string git_path = FindExecutableOnPath("git");
+  ASSERT_FALSE(git_path.empty());
+  const std::string repo_path = temp_dir_ + "/m3_repo";
+  ASSERT_TRUE(InitGitRepo(git_path, repo_path));
+  const std::string worktree_root = temp_dir_ + "/m3_worktrees";
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartManagedWorker(
+      "success", {"--repo", "demo=" + repo_path, "--git-command", git_path,
+                   "--worktree-root", worktree_root}));
+  ASSERT_TRUE(WaitForWorkerIngestReady(
+      worker_ingest_port_, std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr));
+
+  // Invalid managed target is rejected before a task is created.
+  HttpResponse response;
+  ASSERT_TRUE(CreateManagedTask(cookie, "Bad managed task", "work", "demo",
+                                "machine-a", "missing-runtime", &response));
+  EXPECT_EQ(response.status, 400u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "runtime_unavailable");
+  boost::json::value tasks_snapshot;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/tasks", &tasks_snapshot));
+  ASSERT_TRUE(tasks_snapshot.is_array());
+  EXPECT_TRUE(tasks_snapshot.get_array().empty());
+
+  ASSERT_TRUE(CreateManagedTask(cookie, "Managed task", "do the work",
+                                "demo", "machine-a", "fake", &response));
+  ASSERT_EQ(response.status, 200u)
+      << response.body << "\n"
+      << ReadFileOrEmpty(worker_log_path_);
+  const boost::json::object created = ParseObject(response.body);
+  const boost::json::object task = ObjectField(created, "task");
+  const boost::json::object session = ObjectField(created, "session");
+  const std::int64_t task_id = IntField(task, "id");
+  const std::string session_id = StringField(session, "session_id");
+  ASSERT_GT(task_id, 0);
+  ASSERT_FALSE(session_id.empty());
+  EXPECT_EQ(StringField(task, "execution_mode"), "managed");
+  const std::string created_state = StringField(task, "state");
+  EXPECT_TRUE(created_state == "running" || created_state == "done")
+      << created_state;
+  EXPECT_EQ(StringField(task, "owner_machine"), "machine-a");
+  EXPECT_EQ(StringField(task, "owner_session"), session_id);
+  const std::string expected_branch =
+      "agent/machine-a-" + std::to_string(task_id);
+  EXPECT_EQ(StringField(task, "branch"), expected_branch);
+  const boost::json::object workspace = ObjectField(session, "workspace");
+  const std::int64_t workspace_id = IntField(session, "workspace_id");
+  EXPECT_GT(workspace_id, 0);
+  EXPECT_EQ(StringField(workspace, "kind"), "git");
+  EXPECT_EQ(StringField(workspace, "repo"), "demo");
+  EXPECT_EQ(StringField(workspace, "base_ref"), "main");
+  EXPECT_EQ(StringField(workspace, "branch"), expected_branch);
+  const std::filesystem::path expected_worktree =
+      std::filesystem::path(worktree_root) / "demo" /
+      ("machine-a-w" + std::to_string(workspace_id));
+  std::error_code ec;
+  EXPECT_TRUE(std::filesystem::is_directory(expected_worktree, ec))
+      << expected_worktree.string();
+  EXPECT_TRUE(std::filesystem::exists(expected_worktree / "README.md", ec));
+
+  boost::json::object detail;
+  ASSERT_TRUE(WaitForTaskState(cookie, task_id, "done",
+                               std::chrono::seconds(10), &detail))
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_EQ(StringField(detail, "title"), "Managed task");
+  EXPECT_EQ(StringField(detail, "state"), "done");
+  EXPECT_EQ(IntField(detail, "id"), task_id);
+  const boost::json::object nested_task = ObjectField(detail, "task");
+  EXPECT_EQ(IntField(nested_task, "id"), task_id);
+  EXPECT_EQ(StringField(nested_task, "owner_session"), session_id);
+  const boost::json::object detail_session = ObjectField(detail, "session");
+  EXPECT_EQ(StringField(detail_session, "session_id"), session_id);
+  const boost::json::object detail_workspace =
+      ObjectField(detail, "workspace");
+  EXPECT_EQ(StringField(detail_workspace, "branch"), expected_branch);
+  EXPECT_TRUE(detail.if_contains("gates") != nullptr &&
+              detail.at("gates").is_array());
+  EXPECT_TRUE(detail.if_contains("alerts") != nullptr &&
+              detail.at("alerts").is_array());
+  boost::json::object idle_session;
+  ASSERT_TRUE(WaitForManagedSessionState(cookie, session_id, "idle",
+                                         std::chrono::seconds(10),
+                                         &idle_session));
+  EXPECT_EQ(StringField(ObjectField(idle_session, "workspace"), "branch"),
+            expected_branch);
+
+  // The task snapshot exposes linked session and workspace state for the
+  // board.
+  ASSERT_TRUE(GetApiJson(cookie, "/api/tasks", &tasks_snapshot));
+  ASSERT_TRUE(tasks_snapshot.is_array());
+  ASSERT_EQ(tasks_snapshot.get_array().size(), 1u);
+  const boost::json::object listed =
+      tasks_snapshot.get_array().front().as_object();
+  EXPECT_EQ(StringField(listed, "execution_mode"), "managed");
+  EXPECT_EQ(StringField(listed, "owner_session"), session_id);
+  EXPECT_EQ(StringField(listed, "session_state"), "idle");
+  EXPECT_EQ(StringField(listed, "workspace_state"), "ready");
+
+  // Legacy task creation without a mode stays on the launch path.
+  boost::json::object legacy_body;
+  legacy_body["title"] = "Legacy task";
+  legacy_body["goal"] = "legacy work";
+  legacy_body["repo"] = "demo";
+  legacy_body["base_ref"] = "main";
+  legacy_body["required_capabilities"] = boost::json::array();
+  boost::json::array scopes;
+  scopes.push_back("src/**");
+  legacy_body["path_scope"] = std::move(scopes);
+  ASSERT_TRUE(PostApi(cookie, "/api/tasks", protocol::SerializeJson(legacy_body),
+                      &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const boost::json::object legacy_task =
+      ObjectField(ParseObject(response.body), "task");
+  EXPECT_EQ(StringField(legacy_task, "execution_mode"), "launch");
+  EXPECT_EQ(StringField(legacy_task, "state"), "pending");
+  EXPECT_EQ(StringField(legacy_task, "owner_session"), "");
+
+  // Unknown task detail returns a structured 404.
+  ASSERT_TRUE(GetApi(cookie, "/api/tasks/999999", &response));
+  EXPECT_EQ(response.status, 404u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"), "task_not_found");
+}
+
+TEST_F(HubBlackBoxTest, ManagedTaskPermissionGateApprovalAndCancellation) {
+  if (agent_hub::tests::g_node_bin.empty() ||
+      agent_hub::tests::g_fake_acp_agent.empty()) {
+    GTEST_SKIP() << "node and fake ACP agent are required";
+  }
+  const std::string git_path = FindExecutableOnPath("git");
+  ASSERT_FALSE(git_path.empty());
+  const std::string repo_path = temp_dir_ + "/m3_gate_repo";
+  ASSERT_TRUE(InitGitRepo(git_path, repo_path));
+  const std::string worktree_root = temp_dir_ + "/m3_gate_worktrees";
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartManagedWorker(
+      "permission", {"--repo", "demo=" + repo_path, "--git-command", git_path,
+                      "--worktree-root", worktree_root}));
+  ASSERT_TRUE(WaitForWorkerIngestReady(
+      worker_ingest_port_, std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr));
+
+  HttpResponse response;
+  ASSERT_TRUE(CreateManagedTask(cookie, "Gate task", "ask permission",
+                                "demo", "machine-a", "fake", &response));
+  ASSERT_EQ(response.status, 200u)
+      << response.body << "\n"
+      << ReadFileOrEmpty(worker_log_path_);
+  const boost::json::object created = ParseObject(response.body);
+  const std::int64_t task_id = IntField(ObjectField(created, "task"), "id");
+  const std::string session_id =
+      StringField(ObjectField(created, "session"), "session_id");
+
+  boost::json::object waiting_detail;
+  ASSERT_TRUE(WaitForTaskState(cookie, task_id, "waiting_gate",
+                              std::chrono::seconds(10), &waiting_detail))
+      << ReadFileOrEmpty(worker_log_path_);
+  const boost::json::value* gates_value = waiting_detail.if_contains("gates");
+  ASSERT_NE(gates_value, nullptr);
+  ASSERT_TRUE(gates_value->is_array());
+  std::int64_t gate_id = 0;
+  for (const boost::json::value& item : gates_value->get_array()) {
+    if (!item.is_object()) {
+      continue;
+    }
+    const boost::json::object& gate = item.as_object();
+    if (StringFieldOrEmpty(gate, "state") == "pending" &&
+        IntField(gate, "task_id") == 0 &&
+        StringFieldOrEmpty(gate, "session_id") == session_id) {
+      gate_id = IntField(gate, "id");
+      break;
+    }
+  }
+  ASSERT_GT(gate_id, 0);
+  boost::json::value gates_snapshot;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/gates", &gates_snapshot));
+  ASSERT_TRUE(gates_snapshot.is_array());
+  bool found_in_snapshot = false;
+  for (const boost::json::value& item : gates_snapshot.get_array()) {
+    if (item.is_object() && IntField(item.as_object(), "id") == gate_id) {
+      found_in_snapshot = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_in_snapshot);
+  boost::json::object waiting_session;
+  ASSERT_TRUE(WaitForManagedSessionState(cookie, session_id, "waiting_gate",
+                                         std::chrono::seconds(10),
+                                         &waiting_session));
+
+  ASSERT_TRUE(PostApi(cookie, "/api/gates/" + std::to_string(gate_id) +
+                                  "/approve", "{}", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  boost::json::object done_detail;
+  ASSERT_TRUE(WaitForTaskState(cookie, task_id, "done",
+                               std::chrono::seconds(10), &done_detail))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForManagedSessionState(cookie, session_id, "idle",
+                                         std::chrono::seconds(10), nullptr));
+  bool approved = false;
+  for (const boost::json::value& item : done_detail.at("gates").get_array()) {
+    if (item.is_object() && IntField(item.as_object(), "id") == gate_id) {
+      approved = StringFieldOrEmpty(item.as_object(), "state") == "approved";
+    }
+  }
+  EXPECT_TRUE(approved);
+
+  // Cancelling a managed task while it waits on a gate denies that gate.
+  ASSERT_TRUE(CreateManagedTask(cookie, "Cancel gate task", "ask permission",
+                                "demo", "machine-a", "fake", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const boost::json::object cancel_created = ParseObject(response.body);
+  const std::int64_t cancel_task_id =
+      IntField(ObjectField(cancel_created, "task"), "id");
+  const std::string cancel_session_id =
+      StringField(ObjectField(cancel_created, "session"), "session_id");
+  boost::json::object cancel_waiting;
+  ASSERT_TRUE(WaitForTaskState(cookie, cancel_task_id, "waiting_gate",
+                               std::chrono::seconds(10), &cancel_waiting))
+      << ReadFileOrEmpty(worker_log_path_);
+  std::int64_t cancel_gate_id = 0;
+  for (const boost::json::value& item :
+       cancel_waiting.at("gates").get_array()) {
+    if (item.is_object() &&
+        StringFieldOrEmpty(item.as_object(), "state") == "pending" &&
+        StringFieldOrEmpty(item.as_object(), "session_id") ==
+            cancel_session_id) {
+      cancel_gate_id = IntField(item.as_object(), "id");
+    }
+  }
+  ASSERT_GT(cancel_gate_id, 0);
+  ASSERT_TRUE(PostApi(cookie, "/api/tasks/" +
+                                  std::to_string(cancel_task_id) + "/cancel",
+                      "", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  EXPECT_EQ(StringField(ObjectField(ParseObject(response.body), "task"),
+                        "state"),
+            "cancelled");
+  boost::json::object cancelled_detail;
+  ASSERT_TRUE(WaitForTaskState(cookie, cancel_task_id, "cancelled",
+                               std::chrono::seconds(5), &cancelled_detail));
+  bool denied_by_cancel = false;
+  for (const boost::json::value& item :
+       cancelled_detail.at("gates").get_array()) {
+    if (item.is_object() &&
+        IntField(item.as_object(), "id") == cancel_gate_id) {
+      denied_by_cancel =
+          StringFieldOrEmpty(item.as_object(), "state") == "denied" &&
+          StringFieldOrEmpty(item.as_object(), "decided_by") ==
+              "task_cancelled";
+    }
+  }
+  EXPECT_TRUE(denied_by_cancel);
+}
+
+TEST_F(HubBlackBoxTest, ManagedTaskRuntimeOutcomeAndCloseLinkage) {
+  if (agent_hub::tests::g_node_bin.empty() ||
+      agent_hub::tests::g_fake_acp_agent.empty()) {
+    GTEST_SKIP() << "node and fake ACP agent are required";
+  }
+  const std::string git_path = FindExecutableOnPath("git");
+  ASSERT_FALSE(git_path.empty());
+  const std::string repo_path = temp_dir_ + "/m3_outcome_repo";
+  ASSERT_TRUE(InitGitRepo(git_path, repo_path));
+
+  // Runtime error marks the linked task failed.
+  {
+    const std::string worktree_root = temp_dir_ + "/m3_error_worktrees";
+    ASSERT_TRUE(StartManagedWorker(
+        "error", {"--repo", "demo=" + repo_path, "--git-command", git_path,
+                   "--worktree-root", worktree_root}));
+    ASSERT_TRUE(WaitForWorkerIngestReady(
+        worker_ingest_port_, std::chrono::seconds(10)));
+    const std::string cookie = LoginCookie();
+    ASSERT_FALSE(cookie.empty());
+    ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                     std::chrono::seconds(10), nullptr));
+    HttpResponse response;
+    ASSERT_TRUE(CreateManagedTask(cookie, "Error task", "fail", "demo",
+                                  "machine-a", "fake", &response));
+    ASSERT_EQ(response.status, 200u) << response.body;
+    const boost::json::object created = ParseObject(response.body);
+    const std::int64_t task_id = IntField(ObjectField(created, "task"), "id");
+    const std::string session_id =
+        StringField(ObjectField(created, "session"), "session_id");
+    boost::json::object detail;
+    ASSERT_TRUE(WaitForTaskState(cookie, task_id, "failed",
+                                 std::chrono::seconds(10), &detail))
+        << ReadFileOrEmpty(worker_log_path_);
+    EXPECT_EQ(StringField(detail, "state"), "failed");
+    ASSERT_TRUE(WaitForManagedSessionState(cookie, session_id, "idle",
+                                           std::chrono::seconds(10),
+                                           nullptr));
+  }
+
+  // Stopping the worker process between phases resets the fixture cleanly.
+  const int exit_code = worker_process_.Stop(false);
+  (void)exit_code;
+
+  // Closing a session marks its active linked task cancelled.
+  {
+    const std::string worktree_root = temp_dir_ + "/m3_slow_worktrees";
+    ASSERT_TRUE(StartManagedWorker(
+        "slow", {"--repo", "demo=" + repo_path, "--git-command", git_path,
+                  "--worktree-root", worktree_root}));
+    ASSERT_TRUE(WaitForWorkerIngestReady(
+        worker_ingest_port_, std::chrono::seconds(10)));
+    const std::string cookie = LoginCookie();
+    ASSERT_FALSE(cookie.empty());
+    ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                     std::chrono::seconds(10), nullptr));
+    HttpResponse response;
+    ASSERT_TRUE(CreateManagedTask(cookie, "Slow task", "keep running",
+                                  "demo", "machine-a", "fake", &response));
+    ASSERT_EQ(response.status, 200u) << response.body;
+    const boost::json::object created = ParseObject(response.body);
+    const std::int64_t task_id = IntField(ObjectField(created, "task"), "id");
+    const std::string session_id =
+        StringField(ObjectField(created, "session"), "session_id");
+    ASSERT_TRUE(WaitForTaskState(cookie, task_id, "running",
+                                 std::chrono::seconds(10), nullptr));
+
+    // Cancelling an actively running managed task cancels its session turn.
+    ASSERT_TRUE(CreateManagedTask(cookie, "Cancel running task",
+                                  "cancel the turn", "demo", "machine-a",
+                                  "fake", &response));
+    ASSERT_EQ(response.status, 200u) << response.body;
+    const boost::json::object cancel_created = ParseObject(response.body);
+    const std::int64_t cancel_task_id =
+        IntField(ObjectField(cancel_created, "task"), "id");
+    const std::string cancel_session_id =
+        StringField(ObjectField(cancel_created, "session"), "session_id");
+    ASSERT_TRUE(WaitForTaskState(cookie, cancel_task_id, "running",
+                                 std::chrono::seconds(10), nullptr));
+    ASSERT_TRUE(PostApi(cookie, "/api/tasks/" +
+                                    std::to_string(cancel_task_id) + "/cancel",
+                        "", &response));
+    ASSERT_EQ(response.status, 200u) << response.body;
+    EXPECT_EQ(StringField(ObjectField(ParseObject(response.body), "task"),
+                          "state"),
+              "cancelled");
+    boost::json::object cancelled_session;
+    ASSERT_TRUE(WaitForManagedSessionState(
+        cookie, cancel_session_id, "idle", std::chrono::seconds(10),
+        &cancelled_session))
+        << ReadFileOrEmpty(worker_log_path_);
+    bool saw_cancelled_turn = false;
+    const boost::json::value* turns = cancelled_session.if_contains("turns");
+    if (turns != nullptr && turns->is_array()) {
+      for (const boost::json::value& item : turns->get_array()) {
+        if (item.is_object() &&
+            StringFieldOrEmpty(item.as_object(), "stop_reason") ==
+                "cancelled") {
+          saw_cancelled_turn = true;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_cancelled_turn);
+    boost::json::object cancel_detail;
+    ASSERT_TRUE(WaitForTaskState(cookie, cancel_task_id, "cancelled",
+                                 std::chrono::seconds(5), &cancel_detail));
+
+    ASSERT_TRUE(PostApi(cookie, "/api/managed-sessions/" + session_id +
+                                    "/close", "{}", &response));
+    ASSERT_EQ(response.status, 200u) << response.body;
+    EXPECT_EQ(StringField(ObjectField(ParseObject(response.body), "session"),
+                          "state"),
+              "closed");
+    boost::json::object detail;
+    ASSERT_TRUE(WaitForTaskState(cookie, task_id, "cancelled",
+                                 std::chrono::seconds(5), &detail));
+    EXPECT_EQ(StringField(detail, "state"), "cancelled");
+  }
 }
 
 }  // namespace

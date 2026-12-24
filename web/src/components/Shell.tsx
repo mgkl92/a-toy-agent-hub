@@ -108,7 +108,7 @@ export function Shell({
             <ConnectionPill status={socketStatus} />
           </div>
           <p className="mt-2 truncate text-[11px] text-slate-600" title={pathname}>
-            M1 · Managed sessions
+            M3 · Task board
           </p>
         </div>
       </aside>

@@ -2065,6 +2065,15 @@ asio::awaitable<common::Result<boost::json::value>> RunSnapshot(
       });
 }
 
+struct ManagedSessionProvisionOptions {
+  std::string machine_id;
+  std::string runtime;
+  std::string workspace_kind = "git";
+  std::string repo;
+  std::string base_ref;
+  std::string branch;
+};
+
 }  // namespace
 
 class HttpServer::Impl {
@@ -2115,6 +2124,8 @@ class HttpServer::Impl {
       const http::request<http::string_body>& request);
   asio::awaitable<http::response<http::string_body>> HandleCreateTask(
       const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>> HandleGetTask(
+      std::int64_t task_id, const http::request<http::string_body>& request);
   asio::awaitable<http::response<http::string_body>> HandleRotateAttachCode(
       std::int64_t task_id,
       const http::request<http::string_body>& request);
@@ -2143,6 +2154,18 @@ class HttpServer::Impl {
       const http::request<http::string_body>& request);
   asio::awaitable<http::response<http::string_body>> HandleCreateManagedSession(
       const http::request<http::string_body>& request);
+  asio::awaitable<common::Result<MachineRecord>>
+  ValidateManagedSessionTarget(
+      const Executor& executor,
+      const ManagedSessionProvisionOptions& options);
+  asio::awaitable<common::Result<ManagedSessionRecord>>
+  ProvisionManagedSession(const Executor& executor,
+                          const ManagedSessionProvisionOptions& options);
+  asio::awaitable<common::Result<ManagedSessionTurnRecord>>
+  StartManagedTurn(const Executor& executor, std::string session_id,
+                   std::string prompt);
+  asio::awaitable<void> CancelManagedTurnBestEffort(
+      const Executor& executor, const std::string& session_id);
   asio::awaitable<http::response<http::string_body>> HandleGetManagedSession(
       const std::string& session_id,
       const http::request<http::string_body>& request);
@@ -2976,30 +2999,12 @@ HttpServer::Impl::HandleCreateTask(
                                 base_ref.error(), request);
   }
   task.base_ref = std::move(base_ref).TakeValue();
-  auto capabilities = GetStringArrayField(object, "required_capabilities");
-  if (!capabilities.ok()) {
-    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
-                                capabilities.error(), request);
-  }
-  task.required_capabilities = std::move(capabilities).TakeValue();
-  auto path_scope = GetStringArrayField(object, "path_scope");
-  if (!path_scope.ok()) {
-    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
-                                path_scope.error(), request);
-  }
-  if (path_scope.value().empty()) {
-    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
-                                "path_scope must not be empty", request);
-  }
-  for (const std::string& glob : path_scope.value()) {
-    std::string glob_error;
-    if (!common::ValidatePathGlob(glob, &glob_error)) {
-      co_return MakeErrorResponse(http::status::bad_request,
-                                  "invalid_path_glob", glob_error, request);
-    }
-  }
-  task.path_scope = std::move(path_scope).TakeValue();
-  std::string execution_mode = std::string(protocol::kExecutionModeLaunch);
+  const bool has_machine_field = object.if_contains("machine_id") != nullptr;
+  const bool has_runtime_field = object.if_contains("runtime") != nullptr;
+  std::string execution_mode =
+      (has_machine_field || has_runtime_field)
+          ? std::string(protocol::kExecutionModeManaged)
+          : std::string(protocol::kExecutionModeLaunch);
   const json::value* mode_value = object.if_contains("execution_mode");
   if (mode_value != nullptr) {
     if (!mode_value->is_string()) {
@@ -3008,13 +3013,104 @@ HttpServer::Impl::HandleCreateTask(
     }
     execution_mode = std::string(mode_value->as_string());
     if (execution_mode != protocol::kExecutionModeLaunch &&
-        execution_mode != protocol::kExecutionModeAttach) {
-      co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
-                                  "execution_mode must be launch or attach",
-                                  request);
+        execution_mode != protocol::kExecutionModeAttach &&
+        execution_mode != protocol::kExecutionModeManaged) {
+      co_return MakeErrorResponse(
+          http::status::bad_request, "invalid_request",
+          "execution_mode must be launch, attach or managed", request);
     }
   }
   task.execution_mode = execution_mode;
+  const bool managed_mode =
+      execution_mode == protocol::kExecutionModeManaged;
+  std::string managed_machine_id;
+  std::string managed_runtime;
+  if (managed_mode) {
+    auto machine_id = GetNonEmptyStringField(object, "machine_id");
+    if (!machine_id.ok()) {
+      co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                  machine_id.error(), request);
+    }
+    auto runtime = GetNonEmptyStringField(object, "runtime");
+    if (!runtime.ok()) {
+      co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                  runtime.error(), request);
+    }
+    if (!IsValidResourceName(machine_id.value()) ||
+        !IsValidResourceName(runtime.value())) {
+      co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                  "machine_id or runtime is invalid", request);
+    }
+    if (!IsValidResourceName(task.repo) || task.base_ref.empty() ||
+        task.base_ref.size() > 256) {
+      co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                  "git workspace requires repo and base_ref",
+                                  request);
+    }
+    if (task.goal.size() > protocol::kMaxPromptBytes) {
+      co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                  "prompt exceeds maximum size", request);
+    }
+    managed_machine_id = machine_id.value();
+    managed_runtime = runtime.value();
+    if (object.if_contains("required_capabilities") != nullptr) {
+      auto capabilities = GetStringArrayField(object, "required_capabilities");
+      if (!capabilities.ok()) {
+        co_return MakeErrorResponse(http::status::bad_request,
+                                    "invalid_request", capabilities.error(),
+                                    request);
+      }
+      task.required_capabilities = std::move(capabilities).TakeValue();
+    }
+    if (object.if_contains("path_scope") != nullptr) {
+      auto path_scope = GetStringArrayField(object, "path_scope");
+      if (!path_scope.ok()) {
+        co_return MakeErrorResponse(http::status::bad_request,
+                                    "invalid_request", path_scope.error(),
+                                    request);
+      }
+      if (path_scope.value().empty()) {
+        co_return MakeErrorResponse(http::status::bad_request,
+                                    "invalid_request",
+                                    "path_scope must not be empty", request);
+      }
+      for (const std::string& glob : path_scope.value()) {
+        std::string glob_error;
+        if (!common::ValidatePathGlob(glob, &glob_error)) {
+          co_return MakeErrorResponse(http::status::bad_request,
+                                      "invalid_path_glob", glob_error,
+                                      request);
+        }
+      }
+      task.path_scope = std::move(path_scope).TakeValue();
+    } else {
+      task.path_scope = {"**"};
+    }
+  } else {
+    auto capabilities = GetStringArrayField(object, "required_capabilities");
+    if (!capabilities.ok()) {
+      co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                  capabilities.error(), request);
+    }
+    task.required_capabilities = std::move(capabilities).TakeValue();
+    auto path_scope = GetStringArrayField(object, "path_scope");
+    if (!path_scope.ok()) {
+      co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                  path_scope.error(), request);
+    }
+    if (path_scope.value().empty()) {
+      co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                  "path_scope must not be empty", request);
+    }
+    for (const std::string& glob : path_scope.value()) {
+      std::string glob_error;
+      if (!common::ValidatePathGlob(glob, &glob_error)) {
+        co_return MakeErrorResponse(http::status::bad_request,
+                                    "invalid_path_glob", glob_error, request);
+      }
+    }
+    task.path_scope = std::move(path_scope).TakeValue();
+  }
   std::string attach_code;
   if (execution_mode == protocol::kExecutionModeAttach) {
     attach_code = common::RandomHex(16);
@@ -3022,6 +3118,21 @@ HttpServer::Impl::HandleCreateTask(
         common::Sha256Digest::Compute(attach_code).ToHex();
   }
   const Executor executor = co_await asio::this_coro::executor;
+  ManagedSessionProvisionOptions provision_options;
+  if (managed_mode) {
+    provision_options.machine_id = managed_machine_id;
+    provision_options.runtime = managed_runtime;
+    provision_options.workspace_kind = "git";
+    provision_options.repo = task.repo;
+    provision_options.base_ref = task.base_ref;
+    auto target =
+        co_await ValidateManagedSessionTarget(executor, provision_options);
+    if (!target.ok()) {
+      co_return MakeManagedSessionFailureResponse(
+          target.error_code(), target.error(), request,
+          "managed task launch failed");
+    }
+  }
   auto result = co_await RunAsync<TaskRecord>(
       executor,
       [this, task = std::move(task)](
@@ -3032,18 +3143,132 @@ HttpServer::Impl::HandleCreateTask(
     co_return MakeMutationFailureResponse(
         result.error_code(), result.error(), request, "task creation failed");
   }
-  const TaskRecord& created = result.value();
+  const TaskRecord created = result.value();
+  if (!managed_mode) {
+    broadcaster_->NotifyTask(created.id);
+    LOG(INFO) << "created task: task_id=" << created.id
+              << " repo=" << created.repo;
+    json::object body;
+    body["ok"] = true;
+    body["task"] = TaskToJson(created);
+    if (!attach_code.empty()) {
+      body["attach_code"] = attach_code;
+    }
+    co_return MakeJsonResponse(http::status::ok,
+                               json::value(std::move(body)), request);
+  }
+  provision_options.branch = "agent/" + managed_machine_id + "-" +
+                             std::to_string(created.id);
+  auto provisioned =
+      co_await ProvisionManagedSession(executor, provision_options);
+  if (!provisioned.ok()) {
+    auto failed = co_await RunAsync<TaskRecord>(
+        executor,
+        [this, task_id = created.id](
+            Store::ResultCompletion<TaskRecord> complete) {
+          store_->UpdateManagedTaskStateAsync(task_id, "failed",
+                                              std::move(complete));
+        });
+    if (failed.ok()) {
+      broadcaster_->NotifyTask(created.id);
+    }
+    co_return MakeManagedSessionFailureResponse(
+        provisioned.error_code(), provisioned.error(), request,
+        "managed task launch failed");
+  }
+  const ManagedSessionRecord session = provisioned.value();
+  auto linked = co_await RunAsync<TaskRecord>(
+      executor,
+      [this, task_id = created.id, session_id = session.session_id](
+          Store::ResultCompletion<TaskRecord> complete) {
+        store_->LinkManagedTaskAsync(task_id, session_id,
+                                     std::move(complete));
+      });
+  if (!linked.ok()) {
+    auto failed = co_await RunAsync<TaskRecord>(
+        executor,
+        [this, task_id = created.id](
+            Store::ResultCompletion<TaskRecord> complete) {
+          store_->UpdateManagedTaskStateAsync(task_id, "failed",
+                                              std::move(complete));
+        });
+    if (failed.ok()) {
+      broadcaster_->NotifyTask(created.id);
+    }
+    co_return MakeManagedSessionFailureResponse(
+        linked.error_code(), linked.error(), request,
+        "managed task launch failed");
+  }
   broadcaster_->NotifyTask(created.id);
-  LOG(INFO) << "created task: task_id=" << created.id
-            << " repo=" << created.repo;
+  auto turn =
+      co_await StartManagedTurn(executor, session.session_id, created.goal);
+  if (!turn.ok()) {
+    auto failed = co_await RunAsync<TaskRecord>(
+        executor,
+        [this, task_id = created.id](
+            Store::ResultCompletion<TaskRecord> complete) {
+          store_->UpdateManagedTaskStateAsync(task_id, "failed",
+                                              std::move(complete));
+        });
+    if (failed.ok()) {
+      broadcaster_->NotifyTask(created.id);
+    }
+    co_return MakeManagedSessionFailureResponse(
+        turn.error_code(), turn.error(), request,
+        "managed task launch failed");
+  }
+  auto refreshed_task = co_await RunAsync<TaskRecord>(
+      executor,
+      [this, task_id = created.id](
+          Store::ResultCompletion<TaskRecord> complete) {
+        store_->GetTaskAsync(task_id, std::move(complete));
+      });
+  auto session_detail = co_await RunAsync<ManagedSessionDetail>(
+      executor,
+      [this, session_id = session.session_id](
+          Store::ResultCompletion<ManagedSessionDetail> complete) {
+        store_->GetManagedSessionAsync(session_id, std::move(complete));
+      });
+  LOG(INFO) << "created managed task: task_id=" << created.id
+            << " session_id=" << session.session_id;
   json::object body;
   body["ok"] = true;
-  body["task"] = TaskToJson(created);
-  if (!attach_code.empty()) {
-    body["attach_code"] = attach_code;
+  body["task"] = TaskToJson(refreshed_task.ok() ? refreshed_task.value()
+                                                : linked.value());
+  if (session_detail.ok()) {
+    body["session"] = ManagedSessionDetailToJson(session_detail.value());
+    body["workspace"] =
+        WorkspaceToJson(session_detail.value().session.workspace);
+  } else {
+    body["session"] = ManagedSessionToJson(session);
+    body["workspace"] = WorkspaceToJson(session.workspace);
   }
+  body["session_id"] = session.session_id;
   co_return MakeJsonResponse(http::status::ok,
                              json::value(std::move(body)), request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleGetTask(
+    std::int64_t task_id, const http::request<http::string_body>& request) {
+  const Executor executor = co_await asio::this_coro::executor;
+  auto result = co_await RunAsync<TaskDetailRecord>(
+      executor,
+      [this, task_id](Store::ResultCompletion<TaskDetailRecord> complete) {
+        store_->GetTaskDetailAsync(task_id, std::move(complete));
+      });
+  if (!result.ok()) {
+    if (result.error_code() == "task_not_found") {
+      co_return MakeErrorResponse(http::status::not_found, "task_not_found",
+                                  result.error(), request);
+    }
+    LOG(ERROR) << "task detail lookup failed: " << result.error();
+    co_return MakeErrorResponse(http::status::internal_server_error,
+                                "store_error", "task detail lookup failed",
+                                request);
+  }
+  co_return MakeJsonResponse(http::status::ok,
+                             TaskDetailToJson(result.value()), request);
 }
 
 asio::awaitable<http::response<http::string_body>>
@@ -3100,6 +3325,11 @@ HttpServer::Impl::HandleCancelTask(
   for (const GateRecord& gate : cancelled.denied_gates) {
     broadcaster_->NotifyGate(gate.id);
     PushGateDecision(gate);
+  }
+  if (cancelled.task.execution_mode == protocol::kExecutionModeManaged &&
+      !cancelled.task.owner_session.empty()) {
+    co_await CancelManagedTurnBestEffort(executor,
+                                         cancelled.task.owner_session);
   }
   LOG(INFO) << "cancelled task: task_id=" << cancelled.task.id;
   json::object body;
@@ -3462,6 +3692,346 @@ HttpServer::Impl::HandleRevokeLease(
                              json::value(std::move(body)), request);
 }
 
+asio::awaitable<common::Result<MachineRecord>>
+HttpServer::Impl::ValidateManagedSessionTarget(
+    const Executor& executor, const ManagedSessionProvisionOptions& options) {
+  auto machine = co_await RunAsync<MachineRecord>(
+      executor,
+      [this, machine_id = options.machine_id](
+          Store::ResultCompletion<MachineRecord> complete) {
+        store_->GetMachineAsync(machine_id, std::move(complete));
+      });
+  if (!machine.ok()) {
+    co_return common::Result<MachineRecord>::Failure(
+        machine.error_code(), machine.error());
+  }
+  bool runtime_available = false;
+  for (const protocol::RuntimeDescriptor& descriptor :
+       machine.value().runtimes) {
+    if (descriptor.name == options.runtime && descriptor.available) {
+      runtime_available = true;
+      break;
+    }
+  }
+  if (!runtime_available) {
+    co_return common::Result<MachineRecord>::Failure(
+        "runtime_unavailable", "runtime is not available on machine");
+  }
+  if (options.workspace_kind == "git") {
+    bool repo_available = false;
+    for (const protocol::RepositoryDescriptor& descriptor :
+         machine.value().repositories) {
+      if (descriptor.name == options.repo) {
+        repo_available = true;
+        break;
+      }
+    }
+    if (!repo_available) {
+      co_return common::Result<MachineRecord>::Failure(
+          "repository_unavailable",
+          "repository is not advertised by machine");
+    }
+  }
+  auto worker = FindReadyWorkerForMachine(options.machine_id);
+  if (worker == nullptr) {
+    co_return common::Result<MachineRecord>::Failure(
+        "machine_offline", "machine has no online worker");
+  }
+  co_return common::Result<MachineRecord>::Success(machine.value());
+}
+
+asio::awaitable<common::Result<ManagedSessionRecord>>
+HttpServer::Impl::ProvisionManagedSession(
+    const Executor& executor, const ManagedSessionProvisionOptions& options) {
+  auto target = co_await ValidateManagedSessionTarget(executor, options);
+  if (!target.ok()) {
+    co_return common::Result<ManagedSessionRecord>::Failure(
+        target.error_code(), target.error());
+  }
+  auto worker = FindReadyWorkerForMachine(options.machine_id);
+  if (worker == nullptr) {
+    co_return common::Result<ManagedSessionRecord>::Failure(
+        "machine_offline", "machine has no online worker");
+  }
+  const std::string session_id = "sess-" + common::RandomHex(8);
+  if (session_id == "sess-") {
+    co_return common::Result<ManagedSessionRecord>::Failure(
+        "store_error", "failed to allocate session id");
+  }
+  CreateManagedSessionInput input;
+  input.session_id = session_id;
+  input.machine_id = options.machine_id;
+  input.connection_id = worker->connection_id;
+  input.workspace_kind = options.workspace_kind;
+  input.repo = options.repo;
+  input.base_ref = options.base_ref;
+  input.runtime = options.runtime;
+  input.runtime_protocol_version = protocol::kAcpProtocolVersion;
+  auto created = co_await RunAsync<ManagedSessionRecord>(
+      executor,
+      [this, input = std::move(input)](
+          Store::ResultCompletion<ManagedSessionRecord> complete) mutable {
+        store_->CreateManagedSessionProvisioningAsync(std::move(input),
+                                                      std::move(complete));
+      });
+  if (!created.ok()) {
+    co_return common::Result<ManagedSessionRecord>::Failure(
+        created.error_code(), created.error());
+  }
+  const ManagedSessionRecord provisioning = created.value();
+  broadcaster_->NotifyManagedSession(session_id);
+  protocol::ManagedSessionCreateRequest worker_request;
+  worker_request.session_id = session_id;
+  worker_request.workspace_id = provisioning.workspace_id;
+  worker_request.workspace_kind = options.workspace_kind;
+  worker_request.repo = options.repo;
+  worker_request.base_ref = options.base_ref;
+  worker_request.branch = options.branch;
+  worker_request.runtime = options.runtime;
+  const std::string correlation = "create-" + session_id;
+  auto worker_result = co_await SendWorkerRequest(
+      executor, worker,
+      protocol::BuildManagedSessionCreate(worker_request, correlation),
+      correlation);
+  if (!worker_result.ok()) {
+    const std::string fail_code = worker_result.error_code().empty()
+                                      ? "worker_failed"
+                                      : worker_result.error_code();
+    auto failed = co_await RunAsync<ManagedSessionRecord>(
+        executor,
+        [this, session_id, fail_code,
+         fail_message = worker_result.error()](
+            Store::ResultCompletion<ManagedSessionRecord> complete) {
+          store_->FailManagedSessionProvisioningAsync(
+              session_id, fail_code, fail_message, std::move(complete));
+        });
+    if (failed.ok()) {
+      broadcaster_->NotifyManagedSession(session_id);
+    }
+    co_return common::Result<ManagedSessionRecord>::Failure(
+        worker_result.error_code(), worker_result.error());
+  }
+  auto worker_created =
+      protocol::ParseManagedSessionCreated(worker_result.value());
+  if (!worker_created.ok()) {
+    const std::string message = worker_created.error();
+    auto failed = co_await RunAsync<ManagedSessionRecord>(
+        executor,
+        [this, session_id, message](
+            Store::ResultCompletion<ManagedSessionRecord> complete) {
+          store_->FailManagedSessionProvisioningAsync(
+              session_id, "invalid_worker_response", message,
+              std::move(complete));
+        });
+    if (failed.ok()) {
+      broadcaster_->NotifyManagedSession(session_id);
+    }
+    co_return common::Result<ManagedSessionRecord>::Failure(
+        "invalid_worker_response", message);
+  }
+  const protocol::ManagedSessionCreated& worker_session =
+      worker_created.value();
+  if (worker_session.session_id != session_id ||
+      worker_session.workspace_id != provisioning.workspace_id ||
+      worker_session.workspace_kind != options.workspace_kind ||
+      worker_session.repo != options.repo ||
+      worker_session.base_ref != options.base_ref ||
+      worker_session.runtime != options.runtime ||
+      (!options.branch.empty() &&
+       worker_session.branch != options.branch)) {
+    const std::string message =
+        "worker managed session result does not match request";
+    auto failed = co_await RunAsync<ManagedSessionRecord>(
+        executor,
+        [this, session_id, message](
+            Store::ResultCompletion<ManagedSessionRecord> complete) {
+          store_->FailManagedSessionProvisioningAsync(
+              session_id, "invalid_worker_response", message,
+              std::move(complete));
+        });
+    if (failed.ok()) {
+      broadcaster_->NotifyManagedSession(session_id);
+    }
+    co_return common::Result<ManagedSessionRecord>::Failure(
+        "invalid_worker_response", message);
+  }
+  CompleteManagedSessionInput complete_input;
+  complete_input.session_id = session_id;
+  complete_input.workspace_kind = worker_session.workspace_kind;
+  complete_input.branch = worker_session.branch;
+  complete_input.head_commit = worker_session.head_commit;
+  complete_input.runtime_protocol_version =
+      worker_session.runtime_protocol_version;
+  complete_input.agent_name = worker_session.agent_name;
+  complete_input.agent_version = worker_session.agent_version;
+  auto ready = co_await RunAsync<ManagedSessionRecord>(
+      executor,
+      [this, complete_input = std::move(complete_input)](
+          Store::ResultCompletion<ManagedSessionRecord> complete) mutable {
+        store_->CompleteManagedSessionProvisioningAsync(
+            std::move(complete_input), std::move(complete));
+      });
+  if (!ready.ok()) {
+    co_return common::Result<ManagedSessionRecord>::Failure(
+        ready.error_code(), ready.error());
+  }
+  broadcaster_->NotifyManagedSession(session_id);
+  LOG(INFO) << "managed session created: session_id=" << session_id
+            << " machine_id=" << ready.value().machine_id
+            << " runtime=" << ready.value().runtime
+            << " workspace_id=" << ready.value().workspace_id;
+  co_return common::Result<ManagedSessionRecord>::Success(ready.value());
+}
+
+asio::awaitable<common::Result<ManagedSessionTurnRecord>>
+HttpServer::Impl::StartManagedTurn(const Executor& executor,
+                                  std::string session_id, std::string prompt) {
+  auto detail = co_await RunAsync<ManagedSessionDetail>(
+      executor,
+      [this, session_id](
+          Store::ResultCompletion<ManagedSessionDetail> complete) {
+        store_->GetManagedSessionAsync(session_id, std::move(complete));
+      });
+  if (!detail.ok()) {
+    co_return common::Result<ManagedSessionTurnRecord>::Failure(
+        detail.error_code(), detail.error());
+  }
+  const ManagedSessionRecord session = detail.value().session;
+  if (session.state == "running" || session.state == "waiting_gate") {
+    co_return common::Result<ManagedSessionTurnRecord>::Failure(
+        "session_busy", "session already has an active turn");
+  }
+  if (session.state != "idle") {
+    co_return common::Result<ManagedSessionTurnRecord>::Failure(
+        "invalid_state", "session is " + session.state);
+  }
+  auto turn_result = co_await RunAsync<ManagedSessionTurnRecord>(
+      executor,
+      [this, session_id](
+          Store::ResultCompletion<ManagedSessionTurnRecord> complete) {
+        store_->StartManagedTurnAsync(session_id, std::move(complete));
+      });
+  if (!turn_result.ok()) {
+    co_return common::Result<ManagedSessionTurnRecord>::Failure(
+        turn_result.error_code(), turn_result.error());
+  }
+  const ManagedSessionTurnRecord turn = turn_result.value();
+  broadcaster_->NotifyManagedSession(session_id);
+  auto worker = FindReadyWorkerForMachine(session.machine_id);
+  if (worker == nullptr || worker->connection_id != session.connection_id) {
+    auto aborted = co_await RunAsync<ManagedSessionRecord>(
+        executor,
+        [this, session_id, turn_id = turn.turn_id](
+            Store::ResultCompletion<ManagedSessionRecord> complete) {
+          store_->AbortManagedTurnStartAsync(
+              session_id, turn_id, "worker_offline", "worker is not connected",
+              std::move(complete));
+        });
+    if (aborted.ok()) {
+      broadcaster_->NotifyManagedSession(session_id);
+    }
+    co_return common::Result<ManagedSessionTurnRecord>::Failure(
+        "worker_offline", "worker is not connected");
+  }
+  protocol::ManagedSessionPromptRequest worker_request;
+  worker_request.session_id = session_id;
+  worker_request.turn_id = turn.turn_id;
+  worker_request.prompt = std::move(prompt);
+  const std::string correlation =
+      "prompt-" + session_id + "-" + turn.turn_id;
+  auto worker_result = co_await SendWorkerRequest(
+      executor, worker,
+      protocol::BuildManagedSessionPrompt(worker_request, correlation),
+      correlation);
+  auto fail_turn = [&](std::string_view code,
+                       std::string_view message) -> asio::awaitable<void> {
+    const std::string fail_code =
+        code.empty() ? std::string("worker_error") : std::string(code);
+    auto aborted = co_await RunAsync<ManagedSessionRecord>(
+        executor,
+        [this, session_id, turn_id = turn.turn_id, fail_code,
+         fail_message = std::string(message)](
+            Store::ResultCompletion<ManagedSessionRecord> complete) mutable {
+          store_->AbortManagedTurnStartAsync(
+              session_id, turn_id, fail_code, fail_message,
+              std::move(complete));
+        });
+    if (aborted.ok()) {
+      broadcaster_->NotifyManagedSession(session_id);
+    } else {
+      LOG(WARNING) << "failed to abort managed turn start: session_id="
+                   << session_id << " turn_id=" << turn.turn_id
+                   << " error=" << aborted.error();
+    }
+    co_return;
+  };
+  if (!worker_result.ok()) {
+    const std::string error_code = worker_result.error_code();
+    const std::string error_message = worker_result.error();
+    co_await fail_turn(error_code, error_message);
+    co_return common::Result<ManagedSessionTurnRecord>::Failure(
+        error_code, error_message);
+  }
+  auto accepted =
+      protocol::ParseManagedSessionPromptAccepted(worker_result.value());
+  if (!accepted.ok() || accepted.value().session_id != session_id ||
+      accepted.value().turn_id != turn.turn_id) {
+    const std::string message =
+        accepted.ok() ? "worker prompt acceptance does not match request"
+                      : accepted.error();
+    co_await fail_turn("invalid_worker_response", message);
+    co_return common::Result<ManagedSessionTurnRecord>::Failure(
+        "invalid_worker_response", message);
+  }
+  LOG(INFO) << "managed session prompt accepted: session_id=" << session_id
+            << " turn_id=" << turn.turn_id;
+  co_return common::Result<ManagedSessionTurnRecord>::Success(turn);
+}
+
+asio::awaitable<void> HttpServer::Impl::CancelManagedTurnBestEffort(
+    const Executor& executor, const std::string& session_id) {
+  auto detail = co_await RunAsync<ManagedSessionDetail>(
+      executor,
+      [this, session_id](
+          Store::ResultCompletion<ManagedSessionDetail> complete) {
+        store_->GetManagedSessionAsync(session_id, std::move(complete));
+      });
+  if (!detail.ok()) {
+    co_return;
+  }
+  const ManagedSessionRecord session = detail.value().session;
+  if ((session.state != "running" && session.state != "waiting_gate") ||
+      session.active_turn_id.empty()) {
+    co_return;
+  }
+  auto worker = FindReadyWorkerForMachine(session.machine_id);
+  if (worker == nullptr || worker->connection_id != session.connection_id) {
+    co_return;
+  }
+  protocol::ManagedSessionCancelRequest worker_request;
+  worker_request.session_id = session_id;
+  worker_request.turn_id = session.active_turn_id;
+  const std::string correlation =
+      "cancel-" + session_id + "-" + session.active_turn_id;
+  auto worker_result = co_await SendWorkerRequest(
+      executor, worker,
+      protocol::BuildManagedSessionCancel(worker_request, correlation),
+      correlation);
+  if (!worker_result.ok()) {
+    LOG(WARNING) << "best-effort managed cancel failed: session_id="
+                 << session_id << " error=" << worker_result.error();
+    co_return;
+  }
+  auto accepted =
+      protocol::ParseManagedSessionCancelAccepted(worker_result.value());
+  if (!accepted.ok() || accepted.value().session_id != session_id ||
+      accepted.value().turn_id != session.active_turn_id) {
+    LOG(WARNING) << "best-effort managed cancel response mismatch: session_id="
+                 << session_id;
+  }
+  co_return;
+}
+
 asio::awaitable<http::response<http::string_body>>
 HttpServer::Impl::HandleCreateManagedSession(
     const http::request<http::string_body>& request) {
@@ -3528,187 +4098,22 @@ HttpServer::Impl::HandleCreateManagedSession(
                                 "workspace_kind must be git or scratch",
                                 request);
   }
+  ManagedSessionProvisionOptions options;
+  options.machine_id = machine_id.value();
+  options.runtime = runtime.value();
+  options.workspace_kind = workspace_kind;
+  options.repo = repo;
+  options.base_ref = base_ref;
   const Executor executor = co_await asio::this_coro::executor;
-  auto machine = co_await RunAsync<MachineRecord>(
-      executor,
-      [this, machine_id = machine_id.value()](
-          Store::ResultCompletion<MachineRecord> complete) {
-        store_->GetMachineAsync(machine_id, std::move(complete));
-      });
-  if (!machine.ok()) {
+  auto provisioned = co_await ProvisionManagedSession(executor, options);
+  if (!provisioned.ok()) {
     co_return MakeManagedSessionFailureResponse(
-        machine.error_code(), machine.error(), request,
+        provisioned.error_code(), provisioned.error(), request,
         "managed session create failed");
   }
-  bool runtime_available = false;
-  for (const protocol::RuntimeDescriptor& descriptor :
-       machine.value().runtimes) {
-    if (descriptor.name == runtime.value() && descriptor.available) {
-      runtime_available = true;
-      break;
-    }
-  }
-  if (!runtime_available) {
-    co_return MakeErrorResponse(http::status::bad_request,
-                                "runtime_unavailable",
-                                "runtime is not available on machine",
-                                request);
-  }
-  if (workspace_kind == "git") {
-    bool repo_available = false;
-    for (const protocol::RepositoryDescriptor& descriptor :
-         machine.value().repositories) {
-      if (descriptor.name == repo) {
-        repo_available = true;
-        break;
-      }
-    }
-    if (!repo_available) {
-      co_return MakeErrorResponse(http::status::bad_request,
-                                  "repository_unavailable",
-                                  "repository is not advertised by machine",
-                                  request);
-    }
-  }
-  auto worker = FindReadyWorkerForMachine(machine_id.value());
-  if (worker == nullptr) {
-    co_return MakeErrorResponse(http::status::conflict, "machine_offline",
-                                "machine has no online worker", request);
-  }
-  const std::string session_id = "sess-" + common::RandomHex(8);
-  if (session_id == "sess-") {
-    co_return MakeErrorResponse(http::status::internal_server_error,
-                                "store_error", "failed to allocate session id",
-                                request);
-  }
-  CreateManagedSessionInput input;
-  input.session_id = session_id;
-  input.machine_id = machine_id.value();
-  input.connection_id = worker->connection_id;
-  input.workspace_kind = workspace_kind;
-  input.repo = repo;
-  input.base_ref = base_ref;
-  input.runtime = runtime.value();
-  input.runtime_protocol_version = protocol::kAcpProtocolVersion;
-  auto created = co_await RunAsync<ManagedSessionRecord>(
-      executor,
-      [this, input = std::move(input)](
-          Store::ResultCompletion<ManagedSessionRecord> complete) mutable {
-        store_->CreateManagedSessionProvisioningAsync(std::move(input),
-                                                      std::move(complete));
-      });
-  if (!created.ok()) {
-    co_return MakeManagedSessionFailureResponse(
-        created.error_code(), created.error(), request,
-        "managed session create failed");
-  }
-  const ManagedSessionRecord provisioning = created.value();
-  broadcaster_->NotifyManagedSession(session_id);
-  protocol::ManagedSessionCreateRequest worker_request;
-  worker_request.session_id = session_id;
-  worker_request.workspace_id = provisioning.workspace_id;
-  worker_request.workspace_kind = workspace_kind;
-  worker_request.repo = repo;
-  worker_request.base_ref = base_ref;
-  worker_request.runtime = runtime.value();
-  const std::string correlation = "create-" + session_id;
-  auto worker_result = co_await SendWorkerRequest(
-      executor, worker,
-      protocol::BuildManagedSessionCreate(worker_request, correlation),
-      correlation);
-  if (!worker_result.ok()) {
-    const std::string fail_code = worker_result.error_code().empty()
-                                      ? "worker_failed"
-                                      : worker_result.error_code();
-    auto failed = co_await RunAsync<ManagedSessionRecord>(
-        executor,
-        [this, session_id, fail_code,
-         fail_message = worker_result.error()](
-            Store::ResultCompletion<ManagedSessionRecord> complete) {
-          store_->FailManagedSessionProvisioningAsync(
-              session_id, fail_code, fail_message, std::move(complete));
-        });
-    if (failed.ok()) {
-      broadcaster_->NotifyManagedSession(session_id);
-    }
-    co_return MakeManagedSessionFailureResponse(
-        worker_result.error_code(), worker_result.error(), request,
-        "managed session create failed");
-  }
-  auto worker_created =
-      protocol::ParseManagedSessionCreated(worker_result.value());
-  if (!worker_created.ok()) {
-    const std::string message = worker_created.error();
-    auto failed = co_await RunAsync<ManagedSessionRecord>(
-        executor,
-        [this, session_id, message](
-            Store::ResultCompletion<ManagedSessionRecord> complete) {
-          store_->FailManagedSessionProvisioningAsync(
-              session_id, "invalid_worker_response", message,
-              std::move(complete));
-        });
-    if (failed.ok()) {
-      broadcaster_->NotifyManagedSession(session_id);
-    }
-    co_return MakeManagedSessionFailureResponse(
-        "invalid_worker_response", message, request,
-        "managed session create failed");
-  }
-  const protocol::ManagedSessionCreated& worker_session =
-      worker_created.value();
-  if (worker_session.session_id != session_id ||
-      worker_session.workspace_id != provisioning.workspace_id ||
-      worker_session.workspace_kind != workspace_kind ||
-      worker_session.repo != repo ||
-      worker_session.base_ref != base_ref ||
-      worker_session.runtime != runtime.value()) {
-    const std::string message =
-        "worker managed session result does not match request";
-    auto failed = co_await RunAsync<ManagedSessionRecord>(
-        executor,
-        [this, session_id, message](
-            Store::ResultCompletion<ManagedSessionRecord> complete) {
-          store_->FailManagedSessionProvisioningAsync(
-              session_id, "invalid_worker_response", message,
-              std::move(complete));
-        });
-    if (failed.ok()) {
-      broadcaster_->NotifyManagedSession(session_id);
-    }
-    co_return MakeManagedSessionFailureResponse(
-        "invalid_worker_response", message, request,
-        "managed session create failed");
-  }
-  CompleteManagedSessionInput complete_input;
-  complete_input.session_id = session_id;
-  complete_input.workspace_kind = worker_session.workspace_kind;
-  complete_input.branch = worker_session.branch;
-  complete_input.head_commit = worker_session.head_commit;
-  complete_input.runtime_protocol_version =
-      worker_session.runtime_protocol_version;
-  complete_input.agent_name = worker_session.agent_name;
-  complete_input.agent_version = worker_session.agent_version;
-  auto ready = co_await RunAsync<ManagedSessionRecord>(
-      executor,
-      [this, complete_input = std::move(complete_input)](
-          Store::ResultCompletion<ManagedSessionRecord> complete) mutable {
-        store_->CompleteManagedSessionProvisioningAsync(
-            std::move(complete_input), std::move(complete));
-      });
-  if (!ready.ok()) {
-    co_return MakeManagedSessionFailureResponse(
-        ready.error_code(), ready.error(), request,
-        "managed session create failed");
-  }
-  const ManagedSessionRecord& record = ready.value();
-  broadcaster_->NotifyManagedSession(session_id);
-  LOG(INFO) << "managed session created: session_id=" << session_id
-            << " machine_id=" << record.machine_id
-            << " runtime=" << record.runtime
-            << " workspace_id=" << record.workspace_id;
   json::object body;
   body["ok"] = true;
-  body["session"] = ManagedSessionToJson(record);
+  body["session"] = ManagedSessionToJson(provisioned.value());
   co_return MakeJsonResponse(http::status::ok, json::value(std::move(body)),
                              request);
 }
@@ -3752,114 +4157,17 @@ HttpServer::Impl::HandlePromptManagedSession(
                                 "prompt exceeds maximum size", request);
   }
   const Executor executor = co_await asio::this_coro::executor;
-  auto detail = co_await RunAsync<ManagedSessionDetail>(
-      executor,
-      [this, session_id](Store::ResultCompletion<ManagedSessionDetail> complete) {
-        store_->GetManagedSessionAsync(session_id, std::move(complete));
-      });
-  if (!detail.ok()) {
+  auto turn = co_await StartManagedTurn(executor, session_id, prompt.value());
+  if (!turn.ok()) {
     co_return MakeManagedSessionFailureResponse(
-        detail.error_code(), detail.error(), request,
+        turn.error_code(), turn.error(), request,
         "managed session prompt failed");
   }
-  const ManagedSessionRecord session = detail.value().session;
-  if (session.state == "running" || session.state == "waiting_gate") {
-    co_return MakeErrorResponse(http::status::conflict, "session_busy",
-                                "session already has an active turn", request);
-  }
-  if (session.state != "idle") {
-    co_return MakeErrorResponse(http::status::conflict, "invalid_state",
-                                "session is " + session.state, request);
-  }
-  auto turn_result = co_await RunAsync<ManagedSessionTurnRecord>(
-      executor,
-      [this, session_id](
-          Store::ResultCompletion<ManagedSessionTurnRecord> complete) {
-        store_->StartManagedTurnAsync(session_id, std::move(complete));
-      });
-  if (!turn_result.ok()) {
-    co_return MakeManagedSessionFailureResponse(
-        turn_result.error_code(), turn_result.error(), request,
-        "managed session prompt failed");
-  }
-  const ManagedSessionTurnRecord turn = turn_result.value();
-  broadcaster_->NotifyManagedSession(session_id);
-  auto worker = FindReadyWorkerForMachine(session.machine_id);
-  if (worker == nullptr || worker->connection_id != session.connection_id) {
-    auto aborted = co_await RunAsync<ManagedSessionRecord>(
-        executor,
-        [this, session_id, turn_id = turn.turn_id](
-            Store::ResultCompletion<ManagedSessionRecord> complete) {
-          store_->AbortManagedTurnStartAsync(
-              session_id, turn_id, "worker_offline", "worker is not connected",
-              std::move(complete));
-        });
-    if (aborted.ok()) {
-      broadcaster_->NotifyManagedSession(session_id);
-    }
-    co_return MakeManagedSessionFailureResponse(
-        "worker_offline", "worker is not connected", request,
-        "managed session prompt failed");
-  }
-  protocol::ManagedSessionPromptRequest worker_request;
-  worker_request.session_id = session_id;
-  worker_request.turn_id = turn.turn_id;
-  worker_request.prompt = prompt.value();
-  const std::string correlation =
-      "prompt-" + session_id + "-" + turn.turn_id;
-  auto worker_result = co_await SendWorkerRequest(
-      executor, worker,
-      protocol::BuildManagedSessionPrompt(worker_request, correlation),
-      correlation);
-  auto fail_turn = [&](std::string_view code,
-                       std::string_view message) -> asio::awaitable<void> {
-    const std::string fail_code =
-        code.empty() ? std::string("worker_error") : std::string(code);
-    auto aborted = co_await RunAsync<ManagedSessionRecord>(
-        executor,
-        [this, session_id, turn_id = turn.turn_id, fail_code,
-         fail_message = std::string(message)](
-            Store::ResultCompletion<ManagedSessionRecord> complete) mutable {
-          store_->AbortManagedTurnStartAsync(
-              session_id, turn_id, fail_code, fail_message,
-              std::move(complete));
-        });
-    if (aborted.ok()) {
-      broadcaster_->NotifyManagedSession(session_id);
-    } else {
-      LOG(WARNING) << "failed to abort managed turn start: session_id="
-                   << session_id << " turn_id=" << turn.turn_id
-                   << " error=" << aborted.error();
-    }
-    co_return;
-  };
-  if (!worker_result.ok()) {
-    const std::string error_code = worker_result.error_code();
-    const std::string error_message = worker_result.error();
-    co_await fail_turn(error_code, error_message);
-    co_return MakeManagedSessionFailureResponse(
-        error_code, error_message, request,
-        "managed session prompt failed");
-  }
-  auto accepted =
-      protocol::ParseManagedSessionPromptAccepted(worker_result.value());
-  if (!accepted.ok() || accepted.value().session_id != session_id ||
-      accepted.value().turn_id != turn.turn_id) {
-    const std::string message =
-        accepted.ok() ? "worker prompt acceptance does not match request"
-                      : accepted.error();
-    co_await fail_turn("invalid_worker_response", message);
-    co_return MakeManagedSessionFailureResponse(
-        "invalid_worker_response", message, request,
-        "managed session prompt failed");
-  }
-  LOG(INFO) << "managed session prompt accepted: session_id=" << session_id
-            << " turn_id=" << turn.turn_id;
   json::object body;
   body["ok"] = true;
   body["session_id"] = session_id;
-  body["turn_id"] = turn.turn_id;
-  body["turn"] = ManagedSessionTurnToJson(turn);
+  body["turn_id"] = turn.value().turn_id;
+  body["turn"] = ManagedSessionTurnToJson(turn.value());
   co_return MakeJsonResponse(http::status::ok, json::value(std::move(body)),
                              request);
 }
@@ -5151,6 +5459,16 @@ HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
       }
       co_return MakeErrorResponse(http::status::not_found, "not_found",
                                   "gate not found", request);
+    }
+    if (is_get && path.starts_with("/api/tasks/")) {
+      std::int64_t task_id = 0;
+      if (ParsePositiveId(
+              std::string_view(path).substr(std::string_view("/api/tasks/").size()),
+              &task_id)) {
+        co_return co_await HandleGetTask(task_id, request);
+      }
+      co_return MakeErrorResponse(http::status::not_found, "task_not_found",
+                                  "task not found", request);
     }
     if (is_get) {
       const SnapshotRoute* route = FindSnapshotRoute(path);

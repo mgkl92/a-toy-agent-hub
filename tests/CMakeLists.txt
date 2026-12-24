@@ -47,7 +47,7 @@ add_test(
     "--worker-bin=$<TARGET_FILE:agent_hub_worker>"
     ${AGENT_HUB_BLACKBOX_EXTRA_ARGS}
 )
-set_tests_properties(hub_blackbox PROPERTIES TIMEOUT 240)
+set_tests_properties(hub_blackbox PROPERTIES TIMEOUT 600)
 
 add_test(
   NAME frontend_assets

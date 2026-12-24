@@ -899,7 +899,8 @@ asio::awaitable<ManagedWorkspaceResult> PrepareManagedWorkspace(
   }
   const std::string leaf =
       spec.machine_id + "-w" + std::to_string(spec.workspace_id);
-  const std::string branch = "agent/" + leaf;
+  const std::string branch =
+      spec.branch.empty() ? "agent/" + leaf : spec.branch;
   const std::string base_ref =
       spec.base_ref.empty() ? "HEAD" : spec.base_ref;
   WorktreeRequest request;

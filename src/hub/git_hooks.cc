@@ -125,6 +125,11 @@ std::string BuildHookScript(const GitRepoConfig& repo,
             "reason=\"branch_convention\" ;;\n";
   script += "    esac\n";
   script += "    case \"$task\" in\n";
+  script += "      w*)\n";
+  script += "        digits=${task#w}\n";
+  script += "        case \"$digits\" in\n";
+  script += "          \"\"|*[!0-9]*) reason=\"branch_convention\" ;;\n";
+  script += "        esac ;;\n";
   script += "      \"\"|*[!0-9]*) reason=\"branch_convention\" ;;\n";
   script += "    esac\n";
   script += "  fi\n";

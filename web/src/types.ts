@@ -210,6 +210,83 @@ export interface CreateManagedSessionRequest {
   base_ref?: string;
 }
 
+
+export interface PullRequest {
+  number: number;
+  url: string;
+  state: string;
+  title: string;
+  head_branch: string;
+  base_branch: string;
+}
+
+export interface Task {
+  id: number;
+  title: string;
+  goal: string;
+  repo: string;
+  base_ref: string;
+  branch: string;
+  required_capabilities: string[];
+  path_scope: string[];
+  execution_mode: string;
+  state: string;
+  owner_machine: string;
+  owner_session: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+  pull_request: PullRequest | null;
+  session_state?: string;
+  workspace_state?: string;
+}
+
+export interface AlertRecord {
+  id: number;
+  type: string;
+  state: string;
+  machine_id: string;
+  session_id: string;
+  task_id: number;
+  branch: string;
+  message: string;
+  details: Record<string, unknown>;
+  trigger_count: number;
+  first_triggered_at_ms: number;
+  last_triggered_at_ms: number;
+  resolved_at_ms: number | null;
+}
+
+export interface TaskDetail extends Task {
+  ok: boolean;
+  task: Task;
+  session: SessionDetail | null;
+  workspace: Workspace | null;
+  session_id?: string;
+  gates: Gate[];
+  alerts: AlertRecord[];
+}
+
+export interface CreateTaskRequest {
+  title: string;
+  goal: string;
+  repo: string;
+  base_ref: string;
+  execution_mode: "launch" | "attach" | "managed";
+  required_capabilities?: string[];
+  path_scope?: string[];
+  machine_id?: string;
+  runtime?: string;
+}
+
+export interface CreateTaskResponse {
+  ok: boolean;
+  task: Task;
+  session?: SessionDetail;
+  workspace?: Workspace;
+  session_id?: string;
+  attach_code?: string;
+}
+
 export interface CreateManagedSessionResponse {
   ok: boolean;
   session: ManagedSession;
@@ -217,6 +294,8 @@ export interface CreateManagedSessionResponse {
 
 export interface HubNotification {
   type: string;
+  task_id?: number;
+  alert_id?: number;
   session_id?: string;
   state?: string;
   item?: Partial<SessionItem> & { item_id: string; item_seq: number };
