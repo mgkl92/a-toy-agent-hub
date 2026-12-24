@@ -2554,6 +2554,727 @@ common::Result<PermissionRequest> ParsePermissionRequest(
   return common::Result<PermissionRequest>::Success(std::move(request));
 }
 
+namespace {
+
+struct WorkspaceTargetFields {
+  std::int64_t workspace_id = 0;
+  std::string workspace_kind;
+  std::string repo;
+};
+
+common::Result<WorkspaceTargetFields> ParseWorkspaceTarget(
+    const boost::json::object& message) {
+  WorkspaceTargetFields target;
+  auto workspace_id = GetPositiveInt64Field(message, "workspace_id");
+  if (!workspace_id.ok()) {
+    return common::Result<WorkspaceTargetFields>::Failure(
+        workspace_id.error());
+  }
+  target.workspace_id = workspace_id.value();
+  auto kind = GetStringField(message, "workspace_kind");
+  if (!kind.ok() ||
+      (kind.value() != "git" && kind.value() != "scratch")) {
+    return common::Result<WorkspaceTargetFields>::Failure(
+        "workspace_kind must be git or scratch");
+  }
+  target.workspace_kind = std::move(kind).TakeValue();
+  auto repo = GetOptionalStringField(message, "repo");
+  if (!repo.ok()) {
+    return common::Result<WorkspaceTargetFields>::Failure(repo.error());
+  }
+  target.repo = std::move(repo).TakeValue();
+  if (target.workspace_kind == "git") {
+    if (!IsValidResourceName(target.repo)) {
+      return common::Result<WorkspaceTargetFields>::Failure(
+          "git workspace requires a valid repo");
+    }
+  } else if (!target.repo.empty()) {
+    return common::Result<WorkspaceTargetFields>::Failure(
+        "scratch workspace must not specify repo");
+  }
+  return common::Result<WorkspaceTargetFields>::Success(std::move(target));
+}
+
+common::Result<std::string> ParseWorkspaceOptionalPath(
+    const boost::json::object& message) {
+  auto path = GetOptionalStringField(message, "path");
+  if (!path.ok()) {
+    return common::Result<std::string>::Failure(path.error());
+  }
+  if (path.value().size() > kMaxWorkspacePathBytes) {
+    return common::Result<std::string>::Failure("path is too long");
+  }
+  return path;
+}
+
+common::Result<std::string> ParseWorkspaceRequiredPath(
+    const boost::json::object& message) {
+  auto path = ParseWorkspaceOptionalPath(message);
+  if (!path.ok()) {
+    return path;
+  }
+  if (path.value().empty()) {
+    return common::Result<std::string>::Failure("path is required");
+  }
+  return path;
+}
+
+common::Result<std::string> GetOptionalStringWithDefault(
+    const boost::json::object& object, std::string_view key) {
+  const boost::json::value* value = object.if_contains(key);
+  if (value == nullptr) {
+    return common::Result<std::string>::Success({});
+  }
+  if (!value->is_string()) {
+    return common::Result<std::string>::Failure(
+        "field is not a string: " + std::string(key));
+  }
+  return common::Result<std::string>::Success(
+      std::string(value->as_string()));
+}
+
+bool GetOptionalBool(const boost::json::object& object, std::string_view key,
+                     bool* out) {
+  const boost::json::value* value = object.if_contains(key);
+  if (value == nullptr) {
+    return true;
+  }
+  if (!value->is_bool()) {
+    return false;
+  }
+  *out = value->get_bool();
+  return true;
+}
+
+bool GetOptionalInt64(const boost::json::object& object, std::string_view key,
+                      std::int64_t* out) {
+  const boost::json::value* value = object.if_contains(key);
+  if (value == nullptr) {
+    return true;
+  }
+  if (value->is_int64()) {
+    *out = value->get_int64();
+    return true;
+  }
+  if (value->is_uint64() &&
+      value->get_uint64() <=
+          static_cast<std::uint64_t>(
+              std::numeric_limits<std::int64_t>::max())) {
+    *out = static_cast<std::int64_t>(value->get_uint64());
+    return true;
+  }
+  return false;
+}
+
+common::Result<bool> GetWorkspaceResultStatus(
+    const boost::json::object& message, std::int64_t* workspace_id,
+    std::string* code, std::string* error_message) {
+  auto ok = GetBoolField(message, "ok");
+  if (!ok.ok()) {
+    return common::Result<bool>::Failure(ok.error());
+  }
+  auto id = GetPositiveInt64Field(message, "workspace_id");
+  if (!id.ok()) {
+    return common::Result<bool>::Failure(id.error());
+  }
+  *workspace_id = id.value();
+  auto code_value = GetOptionalStringWithDefault(message, "code");
+  if (!code_value.ok()) {
+    return common::Result<bool>::Failure(code_value.error());
+  }
+  auto message_value = GetOptionalStringWithDefault(message, "message");
+  if (!message_value.ok()) {
+    return common::Result<bool>::Failure(message_value.error());
+  }
+  *code = std::move(code_value).TakeValue();
+  *error_message = std::move(message_value).TakeValue();
+  if (!ok.value() && code->empty()) {
+    return common::Result<bool>::Failure(
+        "failed workspace result requires code");
+  }
+  return ok;
+}
+
+std::string BuildWorkspaceTargetFrame(
+    std::string_view type, std::int64_t workspace_id,
+    std::string_view workspace_kind, std::string_view repo,
+    std::string_view path, std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = type;
+  object["workspace_id"] = workspace_id;
+  object["workspace_kind"] = workspace_kind;
+  if (!repo.empty()) {
+    object["repo"] = repo;
+  }
+  if (!path.empty()) {
+    object["path"] = path;
+  }
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+}  // namespace
+
+std::string BuildWorkspaceList(const WorkspaceListRequest& request,
+                               std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kWorkspaceList;
+  object["workspace_id"] = request.workspace_id;
+  object["workspace_kind"] = request.workspace_kind;
+  if (!request.repo.empty()) {
+    object["repo"] = request.repo;
+  }
+  if (!request.path.empty()) {
+    object["path"] = request.path;
+  }
+  object["depth"] = request.depth;
+  object["limit"] = request.limit;
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<WorkspaceListRequest> ParseWorkspaceList(
+    const boost::json::object& message) {
+  auto target = ParseWorkspaceTarget(message);
+  if (!target.ok()) {
+    return common::Result<WorkspaceListRequest>::Failure(target.error());
+  }
+  auto path = ParseWorkspaceOptionalPath(message);
+  if (!path.ok()) {
+    return common::Result<WorkspaceListRequest>::Failure(path.error());
+  }
+  WorkspaceListRequest request;
+  request.workspace_id = target.value().workspace_id;
+  request.workspace_kind = std::move(target.value().workspace_kind);
+  request.repo = std::move(target.value().repo);
+  request.path = std::move(path).TakeValue();
+  std::int64_t depth = 1;
+  if (!GetOptionalInt64(message, "depth", &depth) || depth < 1 ||
+      depth > kMaxWorkspaceTreeDepth) {
+    return common::Result<WorkspaceListRequest>::Failure(
+        "depth is invalid");
+  }
+  request.depth = static_cast<int>(depth);
+  std::int64_t limit = 200;
+  if (!GetOptionalInt64(message, "limit", &limit) || limit < 1 ||
+      limit > kMaxWorkspaceTreeEntries) {
+    return common::Result<WorkspaceListRequest>::Failure(
+        "limit is invalid");
+  }
+  request.limit = static_cast<int>(limit);
+  return common::Result<WorkspaceListRequest>::Success(std::move(request));
+}
+
+std::string BuildWorkspaceListed(const WorkspaceListResult& result,
+                                 std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kWorkspaceListed;
+  object["ok"] = result.ok;
+  object["workspace_id"] = result.workspace_id;
+  if (!result.ok) {
+    object["code"] = result.code;
+    object["message"] = result.message;
+  } else {
+    object["path"] = result.path;
+    object["depth"] = result.depth;
+    object["entry_limit"] = result.entry_limit;
+    object["truncated"] = result.truncated;
+    boost::json::array entries;
+    for (const WorkspaceEntry& entry : result.entries) {
+      boost::json::object entry_object;
+      entry_object["path"] = entry.path;
+      entry_object["name"] = entry.name;
+      entry_object["type"] = entry.type;
+      entry_object["size"] = entry.size;
+      entry_object["symlink"] = entry.symlink;
+      entries.push_back(std::move(entry_object));
+    }
+    object["entries"] = std::move(entries);
+  }
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<WorkspaceListResult> ParseWorkspaceListed(
+    const boost::json::object& message) {
+  WorkspaceListResult result;
+  auto ok = GetWorkspaceResultStatus(message, &result.workspace_id,
+                                     &result.code, &result.message);
+  if (!ok.ok()) {
+    return common::Result<WorkspaceListResult>::Failure(ok.error());
+  }
+  result.ok = ok.value();
+  if (!result.ok) {
+    return common::Result<WorkspaceListResult>::Success(std::move(result));
+  }
+  auto path = GetOptionalStringWithDefault(message, "path");
+  if (!path.ok()) {
+    return common::Result<WorkspaceListResult>::Failure(path.error());
+  }
+  result.path = std::move(path).TakeValue();
+  std::int64_t depth = 1;
+  if (!GetOptionalInt64(message, "depth", &depth) || depth < 1 ||
+      depth > kMaxWorkspaceTreeDepth) {
+    return common::Result<WorkspaceListResult>::Failure(
+        "invalid depth in workspace_listed");
+  }
+  result.depth = static_cast<int>(depth);
+  std::int64_t entry_limit = 200;
+  if (!GetOptionalInt64(message, "entry_limit", &entry_limit) ||
+      entry_limit < 1 || entry_limit > kMaxWorkspaceTreeEntries) {
+    return common::Result<WorkspaceListResult>::Failure(
+        "invalid entry_limit in workspace_listed");
+  }
+  result.entry_limit = static_cast<int>(entry_limit);
+  if (!GetOptionalBool(message, "truncated", &result.truncated)) {
+    return common::Result<WorkspaceListResult>::Failure(
+        "truncated must be a boolean");
+  }
+  const boost::json::value* entries_value = message.if_contains("entries");
+  if (entries_value == nullptr || !entries_value->is_array()) {
+    return common::Result<WorkspaceListResult>::Failure(
+        "entries must be an array");
+  }
+  for (const boost::json::value& item : entries_value->get_array()) {
+    if (!item.is_object()) {
+      return common::Result<WorkspaceListResult>::Failure(
+          "workspace entry must be an object");
+    }
+    const boost::json::object& object = item.as_object();
+    WorkspaceEntry entry;
+    auto entry_path = GetStringField(object, "path");
+    if (!entry_path.ok() || entry_path.value().empty()) {
+      return common::Result<WorkspaceListResult>::Failure(
+          "workspace entry path is invalid");
+    }
+    entry.path = std::move(entry_path).TakeValue();
+    auto name = GetStringField(object, "name");
+    if (!name.ok() || name.value().empty()) {
+      return common::Result<WorkspaceListResult>::Failure(
+          "workspace entry name is invalid");
+    }
+    entry.name = std::move(name).TakeValue();
+    auto type = GetStringField(object, "type");
+    if (!type.ok() || type.value().empty()) {
+      return common::Result<WorkspaceListResult>::Failure(
+          "workspace entry type is invalid");
+    }
+    entry.type = std::move(type).TakeValue();
+    if (!GetOptionalInt64(object, "size", &entry.size) ||
+        entry.size < 0) {
+      return common::Result<WorkspaceListResult>::Failure(
+          "workspace entry size is invalid");
+    }
+    if (!GetOptionalBool(object, "symlink", &entry.symlink)) {
+      return common::Result<WorkspaceListResult>::Failure(
+          "workspace entry symlink must be a boolean");
+    }
+    result.entries.push_back(std::move(entry));
+  }
+  return common::Result<WorkspaceListResult>::Success(std::move(result));
+}
+
+std::string BuildWorkspaceRead(const WorkspaceReadRequest& request,
+                               std::string_view correlation_id) {
+  return BuildWorkspaceTargetFrame(message_type::kWorkspaceRead,
+                                   request.workspace_id,
+                                   request.workspace_kind, request.repo,
+                                   request.path, correlation_id);
+}
+
+common::Result<WorkspaceReadRequest> ParseWorkspaceRead(
+    const boost::json::object& message) {
+  auto target = ParseWorkspaceTarget(message);
+  if (!target.ok()) {
+    return common::Result<WorkspaceReadRequest>::Failure(target.error());
+  }
+  auto path = ParseWorkspaceRequiredPath(message);
+  if (!path.ok()) {
+    return common::Result<WorkspaceReadRequest>::Failure(path.error());
+  }
+  WorkspaceReadRequest request;
+  request.workspace_id = target.value().workspace_id;
+  request.workspace_kind = std::move(target.value().workspace_kind);
+  request.repo = std::move(target.value().repo);
+  request.path = std::move(path).TakeValue();
+  return common::Result<WorkspaceReadRequest>::Success(
+      std::move(request));
+}
+
+std::string BuildWorkspaceReadResult(const WorkspaceReadResult& result,
+                                     std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kWorkspaceReadResult;
+  object["ok"] = result.ok;
+  object["workspace_id"] = result.workspace_id;
+  if (!result.ok) {
+    object["code"] = result.code;
+    object["message"] = result.message;
+  }
+  object["path"] = result.path;
+  object["size"] = result.size;
+  object["encoding"] = result.encoding;
+  object["binary"] = result.binary;
+  object["too_large"] = result.too_large;
+  object["truncated"] = result.truncated;
+  object["max_bytes"] = result.max_bytes;
+  if (result.ok) {
+    object["content"] = result.content;
+  }
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<WorkspaceReadResult> ParseWorkspaceReadResult(
+    const boost::json::object& message) {
+  WorkspaceReadResult result;
+  auto ok = GetWorkspaceResultStatus(message, &result.workspace_id,
+                                     &result.code, &result.message);
+  if (!ok.ok()) {
+    return common::Result<WorkspaceReadResult>::Failure(ok.error());
+  }
+  result.ok = ok.value();
+  auto path = GetOptionalStringWithDefault(message, "path");
+  if (!path.ok()) {
+    return common::Result<WorkspaceReadResult>::Failure(path.error());
+  }
+  result.path = std::move(path).TakeValue();
+  auto encoding = GetOptionalStringWithDefault(message, "encoding");
+  if (!encoding.ok()) {
+    return common::Result<WorkspaceReadResult>::Failure(encoding.error());
+  }
+  result.encoding = std::move(encoding).TakeValue();
+  auto content = GetOptionalStringWithDefault(message, "content");
+  if (!content.ok()) {
+    return common::Result<WorkspaceReadResult>::Failure(content.error());
+  }
+  result.content = std::move(content).TakeValue();
+  if (!GetOptionalInt64(message, "size", &result.size) ||
+      result.size < 0) {
+    return common::Result<WorkspaceReadResult>::Failure(
+        "invalid size in workspace_read_result");
+  }
+  if (!GetOptionalInt64(message, "max_bytes", &result.max_bytes) ||
+      result.max_bytes < 0) {
+    return common::Result<WorkspaceReadResult>::Failure(
+        "invalid max_bytes in workspace_read_result");
+  }
+  if (!GetOptionalBool(message, "binary", &result.binary) ||
+      !GetOptionalBool(message, "too_large", &result.too_large) ||
+      !GetOptionalBool(message, "truncated", &result.truncated)) {
+    return common::Result<WorkspaceReadResult>::Failure(
+        "workspace read flags must be booleans");
+  }
+  if (!result.ok && result.content.size() > 0) {
+    return common::Result<WorkspaceReadResult>::Failure(
+        "failed workspace read must not include content");
+  }
+  return common::Result<WorkspaceReadResult>::Success(std::move(result));
+}
+
+std::string BuildWorkspaceGitStatus(
+    const WorkspaceGitStatusRequest& request,
+    std::string_view correlation_id) {
+  return BuildWorkspaceTargetFrame(message_type::kWorkspaceGitStatus,
+                                   request.workspace_id,
+                                   request.workspace_kind, request.repo,
+                                   request.path, correlation_id);
+}
+
+common::Result<WorkspaceGitStatusRequest> ParseWorkspaceGitStatus(
+    const boost::json::object& message) {
+  auto target = ParseWorkspaceTarget(message);
+  if (!target.ok()) {
+    return common::Result<WorkspaceGitStatusRequest>::Failure(
+        target.error());
+  }
+  auto path = ParseWorkspaceOptionalPath(message);
+  if (!path.ok()) {
+    return common::Result<WorkspaceGitStatusRequest>::Failure(path.error());
+  }
+  WorkspaceGitStatusRequest request;
+  request.workspace_id = target.value().workspace_id;
+  request.workspace_kind = std::move(target.value().workspace_kind);
+  request.repo = std::move(target.value().repo);
+  request.path = std::move(path).TakeValue();
+  return common::Result<WorkspaceGitStatusRequest>::Success(
+      std::move(request));
+}
+
+std::string BuildWorkspaceGitStatusResult(
+    const WorkspaceGitStatusResult& result,
+    std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kWorkspaceGitStatusResult;
+  object["ok"] = result.ok;
+  object["workspace_id"] = result.workspace_id;
+  if (!result.ok) {
+    object["code"] = result.code;
+    object["message"] = result.message;
+  } else {
+    object["path"] = result.path;
+    object["clean"] = result.clean;
+    object["truncated"] = result.truncated;
+    boost::json::array entries;
+    for (const WorkspaceGitStatusEntry& entry : result.entries) {
+      boost::json::object entry_object;
+      entry_object["path"] = entry.path;
+      entry_object["state"] = entry.state;
+      if (!entry.index_status.empty()) {
+        entry_object["index_status"] = entry.index_status;
+      }
+      if (!entry.worktree_status.empty()) {
+        entry_object["worktree_status"] = entry.worktree_status;
+      }
+      if (!entry.original_path.empty()) {
+        entry_object["original_path"] = entry.original_path;
+      }
+      entry_object["untracked"] = entry.untracked;
+      entries.push_back(std::move(entry_object));
+    }
+    object["entries"] = std::move(entries);
+  }
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<WorkspaceGitStatusResult> ParseWorkspaceGitStatusResult(
+    const boost::json::object& message) {
+  WorkspaceGitStatusResult result;
+  auto ok = GetWorkspaceResultStatus(message, &result.workspace_id,
+                                     &result.code, &result.message);
+  if (!ok.ok()) {
+    return common::Result<WorkspaceGitStatusResult>::Failure(ok.error());
+  }
+  result.ok = ok.value();
+  if (!result.ok) {
+    return common::Result<WorkspaceGitStatusResult>::Success(
+        std::move(result));
+  }
+  auto path = GetOptionalStringWithDefault(message, "path");
+  if (!path.ok()) {
+    return common::Result<WorkspaceGitStatusResult>::Failure(path.error());
+  }
+  result.path = std::move(path).TakeValue();
+  if (!GetOptionalBool(message, "clean", &result.clean) ||
+      !GetOptionalBool(message, "truncated", &result.truncated)) {
+    return common::Result<WorkspaceGitStatusResult>::Failure(
+        "git status flags must be booleans");
+  }
+  const boost::json::value* entries_value = message.if_contains("entries");
+  if (entries_value == nullptr || !entries_value->is_array()) {
+    return common::Result<WorkspaceGitStatusResult>::Failure(
+        "entries must be an array");
+  }
+  for (const boost::json::value& item : entries_value->get_array()) {
+    if (!item.is_object()) {
+      return common::Result<WorkspaceGitStatusResult>::Failure(
+          "git status entry must be an object");
+    }
+    const boost::json::object& object = item.as_object();
+    WorkspaceGitStatusEntry entry;
+    auto entry_path = GetStringField(object, "path");
+    if (!entry_path.ok() || entry_path.value().empty()) {
+      return common::Result<WorkspaceGitStatusResult>::Failure(
+          "git status entry path is invalid");
+    }
+    entry.path = std::move(entry_path).TakeValue();
+    auto state = GetStringField(object, "state");
+    if (!state.ok() || state.value().empty()) {
+      return common::Result<WorkspaceGitStatusResult>::Failure(
+          "git status entry state is invalid");
+    }
+    entry.state = std::move(state).TakeValue();
+    auto index_status = GetOptionalStringWithDefault(object, "index_status");
+    if (!index_status.ok()) {
+      return common::Result<WorkspaceGitStatusResult>::Failure(
+          index_status.error());
+    }
+    entry.index_status = std::move(index_status).TakeValue();
+    auto worktree_status =
+        GetOptionalStringWithDefault(object, "worktree_status");
+    if (!worktree_status.ok()) {
+      return common::Result<WorkspaceGitStatusResult>::Failure(
+          worktree_status.error());
+    }
+    entry.worktree_status = std::move(worktree_status).TakeValue();
+    auto original_path = GetOptionalStringWithDefault(object, "original_path");
+    if (!original_path.ok()) {
+      return common::Result<WorkspaceGitStatusResult>::Failure(
+          original_path.error());
+    }
+    entry.original_path = std::move(original_path).TakeValue();
+    if (!GetOptionalBool(object, "untracked", &entry.untracked)) {
+      return common::Result<WorkspaceGitStatusResult>::Failure(
+          "git status entry untracked must be a boolean");
+    }
+    result.entries.push_back(std::move(entry));
+  }
+  return common::Result<WorkspaceGitStatusResult>::Success(
+      std::move(result));
+}
+
+std::string BuildWorkspaceGitDiff(const WorkspaceGitDiffRequest& request,
+                                  std::string_view correlation_id) {
+  return BuildWorkspaceTargetFrame(message_type::kWorkspaceGitDiff,
+                                   request.workspace_id,
+                                   request.workspace_kind, request.repo,
+                                   request.path, correlation_id);
+}
+
+common::Result<WorkspaceGitDiffRequest> ParseWorkspaceGitDiff(
+    const boost::json::object& message) {
+  auto target = ParseWorkspaceTarget(message);
+  if (!target.ok()) {
+    return common::Result<WorkspaceGitDiffRequest>::Failure(target.error());
+  }
+  auto path = ParseWorkspaceOptionalPath(message);
+  if (!path.ok()) {
+    return common::Result<WorkspaceGitDiffRequest>::Failure(path.error());
+  }
+  WorkspaceGitDiffRequest request;
+  request.workspace_id = target.value().workspace_id;
+  request.workspace_kind = std::move(target.value().workspace_kind);
+  request.repo = std::move(target.value().repo);
+  request.path = std::move(path).TakeValue();
+  return common::Result<WorkspaceGitDiffRequest>::Success(
+      std::move(request));
+}
+
+std::string BuildWorkspaceGitDiffResult(
+    const WorkspaceGitDiffResult& result,
+    std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kWorkspaceGitDiffResult;
+  object["ok"] = result.ok;
+  object["workspace_id"] = result.workspace_id;
+  if (!result.ok) {
+    object["code"] = result.code;
+    object["message"] = result.message;
+  } else {
+    object["path"] = result.path;
+    object["diff"] = result.diff;
+    object["truncated"] = result.truncated;
+    object["has_changes"] = result.has_changes;
+    object["max_bytes"] = result.max_bytes;
+    boost::json::array untracked;
+    for (const std::string& path : result.untracked) {
+      untracked.push_back(boost::json::value(path));
+    }
+    object["untracked"] = std::move(untracked);
+  }
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<WorkspaceGitDiffResult> ParseWorkspaceGitDiffResult(
+    const boost::json::object& message) {
+  WorkspaceGitDiffResult result;
+  auto ok = GetWorkspaceResultStatus(message, &result.workspace_id,
+                                     &result.code, &result.message);
+  if (!ok.ok()) {
+    return common::Result<WorkspaceGitDiffResult>::Failure(ok.error());
+  }
+  result.ok = ok.value();
+  if (!result.ok) {
+    return common::Result<WorkspaceGitDiffResult>::Success(
+        std::move(result));
+  }
+  auto path = GetOptionalStringWithDefault(message, "path");
+  if (!path.ok()) {
+    return common::Result<WorkspaceGitDiffResult>::Failure(path.error());
+  }
+  result.path = std::move(path).TakeValue();
+  auto diff = GetOptionalStringWithDefault(message, "diff");
+  if (!diff.ok()) {
+    return common::Result<WorkspaceGitDiffResult>::Failure(diff.error());
+  }
+  result.diff = std::move(diff).TakeValue();
+  if (!GetOptionalBool(message, "truncated", &result.truncated) ||
+      !GetOptionalBool(message, "has_changes", &result.has_changes)) {
+    return common::Result<WorkspaceGitDiffResult>::Failure(
+        "git diff flags must be booleans");
+  }
+  if (!GetOptionalInt64(message, "max_bytes", &result.max_bytes) ||
+      result.max_bytes < 0) {
+    return common::Result<WorkspaceGitDiffResult>::Failure(
+        "invalid max_bytes in workspace_git_diff_result");
+  }
+  const boost::json::value* untracked_value = message.if_contains("untracked");
+  if (untracked_value == nullptr || !untracked_value->is_array()) {
+    return common::Result<WorkspaceGitDiffResult>::Failure(
+        "untracked must be an array");
+  }
+  for (const boost::json::value& item : untracked_value->get_array()) {
+    if (!item.is_string()) {
+      return common::Result<WorkspaceGitDiffResult>::Failure(
+          "untracked entries must be strings");
+    }
+    result.untracked.emplace_back(item.as_string());
+  }
+  return common::Result<WorkspaceGitDiffResult>::Success(
+      std::move(result));
+}
+
+std::string BuildWorkspaceRemove(const WorkspaceRemoveRequest& request,
+                                 std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kWorkspaceRemove;
+  object["workspace_id"] = request.workspace_id;
+  object["workspace_kind"] = request.workspace_kind;
+  if (!request.repo.empty()) {
+    object["repo"] = request.repo;
+  }
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<WorkspaceRemoveRequest> ParseWorkspaceRemove(
+    const boost::json::object& message) {
+  auto target = ParseWorkspaceTarget(message);
+  if (!target.ok()) {
+    return common::Result<WorkspaceRemoveRequest>::Failure(target.error());
+  }
+  WorkspaceRemoveRequest request;
+  request.workspace_id = target.value().workspace_id;
+  request.workspace_kind = std::move(target.value().workspace_kind);
+  request.repo = std::move(target.value().repo);
+  return common::Result<WorkspaceRemoveRequest>::Success(
+      std::move(request));
+}
+
+std::string BuildWorkspaceRemoved(const WorkspaceRemoveResult& result,
+                                  std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kWorkspaceRemoved;
+  object["ok"] = result.ok;
+  object["workspace_id"] = result.workspace_id;
+  object["workspace_kind"] = result.workspace_kind;
+  if (!result.ok) {
+    object["code"] = result.code;
+    object["message"] = result.message;
+  }
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<WorkspaceRemoveResult> ParseWorkspaceRemoved(
+    const boost::json::object& message) {
+  WorkspaceRemoveResult result;
+  auto ok = GetWorkspaceResultStatus(message, &result.workspace_id,
+                                     &result.code, &result.message);
+  if (!ok.ok()) {
+    return common::Result<WorkspaceRemoveResult>::Failure(ok.error());
+  }
+  result.ok = ok.value();
+  auto kind = GetOptionalStringWithDefault(message, "workspace_kind");
+  if (!kind.ok()) {
+    return common::Result<WorkspaceRemoveResult>::Failure(kind.error());
+  }
+  result.workspace_kind = std::move(kind).TakeValue();
+  return common::Result<WorkspaceRemoveResult>::Success(std::move(result));
+}
+
 std::string BuildManagedSessionNotification(std::string_view session_id) {
   boost::json::object object;
   object["type"] = message_type::kManagedSessionNotification;

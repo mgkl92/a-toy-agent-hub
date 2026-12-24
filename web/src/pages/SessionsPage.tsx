@@ -34,15 +34,16 @@ import {
 } from "../components/Icons";
 import { Spinner } from "../components/Spinner";
 import { StateBadge } from "../components/StateBadge";
+import { WorkspaceDiffTab } from "../components/WorkspaceDiffTab";
+import { WorkspaceFilesTab } from "../components/WorkspaceFilesTab";
+import { WorkspaceTab } from "../components/WorkspaceTab";
 import {
-  formatDuration,
   formatRelativeTime,
   formatTimestamp,
   isRecord,
   payloadText,
   sessionWorkspaceSummary,
   shortId,
-  workspaceLabel,
 } from "../format";
 import { sessionPath, useRouter } from "../router";
 import type {
@@ -1100,11 +1101,6 @@ export function SessionsPage({
                   }`}
                 >
                   {tab.label}
-                  {tab.id === "files" || tab.id === "diff" ? (
-                    <span className="ml-1.5 rounded border border-slate-700 px-1 text-[9px] text-slate-500">
-                      M2
-                    </span>
-                  ) : null}
                   {tab.id === "conversation" && items.length > 0 ? (
                     <span className="ml-1.5 text-[10px] text-slate-600">{items.length}</span>
                   ) : null}
@@ -1251,30 +1247,22 @@ export function SessionsPage({
               </div>
             ) : activeTab === "workspace" ? (
               <div className="console-scrollbar min-h-0 flex-1 overflow-y-auto p-4">
-                <WorkspaceTab detail={detail} />
+                <WorkspaceTab
+                  detail={detail}
+                  onUnauthorized={onUnauthorized}
+                  onWorkspaceRemoved={() => {
+                    scheduleSelectedRefresh();
+                    scheduleSessionsRefresh();
+                  }}
+                />
+              </div>
+            ) : activeTab === "files" ? (
+              <div className="min-h-0 flex-1 overflow-hidden p-4">
+                <WorkspaceFilesTab detail={detail} onUnauthorized={onUnauthorized} />
               </div>
             ) : (
-              <div className="flex min-h-0 flex-1 items-center justify-center p-6">
-                <div className="max-w-sm text-center">
-                  <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl border border-slate-800 bg-slate-900 text-xs font-semibold text-slate-500">
-                    M2
-                  </div>
-                  <h3 className="mt-3 text-sm font-semibold text-slate-200">
-                    {activeTab === "files" ? "Read-only workspace files" : "Workspace diff"}
-                  </h3>
-                  <p className="mt-1.5 text-xs leading-relaxed text-slate-500">
-                    {activeTab === "files"
-                      ? "The read-only file tree and preview API arrive in M2. Workspace metadata is available on the Workspace tab."
-                      : "File diffs against the base commit arrive with the M2 workspace API."}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab("workspace")}
-                    className="mt-4 rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 transition hover:bg-slate-800"
-                  >
-                    Open Workspace tab
-                  </button>
-                </div>
+              <div className="console-scrollbar min-h-0 flex-1 overflow-y-auto p-4">
+                <WorkspaceDiffTab detail={detail} onUnauthorized={onUnauthorized} />
               </div>
             )}
           </>
@@ -1289,139 +1277,6 @@ export function SessionsPage({
           onUnauthorized={onUnauthorized}
         />
       ) : null}
-    </div>
-  );
-}
-
-function WorkspaceTab({ detail }: { detail: SessionDetail }) {
-  const { workspace, turns } = detail;
-  return (
-    <div className="mx-auto max-w-3xl space-y-4">
-      <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">Session</h3>
-        <dl className="mt-3 grid gap-x-4 gap-y-2 text-xs sm:grid-cols-2">
-          <InfoRow label="Session ID" value={detail.session_id} mono />
-          <InfoRow label="State" value={detail.state} />
-          <InfoRow label="Machine" value={detail.machine_id} mono />
-          <InfoRow label="Runtime" value={`${detail.runtime} · protocol v${detail.runtime_protocol_version}`} />
-          <InfoRow
-            label="Agent"
-            value={
-              detail.agent_name
-                ? `${detail.agent_name}${detail.agent_version ? ` ${detail.agent_version}` : ""}`
-                : "—"
-            }
-          />
-          <InfoRow label="Active turn" value={detail.active_turn_id || "—"} mono />
-          <InfoRow label="Created" value={formatTimestamp(detail.created_at_ms)} />
-          <InfoRow label="Updated" value={formatTimestamp(detail.updated_at_ms)} />
-          <InfoRow label="Closed" value={formatTimestamp(detail.closed_at_ms)} />
-          <InfoRow label="Last item seq" value={String(detail.last_item_seq)} />
-          {detail.error_code || detail.error_message ? (
-            <div className="sm:col-span-2">
-              <dt className="text-[11px] text-slate-500">Last error</dt>
-              <dd className="mt-0.5 break-words text-rose-300">
-                {detail.error_code ? `${detail.error_code}: ` : ""}
-                {detail.error_message || "—"}
-              </dd>
-            </div>
-          ) : null}
-        </dl>
-      </section>
-
-      <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">Workspace</h3>
-          <span className="rounded-full border border-slate-700 bg-slate-800/60 px-2 py-0.5 text-[10px] text-slate-400">
-            {workspace.kind}
-          </span>
-        </div>
-        <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs text-slate-300">
-          {workspaceLabel(workspace)}
-        </div>
-        <dl className="mt-3 grid gap-x-4 gap-y-2 text-xs sm:grid-cols-2">
-          <InfoRow label="Workspace ID" value={String(workspace.id)} mono />
-          <InfoRow label="Kind" value={workspace.kind} />
-          <InfoRow label="Repository" value={workspace.repo || "—"} mono />
-          <InfoRow label="Branch" value={workspace.branch || "—"} mono />
-          <InfoRow label="Base ref" value={workspace.base_ref || "—"} mono />
-          <InfoRow label="Head commit" value={workspace.head_commit || "—"} mono />
-          <InfoRow label="Workspace state" value={workspace.state} />
-          <InfoRow label="Created" value={formatTimestamp(workspace.created_at_ms)} />
-        </dl>
-        {workspace.kind === "scratch" ? (
-          <p className="mt-3 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-200/90">
-            Scratch workspaces have no repository and are not a security sandbox. Changes stay in
-            the worker directory until cleaned up manually.
-          </p>
-        ) : (
-          <p className="mt-3 text-[11px] leading-relaxed text-slate-500">
-            Each managed session uses an isolated Git worktree on branch{" "}
-            <span className="font-mono text-slate-400">{workspace.branch || "—"}</span>. The hub
-            stores only workspace metadata, never absolute worker paths.
-          </p>
-        )}
-      </section>
-
-      <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-        <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-          Turns ({turns.length})
-        </h3>
-        {turns.length === 0 ? (
-          <p className="mt-3 text-xs text-slate-500">No turns have run in this session yet.</p>
-        ) : (
-          <div className="mt-3 space-y-2">
-            {turns.map((turn) => (
-              <div key={turn.turn_id} className="rounded-lg border border-slate-800 bg-slate-950/50 p-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-[11px] text-slate-400">
-                    #{turn.seq} · {shortId(turn.turn_id, 20)}
-                  </span>
-                  <span className="rounded-full border border-slate-700 bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-300">
-                    {turn.state}
-                  </span>
-                  {turn.stop_reason ? (
-                    <span className="text-[11px] text-slate-500">{turn.stop_reason}</span>
-                  ) : null}
-                </div>
-                <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-500">
-                  <span>Started {formatTimestamp(turn.started_at_ms)}</span>
-                  <span>Completed {formatTimestamp(turn.completed_at_ms)}</span>
-                  <span>Duration {formatDuration(turn.started_at_ms, turn.completed_at_ms)}</span>
-                </div>
-                {turn.error_code || turn.error_message ? (
-                  <div className="mt-1.5 break-words text-[11px] text-rose-300">
-                    {turn.error_code ? `${turn.error_code}: ` : ""}
-                    {turn.error_message}
-                  </div>
-                ) : null}
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-    </div>
-  );
-}
-
-function InfoRow({
-  label,
-  value,
-  mono = false,
-}: {
-  label: string;
-  value: string;
-  mono?: boolean;
-}) {
-  return (
-    <div className="min-w-0">
-      <dt className="text-[11px] text-slate-500">{label}</dt>
-      <dd
-        className={`mt-0.5 break-words text-slate-200 ${mono ? "font-mono text-[11px]" : ""}`}
-        title={value}
-      >
-        {value}
-      </dd>
     </div>
   );
 }

@@ -116,6 +116,79 @@ export interface SessionItemPage {
   has_more: boolean;
 }
 
+export interface WorkspaceEntry {
+  path: string;
+  name: string;
+  type: "file" | "directory" | string;
+  size: number;
+  symlink: boolean;
+}
+
+export interface WorkspaceFileList {
+  ok: boolean;
+  session_id: string;
+  workspace_id: number;
+  path: string;
+  depth: number;
+  limit: number;
+  entry_limit?: number;
+  truncated: boolean;
+  entries: WorkspaceEntry[];
+}
+
+export interface WorkspaceFileContent {
+  ok: boolean;
+  session_id: string;
+  workspace_id: number;
+  path: string;
+  size: number;
+  encoding: string;
+  binary: boolean;
+  too_large: boolean;
+  truncated: boolean;
+  max_bytes: number;
+  content: string;
+}
+
+export interface WorkspaceGitStatusEntry {
+  path: string;
+  state: string;
+  index_status?: string;
+  worktree_status?: string;
+  original_path?: string;
+  untracked: boolean;
+}
+
+export interface WorkspaceGitStatus {
+  ok: boolean;
+  session_id: string;
+  workspace_id: number;
+  path: string;
+  clean: boolean;
+  truncated: boolean;
+  entries: WorkspaceGitStatusEntry[];
+}
+
+export interface WorkspaceGitDiff {
+  ok: boolean;
+  session_id: string;
+  workspace_id: number;
+  path: string;
+  diff: string;
+  truncated: boolean;
+  has_changes: boolean;
+  max_bytes: number;
+  untracked: string[];
+}
+
+export interface WorkspaceRemoveResponse {
+  ok: boolean;
+  session_id: string;
+  workspace_id: number;
+  workspace: Workspace;
+  session: ManagedSession;
+}
+
 export interface Gate {
   id: number;
   task_id: number;

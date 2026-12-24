@@ -21,6 +21,12 @@ inline constexpr std::size_t kMaxEventsPerBatch = 256;
 inline constexpr std::size_t kMaxAgentMessageBodyBytes = 64 * 1024;
 inline constexpr std::size_t kMaxPromptBytes = 64 * 1024;
 inline constexpr std::size_t kMaxSessionItemPayloadBytes = 256 * 1024;
+inline constexpr std::size_t kMaxWorkspacePathBytes = 4096;
+inline constexpr std::size_t kMaxWorkspaceFileBytes = 256 * 1024;
+inline constexpr std::size_t kMaxWorkspaceGitOutputBytes = 256 * 1024;
+inline constexpr std::size_t kMaxWorkspaceTreePathBytes = 256 * 1024;
+inline constexpr int kMaxWorkspaceTreeDepth = 8;
+inline constexpr int kMaxWorkspaceTreeEntries = 2000;
 inline constexpr std::string_view kCorrelationIdField = "correlation_id";
 inline constexpr std::string_view kExecutionModeLaunch = "launch";
 inline constexpr std::string_view kExecutionModeAttach = "attach";
@@ -61,6 +67,11 @@ inline constexpr std::string_view kSessionTurnCompleted =
     "session_turn_completed";
 inline constexpr std::string_view kSessionLost = "session_lost";
 inline constexpr std::string_view kPermissionRequest = "permission_request";
+inline constexpr std::string_view kWorkspaceList = "workspace_list";
+inline constexpr std::string_view kWorkspaceRead = "workspace_read";
+inline constexpr std::string_view kWorkspaceGitStatus = "workspace_git_status";
+inline constexpr std::string_view kWorkspaceGitDiff = "workspace_git_diff";
+inline constexpr std::string_view kWorkspaceRemove = "workspace_remove";
 
 // Hub -> worker.
 inline constexpr std::string_view kWelcome = "welcome";
@@ -89,6 +100,13 @@ inline constexpr std::string_view kManagedSessionPrompt = "managed_session_promp
 inline constexpr std::string_view kManagedSessionCancel = "managed_session_cancel";
 inline constexpr std::string_view kManagedSessionClose = "managed_session_close";
 inline constexpr std::string_view kSessionItemAck = "session_item_ack";
+inline constexpr std::string_view kWorkspaceListed = "workspace_listed";
+inline constexpr std::string_view kWorkspaceReadResult = "workspace_read_result";
+inline constexpr std::string_view kWorkspaceGitStatusResult =
+    "workspace_git_status_result";
+inline constexpr std::string_view kWorkspaceGitDiffResult =
+    "workspace_git_diff_result";
+inline constexpr std::string_view kWorkspaceRemoved = "workspace_removed";
 
 // Hub -> WebUI notifications.
 inline constexpr std::string_view kMachine = "machine";
@@ -417,6 +435,121 @@ struct PermissionRequest {
   std::string risk_reason;
 };
 
+// Hub -> worker read-only workspace file and git requests. Workspaces are
+// addressed by hub workspace metadata only; the worker resolves the local
+// worktree path by workspace id and never accepts a host path from the hub.
+struct WorkspaceListRequest {
+  std::int64_t workspace_id = 0;
+  std::string workspace_kind;
+  std::string repo;
+  std::string path;
+  int depth = 1;
+  int limit = 200;
+};
+
+struct WorkspaceReadRequest {
+  std::int64_t workspace_id = 0;
+  std::string workspace_kind;
+  std::string repo;
+  std::string path;
+};
+
+struct WorkspaceGitStatusRequest {
+  std::int64_t workspace_id = 0;
+  std::string workspace_kind;
+  std::string repo;
+  std::string path;
+};
+
+struct WorkspaceGitDiffRequest {
+  std::int64_t workspace_id = 0;
+  std::string workspace_kind;
+  std::string repo;
+  std::string path;
+};
+
+struct WorkspaceRemoveRequest {
+  std::int64_t workspace_id = 0;
+  std::string workspace_kind;
+  std::string repo;
+};
+
+struct WorkspaceEntry {
+  std::string path;
+  std::string name;
+  std::string type;
+  std::int64_t size = 0;
+  bool symlink = false;
+};
+
+struct WorkspaceListResult {
+  bool ok = true;
+  std::string code;
+  std::string message;
+  std::int64_t workspace_id = 0;
+  std::string path;
+  int depth = 1;
+  int entry_limit = 200;
+  bool truncated = false;
+  std::vector<WorkspaceEntry> entries;
+};
+
+struct WorkspaceReadResult {
+  bool ok = true;
+  std::string code;
+  std::string message;
+  std::int64_t workspace_id = 0;
+  std::string path;
+  std::int64_t size = 0;
+  std::string encoding;
+  bool binary = false;
+  bool too_large = false;
+  bool truncated = false;
+  std::int64_t max_bytes = 0;
+  std::string content;
+};
+
+struct WorkspaceGitStatusEntry {
+  std::string path;
+  std::string state;
+  std::string index_status;
+  std::string worktree_status;
+  std::string original_path;
+  bool untracked = false;
+};
+
+struct WorkspaceGitStatusResult {
+  bool ok = true;
+  std::string code;
+  std::string message;
+  std::int64_t workspace_id = 0;
+  std::string path;
+  bool clean = true;
+  bool truncated = false;
+  std::vector<WorkspaceGitStatusEntry> entries;
+};
+
+struct WorkspaceGitDiffResult {
+  bool ok = true;
+  std::string code;
+  std::string message;
+  std::int64_t workspace_id = 0;
+  std::string path;
+  std::string diff;
+  bool truncated = false;
+  bool has_changes = false;
+  std::vector<std::string> untracked;
+  std::int64_t max_bytes = 0;
+};
+
+struct WorkspaceRemoveResult {
+  bool ok = true;
+  std::string code;
+  std::string message;
+  std::int64_t workspace_id = 0;
+  std::string workspace_kind;
+};
+
 boost::json::object SessionItemToJson(const SessionItem& item);
 common::Result<SessionItem> ParseSessionItem(const boost::json::object& object);
 
@@ -525,6 +658,26 @@ common::Result<SessionTurnCompleted> ParseSessionTurnCompleted(
 common::Result<SessionLost> ParseSessionLost(
     const boost::json::object& message);
 common::Result<PermissionRequest> ParsePermissionRequest(
+    const boost::json::object& message);
+common::Result<WorkspaceListRequest> ParseWorkspaceList(
+    const boost::json::object& message);
+common::Result<WorkspaceReadRequest> ParseWorkspaceRead(
+    const boost::json::object& message);
+common::Result<WorkspaceGitStatusRequest> ParseWorkspaceGitStatus(
+    const boost::json::object& message);
+common::Result<WorkspaceGitDiffRequest> ParseWorkspaceGitDiff(
+    const boost::json::object& message);
+common::Result<WorkspaceRemoveRequest> ParseWorkspaceRemove(
+    const boost::json::object& message);
+common::Result<WorkspaceListResult> ParseWorkspaceListed(
+    const boost::json::object& message);
+common::Result<WorkspaceReadResult> ParseWorkspaceReadResult(
+    const boost::json::object& message);
+common::Result<WorkspaceGitStatusResult> ParseWorkspaceGitStatusResult(
+    const boost::json::object& message);
+common::Result<WorkspaceGitDiffResult> ParseWorkspaceGitDiffResult(
+    const boost::json::object& message);
+common::Result<WorkspaceRemoveResult> ParseWorkspaceRemoved(
     const boost::json::object& message);
 
 boost::json::object AgentMessageToJson(const AgentMessage& message);
@@ -636,6 +789,28 @@ std::string BuildSessionTurnCompleted(const SessionTurnCompleted& completed);
 std::string BuildSessionLost(const SessionLost& lost);
 std::string BuildPermissionRequestFrame(
     const PermissionRequest& request, std::string_view correlation_id = {});
+std::string BuildWorkspaceList(const WorkspaceListRequest& request,
+                               std::string_view correlation_id = {});
+std::string BuildWorkspaceListed(const WorkspaceListResult& result,
+                                 std::string_view correlation_id = {});
+std::string BuildWorkspaceRead(const WorkspaceReadRequest& request,
+                               std::string_view correlation_id = {});
+std::string BuildWorkspaceReadResult(const WorkspaceReadResult& result,
+                                     std::string_view correlation_id = {});
+std::string BuildWorkspaceGitStatus(const WorkspaceGitStatusRequest& request,
+                                    std::string_view correlation_id = {});
+std::string BuildWorkspaceGitStatusResult(
+    const WorkspaceGitStatusResult& result,
+    std::string_view correlation_id = {});
+std::string BuildWorkspaceGitDiff(const WorkspaceGitDiffRequest& request,
+                                  std::string_view correlation_id = {});
+std::string BuildWorkspaceGitDiffResult(
+    const WorkspaceGitDiffResult& result,
+    std::string_view correlation_id = {});
+std::string BuildWorkspaceRemove(const WorkspaceRemoveRequest& request,
+                                 std::string_view correlation_id = {});
+std::string BuildWorkspaceRemoved(const WorkspaceRemoveResult& result,
+                                  std::string_view correlation_id = {});
 
 // Builds serialized hub -> WebUI notifications.
 std::string BuildManagedSessionNotification(std::string_view session_id);

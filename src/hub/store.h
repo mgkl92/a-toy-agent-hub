@@ -549,6 +549,12 @@ class Store {
   void ListSessionItemsAsync(
       std::string session_id, std::int64_t after_seq, int limit,
       ResultCompletion<SessionItemPage> complete);
+  void CheckWorkspaceRemovableAsync(
+      std::int64_t workspace_id,
+      ResultCompletion<WorkspaceRecord> complete);
+  void MarkWorkspaceRemovedAsync(
+      std::int64_t workspace_id,
+      ResultCompletion<WorkspaceRecord> complete);
 
   // Re-evaluates clock-driven alerts, resolves cleared alerts and returns
   // alerts created/updated/resolved since the previous sweep (for UI delta

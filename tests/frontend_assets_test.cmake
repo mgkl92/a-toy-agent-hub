@@ -28,7 +28,7 @@ if(NOT index_html MATCHES "<div id=\"root\">")
 endif()
 
 file(READ "${js_file}" app_js)
-foreach(marker "Managed sessions" "Observed sessions" "New session" "Permission required" "/api/managed-sessions" "session_delta" "Load more items")
+foreach(marker "Managed sessions" "Observed sessions" "New session" "Permission required" "/api/managed-sessions" "session_delta" "Load more items" "Workspace files" "Workspace diff" "Remove workspace" "binary_file" "workspace_busy" "/git/status" "Scratch workspace has no Git repository")
   string(FIND "${app_js}" "${marker}" marker_pos)
   if(marker_pos EQUAL -1)
     message(FATAL_ERROR "Built app.js is missing marker: ${marker}")

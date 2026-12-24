@@ -301,6 +301,103 @@ http::response<http::string_body> MakeManagedSessionFailureResponse(
   return MakeErrorResponse(http::status::bad_request, code, message, request);
 }
 
+http::response<http::string_body> MakeWorkspaceFailureResponse(
+    std::string_view code, std::string_view message,
+    const http::request<http::string_body>& request,
+    std::string_view log_context,
+    const json::object* extra = nullptr) {
+  if (code.empty() || code == "store_error") {
+    LOG(ERROR) << log_context << ": " << message;
+    code = "store_error";
+    message = log_context;
+  }
+  http::status status = http::status::bad_request;
+  if (code == "store_error") {
+    status = http::status::internal_server_error;
+  } else if (code == "session_not_found" || code == "workspace_not_found") {
+    status = http::status::not_found;
+  } else if (code == "workspace_busy" || code == "workspace_not_ready" ||
+             code == "invalid_state" || code == "session_busy" ||
+             code == "worker_offline" || code == "machine_offline") {
+    status = http::status::conflict;
+  } else if (code == "worker_timeout") {
+    status = http::status::gateway_timeout;
+  } else if (code == "worker_busy") {
+    status = http::status::service_unavailable;
+  } else if (code == "invalid_worker_response") {
+    status = http::status::bad_gateway;
+  } else if (code == "file_too_large") {
+    status = http::status::payload_too_large;
+  } else if (code == "binary_file") {
+    status = http::status::unprocessable_entity;
+  }
+  if (extra == nullptr) {
+    return MakeErrorResponse(status, code, message, request);
+  }
+  json::object body = *extra;
+  body["error"] = code;
+  body["message"] = message;
+  return MakeJsonResponse(status, json::value(std::move(body)), request);
+}
+
+std::string UrlDecode(std::string_view text);
+
+struct WorkspaceQueryParams {
+  std::string path;
+  int depth = 1;
+  int limit = 200;
+};
+
+common::Result<WorkspaceQueryParams> ParseWorkspaceQuery(
+    std::string_view query) {
+  WorkspaceQueryParams params;
+  std::size_t pos = 0;
+  while (pos < query.size()) {
+    const std::size_t amp = query.find('&', pos);
+    const std::string_view part =
+        query.substr(pos, amp == std::string_view::npos
+                              ? std::string_view::npos
+                              : amp - pos);
+    pos = amp == std::string_view::npos ? query.size() : amp + 1;
+    if (part.empty()) {
+      continue;
+    }
+    const std::size_t equals = part.find('=');
+    const std::string key = UrlDecode(part.substr(0, equals));
+    const std::string value =
+        equals == std::string_view::npos
+            ? std::string()
+            : UrlDecode(part.substr(equals + 1));
+    if (key == "path") {
+      params.path = value;
+    } else if (key == "depth") {
+      int parsed = 0;
+      const auto [ptr, ec] =
+          std::from_chars(value.data(), value.data() + value.size(), parsed);
+      if (ec != std::errc() || ptr != value.data() + value.size() ||
+          parsed < 1 || parsed > protocol::kMaxWorkspaceTreeDepth) {
+        return common::Result<WorkspaceQueryParams>::Failure(
+            "invalid depth");
+      }
+      params.depth = parsed;
+    } else if (key == "limit") {
+      int parsed = 0;
+      const auto [ptr, ec] =
+          std::from_chars(value.data(), value.data() + value.size(), parsed);
+      if (ec != std::errc() || ptr != value.data() + value.size() ||
+          parsed < 1 || parsed > protocol::kMaxWorkspaceTreeEntries) {
+        return common::Result<WorkspaceQueryParams>::Failure(
+            "invalid limit");
+      }
+      params.limit = parsed;
+    }
+  }
+  if (params.path.size() > protocol::kMaxWorkspacePathBytes) {
+    return common::Result<WorkspaceQueryParams>::Failure("path is too long");
+  }
+  return common::Result<WorkspaceQueryParams>::Success(std::move(params));
+}
+
 http::response<http::string_body> MakeForgeFailureResponse(
     std::string_view code, std::string_view message,
     const http::request<http::string_body>& request,
@@ -872,7 +969,12 @@ struct WorkerConnection : public WsConnectionBase {
         type == protocol::message_type::kManagedSessionCreated ||
         type == protocol::message_type::kManagedSessionPromptAccepted ||
         type == protocol::message_type::kManagedSessionCancelAccepted ||
-        type == protocol::message_type::kManagedSessionClosed) {
+        type == protocol::message_type::kManagedSessionClosed ||
+        type == protocol::message_type::kWorkspaceListed ||
+        type == protocol::message_type::kWorkspaceReadResult ||
+        type == protocol::message_type::kWorkspaceGitStatusResult ||
+        type == protocol::message_type::kWorkspaceGitDiffResult ||
+        type == protocol::message_type::kWorkspaceRemoved) {
       if (!RequireRegistered(type, correlation_id)) {
         return;
       }
@@ -2057,6 +2159,26 @@ class HttpServer::Impl {
   HandleListManagedSessionItems(const std::string& session_id,
                                 std::string_view query,
                                 const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>>
+  HandleListWorkspaceFiles(const std::string& session_id,
+                           std::string_view query,
+                           const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>>
+  HandleReadWorkspaceFile(const std::string& session_id,
+                          std::string_view query,
+                          const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>>
+  HandleGetWorkspaceGitStatus(
+      const std::string& session_id, std::string_view query,
+      const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>>
+  HandleGetWorkspaceGitDiff(
+      const std::string& session_id, std::string_view query,
+      const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>>
+  HandleRemoveManagedWorkspace(
+      const std::string& session_id,
+      const http::request<http::string_body>& request);
   asio::awaitable<common::Result<boost::json::object>> SendWorkerRequest(
       const Executor& waiting_executor,
       std::shared_ptr<WorkerConnection> worker, std::string frame,
@@ -3905,6 +4027,470 @@ HttpServer::Impl::HandleListManagedSessionItems(
 }
 
 asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleListWorkspaceFiles(
+    const std::string& session_id, std::string_view query,
+    const http::request<http::string_body>& request) {
+  auto params = ParseWorkspaceQuery(query);
+  if (!params.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                params.error(), request);
+  }
+  const Executor executor = co_await asio::this_coro::executor;
+  auto detail = co_await RunAsync<ManagedSessionDetail>(
+      executor,
+      [this, session_id](Store::ResultCompletion<ManagedSessionDetail> complete) {
+        store_->GetManagedSessionAsync(session_id, std::move(complete));
+      });
+  if (!detail.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        detail.error_code(), detail.error(), request,
+        "workspace file list failed");
+  }
+  const ManagedSessionRecord session = detail.value().session;
+  if (session.workspace.state != "ready") {
+    co_return MakeWorkspaceFailureResponse(
+        "workspace_not_ready", "workspace is " + session.workspace.state,
+        request, "workspace file list failed");
+  }
+  auto worker = FindReadyWorkerForMachine(session.machine_id);
+  if (worker == nullptr) {
+    co_return MakeWorkspaceFailureResponse(
+        "worker_offline", "machine has no online worker", request,
+        "workspace file list failed");
+  }
+  protocol::WorkspaceListRequest worker_request;
+  worker_request.workspace_id = session.workspace_id;
+  worker_request.workspace_kind = session.workspace.kind;
+  worker_request.repo = session.workspace.repo;
+  worker_request.path = params.value().path;
+  worker_request.depth = params.value().depth;
+  worker_request.limit = params.value().limit;
+  const std::string correlation =
+      "files-" + session_id + "-" + common::RandomHex(6);
+  auto worker_result = co_await SendWorkerRequest(
+      executor, worker,
+      protocol::BuildWorkspaceList(worker_request, correlation),
+      correlation);
+  if (!worker_result.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        worker_result.error_code(), worker_result.error(), request,
+        "workspace file list failed");
+  }
+  auto parsed = protocol::ParseWorkspaceListed(worker_result.value());
+  if (!parsed.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        "invalid_worker_response", parsed.error(), request,
+        "workspace file list failed");
+  }
+  const protocol::WorkspaceListResult& result = parsed.value();
+  if (result.workspace_id != session.workspace_id) {
+    co_return MakeWorkspaceFailureResponse(
+        "invalid_worker_response",
+        "worker workspace list result does not match request", request,
+        "workspace file list failed");
+  }
+  if (!result.ok) {
+    co_return MakeWorkspaceFailureResponse(
+        result.code, result.message, request,
+        "workspace file list failed");
+  }
+  json::array entries;
+  for (const protocol::WorkspaceEntry& entry : result.entries) {
+    json::object entry_object;
+    entry_object["path"] = entry.path;
+    entry_object["name"] = entry.name;
+    entry_object["type"] = entry.type;
+    entry_object["size"] = entry.size;
+    entry_object["symlink"] = entry.symlink;
+    entries.push_back(std::move(entry_object));
+  }
+  json::object body;
+  body["ok"] = true;
+  body["session_id"] = session_id;
+  body["workspace_id"] = session.workspace_id;
+  body["path"] = result.path;
+  body["depth"] = result.depth;
+  body["limit"] = result.entry_limit;
+  body["entry_limit"] = result.entry_limit;
+  body["truncated"] = result.truncated;
+  body["entries"] = std::move(entries);
+  co_return MakeJsonResponse(http::status::ok,
+                             json::value(std::move(body)), request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleReadWorkspaceFile(
+    const std::string& session_id, std::string_view query,
+    const http::request<http::string_body>& request) {
+  auto params = ParseWorkspaceQuery(query);
+  if (!params.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                params.error(), request);
+  }
+  if (params.value().path.empty()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                "path is required", request);
+  }
+  const Executor executor = co_await asio::this_coro::executor;
+  auto detail = co_await RunAsync<ManagedSessionDetail>(
+      executor,
+      [this, session_id](Store::ResultCompletion<ManagedSessionDetail> complete) {
+        store_->GetManagedSessionAsync(session_id, std::move(complete));
+      });
+  if (!detail.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        detail.error_code(), detail.error(), request,
+        "workspace file read failed");
+  }
+  const ManagedSessionRecord session = detail.value().session;
+  if (session.workspace.state != "ready") {
+    co_return MakeWorkspaceFailureResponse(
+        "workspace_not_ready", "workspace is " + session.workspace.state,
+        request, "workspace file read failed");
+  }
+  auto worker = FindReadyWorkerForMachine(session.machine_id);
+  if (worker == nullptr) {
+    co_return MakeWorkspaceFailureResponse(
+        "worker_offline", "machine has no online worker", request,
+        "workspace file read failed");
+  }
+  protocol::WorkspaceReadRequest worker_request;
+  worker_request.workspace_id = session.workspace_id;
+  worker_request.workspace_kind = session.workspace.kind;
+  worker_request.repo = session.workspace.repo;
+  worker_request.path = params.value().path;
+  const std::string correlation =
+      "file-" + session_id + "-" + common::RandomHex(6);
+  auto worker_result = co_await SendWorkerRequest(
+      executor, worker,
+      protocol::BuildWorkspaceRead(worker_request, correlation),
+      correlation);
+  if (!worker_result.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        worker_result.error_code(), worker_result.error(), request,
+        "workspace file read failed");
+  }
+  auto parsed = protocol::ParseWorkspaceReadResult(worker_result.value());
+  if (!parsed.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        "invalid_worker_response", parsed.error(), request,
+        "workspace file read failed");
+  }
+  const protocol::WorkspaceReadResult& result = parsed.value();
+  if (result.workspace_id != session.workspace_id) {
+    co_return MakeWorkspaceFailureResponse(
+        "invalid_worker_response",
+        "worker workspace read result does not match request", request,
+        "workspace file read failed");
+  }
+  if (!result.ok) {
+    json::object extra;
+    extra["ok"] = false;
+    extra["session_id"] = session_id;
+    extra["workspace_id"] = session.workspace_id;
+    extra["path"] = result.path;
+    extra["size"] = result.size;
+    extra["encoding"] = result.encoding;
+    extra["binary"] = result.binary;
+    extra["too_large"] = result.too_large;
+    extra["truncated"] = result.truncated;
+    extra["max_bytes"] = result.max_bytes;
+    co_return MakeWorkspaceFailureResponse(
+        result.code, result.message, request,
+        "workspace file read failed", &extra);
+  }
+  json::object body;
+  body["ok"] = true;
+  body["session_id"] = session_id;
+  body["workspace_id"] = session.workspace_id;
+  body["path"] = result.path;
+  body["size"] = result.size;
+  body["encoding"] = result.encoding;
+  body["binary"] = result.binary;
+  body["too_large"] = result.too_large;
+  body["truncated"] = result.truncated;
+  body["max_bytes"] = result.max_bytes;
+  body["content"] = result.content;
+  co_return MakeJsonResponse(http::status::ok,
+                             json::value(std::move(body)), request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleGetWorkspaceGitStatus(
+    const std::string& session_id, std::string_view query,
+    const http::request<http::string_body>& request) {
+  auto params = ParseWorkspaceQuery(query);
+  if (!params.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                params.error(), request);
+  }
+  const Executor executor = co_await asio::this_coro::executor;
+  auto detail = co_await RunAsync<ManagedSessionDetail>(
+      executor,
+      [this, session_id](Store::ResultCompletion<ManagedSessionDetail> complete) {
+        store_->GetManagedSessionAsync(session_id, std::move(complete));
+      });
+  if (!detail.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        detail.error_code(), detail.error(), request,
+        "workspace git status failed");
+  }
+  const ManagedSessionRecord session = detail.value().session;
+  if (session.workspace.state != "ready") {
+    co_return MakeWorkspaceFailureResponse(
+        "workspace_not_ready", "workspace is " + session.workspace.state,
+        request, "workspace git status failed");
+  }
+  auto worker = FindReadyWorkerForMachine(session.machine_id);
+  if (worker == nullptr) {
+    co_return MakeWorkspaceFailureResponse(
+        "worker_offline", "machine has no online worker", request,
+        "workspace git status failed");
+  }
+  protocol::WorkspaceGitStatusRequest worker_request;
+  worker_request.workspace_id = session.workspace_id;
+  worker_request.workspace_kind = session.workspace.kind;
+  worker_request.repo = session.workspace.repo;
+  worker_request.path = params.value().path;
+  const std::string correlation =
+      "git-status-" + session_id + "-" + common::RandomHex(6);
+  auto worker_result = co_await SendWorkerRequest(
+      executor, worker,
+      protocol::BuildWorkspaceGitStatus(worker_request, correlation),
+      correlation);
+  if (!worker_result.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        worker_result.error_code(), worker_result.error(), request,
+        "workspace git status failed");
+  }
+  auto parsed =
+      protocol::ParseWorkspaceGitStatusResult(worker_result.value());
+  if (!parsed.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        "invalid_worker_response", parsed.error(), request,
+        "workspace git status failed");
+  }
+  const protocol::WorkspaceGitStatusResult& result = parsed.value();
+  if (result.workspace_id != session.workspace_id) {
+    co_return MakeWorkspaceFailureResponse(
+        "invalid_worker_response",
+        "worker workspace git status result does not match request", request,
+        "workspace git status failed");
+  }
+  if (!result.ok) {
+    co_return MakeWorkspaceFailureResponse(
+        result.code, result.message, request,
+        "workspace git status failed");
+  }
+  json::array entries;
+  for (const protocol::WorkspaceGitStatusEntry& entry : result.entries) {
+    json::object entry_object;
+    entry_object["path"] = entry.path;
+    entry_object["state"] = entry.state;
+    if (!entry.index_status.empty()) {
+      entry_object["index_status"] = entry.index_status;
+    }
+    if (!entry.worktree_status.empty()) {
+      entry_object["worktree_status"] = entry.worktree_status;
+    }
+    if (!entry.original_path.empty()) {
+      entry_object["original_path"] = entry.original_path;
+    }
+    entry_object["untracked"] = entry.untracked;
+    entries.push_back(std::move(entry_object));
+  }
+  json::object body;
+  body["ok"] = true;
+  body["session_id"] = session_id;
+  body["workspace_id"] = session.workspace_id;
+  body["path"] = result.path;
+  body["clean"] = result.clean;
+  body["truncated"] = result.truncated;
+  body["entries"] = std::move(entries);
+  co_return MakeJsonResponse(http::status::ok,
+                             json::value(std::move(body)), request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleGetWorkspaceGitDiff(
+    const std::string& session_id, std::string_view query,
+    const http::request<http::string_body>& request) {
+  auto params = ParseWorkspaceQuery(query);
+  if (!params.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                params.error(), request);
+  }
+  const Executor executor = co_await asio::this_coro::executor;
+  auto detail = co_await RunAsync<ManagedSessionDetail>(
+      executor,
+      [this, session_id](Store::ResultCompletion<ManagedSessionDetail> complete) {
+        store_->GetManagedSessionAsync(session_id, std::move(complete));
+      });
+  if (!detail.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        detail.error_code(), detail.error(), request,
+        "workspace git diff failed");
+  }
+  const ManagedSessionRecord session = detail.value().session;
+  if (session.workspace.state != "ready") {
+    co_return MakeWorkspaceFailureResponse(
+        "workspace_not_ready", "workspace is " + session.workspace.state,
+        request, "workspace git diff failed");
+  }
+  auto worker = FindReadyWorkerForMachine(session.machine_id);
+  if (worker == nullptr) {
+    co_return MakeWorkspaceFailureResponse(
+        "worker_offline", "machine has no online worker", request,
+        "workspace git diff failed");
+  }
+  protocol::WorkspaceGitDiffRequest worker_request;
+  worker_request.workspace_id = session.workspace_id;
+  worker_request.workspace_kind = session.workspace.kind;
+  worker_request.repo = session.workspace.repo;
+  worker_request.path = params.value().path;
+  const std::string correlation =
+      "git-diff-" + session_id + "-" + common::RandomHex(6);
+  auto worker_result = co_await SendWorkerRequest(
+      executor, worker,
+      protocol::BuildWorkspaceGitDiff(worker_request, correlation),
+      correlation);
+  if (!worker_result.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        worker_result.error_code(), worker_result.error(), request,
+        "workspace git diff failed");
+  }
+  auto parsed = protocol::ParseWorkspaceGitDiffResult(worker_result.value());
+  if (!parsed.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        "invalid_worker_response", parsed.error(), request,
+        "workspace git diff failed");
+  }
+  const protocol::WorkspaceGitDiffResult& result = parsed.value();
+  if (result.workspace_id != session.workspace_id) {
+    co_return MakeWorkspaceFailureResponse(
+        "invalid_worker_response",
+        "worker workspace git diff result does not match request", request,
+        "workspace git diff failed");
+  }
+  if (!result.ok) {
+    co_return MakeWorkspaceFailureResponse(
+        result.code, result.message, request,
+        "workspace git diff failed");
+  }
+  json::array untracked;
+  for (const std::string& path : result.untracked) {
+    untracked.push_back(json::value(path));
+  }
+  json::object body;
+  body["ok"] = true;
+  body["session_id"] = session_id;
+  body["workspace_id"] = session.workspace_id;
+  body["path"] = result.path;
+  body["diff"] = result.diff;
+  body["truncated"] = result.truncated;
+  body["has_changes"] = result.has_changes;
+  body["max_bytes"] = result.max_bytes;
+  body["untracked"] = std::move(untracked);
+  co_return MakeJsonResponse(http::status::ok,
+                             json::value(std::move(body)), request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleRemoveManagedWorkspace(
+    const std::string& session_id,
+    const http::request<http::string_body>& request) {
+  const Executor executor = co_await asio::this_coro::executor;
+  auto detail = co_await RunAsync<ManagedSessionDetail>(
+      executor,
+      [this, session_id](Store::ResultCompletion<ManagedSessionDetail> complete) {
+        store_->GetManagedSessionAsync(session_id, std::move(complete));
+      });
+  if (!detail.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        detail.error_code(), detail.error(), request,
+        "workspace removal failed");
+  }
+  const ManagedSessionRecord session = detail.value().session;
+  auto removable = co_await RunAsync<WorkspaceRecord>(
+      executor,
+      [this, workspace_id = session.workspace_id](
+          Store::ResultCompletion<WorkspaceRecord> complete) {
+        store_->CheckWorkspaceRemovableAsync(workspace_id,
+                                             std::move(complete));
+      });
+  if (!removable.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        removable.error_code(), removable.error(), request,
+        "workspace removal failed");
+  }
+  auto worker = FindReadyWorkerForMachine(session.machine_id);
+  if (worker == nullptr) {
+    co_return MakeWorkspaceFailureResponse(
+        "worker_offline", "machine has no online worker", request,
+        "workspace removal failed");
+  }
+  protocol::WorkspaceRemoveRequest worker_request;
+  worker_request.workspace_id = session.workspace_id;
+  worker_request.workspace_kind = session.workspace.kind;
+  worker_request.repo = session.workspace.repo;
+  const std::string correlation =
+      "workspace-remove-" + session_id + "-" + common::RandomHex(6);
+  auto worker_result = co_await SendWorkerRequest(
+      executor, worker,
+      protocol::BuildWorkspaceRemove(worker_request, correlation),
+      correlation);
+  if (!worker_result.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        worker_result.error_code(), worker_result.error(), request,
+        "workspace removal failed");
+  }
+  auto parsed = protocol::ParseWorkspaceRemoved(worker_result.value());
+  if (!parsed.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        "invalid_worker_response", parsed.error(), request,
+        "workspace removal failed");
+  }
+  const protocol::WorkspaceRemoveResult& result = parsed.value();
+  if (result.workspace_id != session.workspace_id ||
+      result.workspace_kind != session.workspace.kind) {
+    co_return MakeWorkspaceFailureResponse(
+        "invalid_worker_response",
+        "worker workspace removal result does not match request", request,
+        "workspace removal failed");
+  }
+  if (!result.ok) {
+    co_return MakeWorkspaceFailureResponse(
+        result.code, result.message, request,
+        "workspace removal failed");
+  }
+  auto marked = co_await RunAsync<WorkspaceRecord>(
+      executor,
+      [this, workspace_id = session.workspace_id](
+          Store::ResultCompletion<WorkspaceRecord> complete) {
+        store_->MarkWorkspaceRemovedAsync(workspace_id, std::move(complete));
+      });
+  if (!marked.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        marked.error_code(), marked.error(), request,
+        "workspace removal failed");
+  }
+  ManagedSessionRecord updated_session = session;
+  updated_session.workspace = marked.value();
+  broadcaster_->NotifyManagedSession(session_id);
+  LOG(INFO) << "workspace removed: session_id=" << session_id
+            << " workspace_id=" << session.workspace_id
+            << " kind=" << session.workspace.kind;
+  json::object body;
+  body["ok"] = true;
+  body["session_id"] = session_id;
+  body["workspace_id"] = session.workspace_id;
+  body["workspace"] = WorkspaceToJson(marked.value());
+  body["session"] = ManagedSessionToJson(updated_session);
+  co_return MakeJsonResponse(http::status::ok,
+                             json::value(std::move(body)), request);
+}
+
+asio::awaitable<http::response<http::string_body>>
 HttpServer::Impl::HandleDecideGate(
     std::int64_t gate_id, bool approve,
     const http::request<http::string_body>& request) {
@@ -4231,6 +4817,7 @@ HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
   }
   const bool is_get = request.method() == http::verb::get;
   const bool is_post = request.method() == http::verb::post;
+  const bool is_delete = request.method() == http::verb::delete_;
 
   if (is_get && path == "/healthz") {
     json::object body;
@@ -4299,6 +4886,10 @@ HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
         suffix = "/cancel";
       } else if (path.ends_with("/close")) {
         suffix = "/close";
+      } else if (path.ends_with("/workspace/remove")) {
+        suffix = "/workspace/remove";
+      } else if (path.ends_with("/workspace")) {
+        suffix = "/workspace";
       }
       if (!suffix.empty()) {
         const std::string_view session_id =
@@ -4311,7 +4902,29 @@ HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
           if (suffix == "/cancel") {
             co_return co_await HandleCancelManagedSession(id, request);
           }
-          co_return co_await HandleCloseManagedSession(id, request);
+          if (suffix == "/close") {
+            co_return co_await HandleCloseManagedSession(id, request);
+          }
+          co_return co_await HandleRemoveManagedWorkspace(id, request);
+        }
+      }
+      co_return MakeErrorResponse(http::status::not_found,
+                                  "session_not_found",
+                                  "managed session not found", request);
+    }
+    if (is_delete && path.starts_with("/api/managed-sessions/")) {
+      std::string_view suffix;
+      if (path.ends_with("/workspace/remove")) {
+        suffix = "/workspace/remove";
+      } else if (path.ends_with("/workspace")) {
+        suffix = "/workspace";
+      }
+      if (!suffix.empty()) {
+        const std::string_view session_id =
+            MatchIdPath(path, "/api/managed-sessions/", suffix);
+        if (IsValidResourceName(session_id)) {
+          co_return co_await HandleRemoveManagedWorkspace(
+              std::string(session_id), request);
         }
       }
       co_return MakeErrorResponse(http::status::not_found,
@@ -4324,6 +4937,95 @@ HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
             MatchIdPath(path, "/api/managed-sessions/", "/items");
         if (IsValidResourceName(session_id)) {
           co_return co_await HandleListManagedSessionItems(
+              std::string(session_id), query, request);
+        }
+        co_return MakeErrorResponse(http::status::not_found,
+                                    "session_not_found",
+                                    "managed session not found", request);
+      }
+      const std::string_view prefix = "/api/managed-sessions/";
+      if (path.ends_with("/workspace/git/status")) {
+        const std::string_view session_id =
+            MatchIdPath(path, prefix, "/workspace/git/status");
+        if (IsValidResourceName(session_id)) {
+          co_return co_await HandleGetWorkspaceGitStatus(
+              std::string(session_id), query, request);
+        }
+        co_return MakeErrorResponse(http::status::not_found,
+                                    "session_not_found",
+                                    "managed session not found", request);
+      }
+      if (path.ends_with("/workspace/git/diff")) {
+        const std::string_view session_id =
+            MatchIdPath(path, prefix, "/workspace/git/diff");
+        if (IsValidResourceName(session_id)) {
+          co_return co_await HandleGetWorkspaceGitDiff(
+              std::string(session_id), query, request);
+        }
+        co_return MakeErrorResponse(http::status::not_found,
+                                    "session_not_found",
+                                    "managed session not found", request);
+      }
+      if (path.ends_with("/workspace/files")) {
+        const std::string_view session_id =
+            MatchIdPath(path, prefix, "/workspace/files");
+        if (IsValidResourceName(session_id)) {
+          co_return co_await HandleListWorkspaceFiles(
+              std::string(session_id), query, request);
+        }
+        co_return MakeErrorResponse(http::status::not_found,
+                                    "session_not_found",
+                                    "managed session not found", request);
+      }
+      if (path.ends_with("/workspace/file")) {
+        const std::string_view session_id =
+            MatchIdPath(path, prefix, "/workspace/file");
+        if (IsValidResourceName(session_id)) {
+          co_return co_await HandleReadWorkspaceFile(
+              std::string(session_id), query, request);
+        }
+        co_return MakeErrorResponse(http::status::not_found,
+                                    "session_not_found",
+                                    "managed session not found", request);
+      }
+      if (path.ends_with("/git/status")) {
+        const std::string_view session_id =
+            MatchIdPath(path, prefix, "/git/status");
+        if (IsValidResourceName(session_id)) {
+          co_return co_await HandleGetWorkspaceGitStatus(
+              std::string(session_id), query, request);
+        }
+        co_return MakeErrorResponse(http::status::not_found,
+                                    "session_not_found",
+                                    "managed session not found", request);
+      }
+      if (path.ends_with("/git/diff")) {
+        const std::string_view session_id =
+            MatchIdPath(path, prefix, "/git/diff");
+        if (IsValidResourceName(session_id)) {
+          co_return co_await HandleGetWorkspaceGitDiff(
+              std::string(session_id), query, request);
+        }
+        co_return MakeErrorResponse(http::status::not_found,
+                                    "session_not_found",
+                                    "managed session not found", request);
+      }
+      if (path.ends_with("/files")) {
+        const std::string_view session_id =
+            MatchIdPath(path, prefix, "/files");
+        if (IsValidResourceName(session_id)) {
+          co_return co_await HandleListWorkspaceFiles(
+              std::string(session_id), query, request);
+        }
+        co_return MakeErrorResponse(http::status::not_found,
+                                    "session_not_found",
+                                    "managed session not found", request);
+      }
+      if (path.ends_with("/file")) {
+        const std::string_view session_id =
+            MatchIdPath(path, prefix, "/file");
+        if (IsValidResourceName(session_id)) {
+          co_return co_await HandleReadWorkspaceFile(
               std::string(session_id), query, request);
         }
         co_return MakeErrorResponse(http::status::not_found,

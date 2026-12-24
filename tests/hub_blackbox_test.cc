@@ -892,6 +892,12 @@ class HubBlackBoxTest : public ::testing::Test {
         response);
   }
 
+  bool DeleteApi(const std::string& cookie, const std::string& target,
+                 HttpResponse* response) {
+    return HubRequest(port_, "DELETE", target, "",
+                      {{"Cookie", "agent_hub_session=" + cookie}}, response);
+  }
+
   bool CreateTask(const std::string& cookie, const std::string& title,
                   const std::string& repo,
                   const std::vector<std::string>& capabilities,
@@ -8794,6 +8800,579 @@ TEST_F(HubBlackBoxTest, ManagedSessionGitWorkspaceAndWorktree) {
                       "/api/managed-sessions/" + session_id + "/close",
                       "{}", &response));
   ASSERT_EQ(response.status, 200u) << response.body;
+}
+
+TEST_F(HubBlackBoxTest, ManagedSessionWorkspaceFilesGitDiffAndRemoval) {
+  if (agent_hub::tests::g_node_bin.empty() ||
+      agent_hub::tests::g_fake_acp_agent.empty()) {
+    GTEST_SKIP() << "node and fake ACP agent are required";
+  }
+  const std::string git_path = FindExecutableOnPath("git");
+  ASSERT_FALSE(git_path.empty());
+  const std::string repo_path = temp_dir_ + "/m2_repo";
+  ASSERT_TRUE(InitGitRepo(git_path, repo_path));
+  const std::string worktree_root = temp_dir_ + "/m2_worktrees";
+  const std::string git_log = temp_dir_ + "/m2_git.log";
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartManagedWorker(
+      "success", {"--repo", "demo=" + repo_path, "--git-command", git_path,
+                   "--worktree-root", worktree_root}));
+  ASSERT_TRUE(WaitForWorkerIngestReady(
+      worker_ingest_port_, std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr));
+
+  HttpResponse response;
+  ASSERT_TRUE(PostApi(
+      cookie, "/api/managed-sessions",
+      R"({"machine_id":"machine-a","workspace_kind":"git","repo":"demo","base_ref":"main","runtime":"fake"})",
+      &response));
+  ASSERT_EQ(response.status, 200u) << response.body
+                                   << "\n"
+                                   << ReadFileOrEmpty(worker_log_path_);
+  const boost::json::object session =
+      ObjectField(ParseObject(response.body), "session");
+  const std::string session_id = StringField(session, "session_id");
+  const std::int64_t workspace_id = IntField(session, "workspace_id");
+  const std::string branch = StringField(ObjectField(session, "workspace"),
+                                         "branch");
+  ASSERT_FALSE(session_id.empty());
+  const std::filesystem::path worktree =
+      std::filesystem::path(worktree_root) / "demo" /
+      ("machine-a-w" + std::to_string(workspace_id));
+  std::error_code ec;
+  ASSERT_TRUE(std::filesystem::is_directory(worktree, ec))
+      << worktree.string();
+  ASSERT_EQ(branch,
+            "agent/machine-a-w" + std::to_string(workspace_id));
+
+  // Create workspace files directly in the worker worktree, as an agent or
+  // developer would.
+  std::filesystem::create_directories(worktree / "src", ec);
+  ASSERT_FALSE(ec);
+  {
+    std::ofstream hello(worktree / "src" / "hello.txt",
+                        std::ios::binary);
+    ASSERT_TRUE(hello.good());
+    hello << "hello world\n";
+  }
+  {
+    std::ofstream readme(worktree / "README.md",
+                         std::ios::binary | std::ios::app);
+    ASSERT_TRUE(readme.good());
+    readme << "changed line\n";
+  }
+  {
+    std::ofstream binary(worktree / "src" / "data.bin",
+                         std::ios::binary);
+    ASSERT_TRUE(binary.good());
+    binary.put('\0');
+    binary.put('\x7f');
+    binary.put('\xff');
+  }
+  {
+    const std::string large(
+        static_cast<std::size_t>(protocol::kMaxWorkspaceFileBytes) + 17,
+        'a');
+    std::ofstream large_file(worktree / "src" / "large.txt",
+                             std::ios::binary);
+    ASSERT_TRUE(large_file.good());
+    large_file.write(large.data(),
+                     static_cast<std::streamsize>(large.size()));
+  }
+  {
+    std::ofstream untracked(worktree / "src" / "untracked.txt",
+                            std::ios::binary);
+    ASSERT_TRUE(untracked.good());
+    untracked << "untracked file\n";
+  }
+
+  const std::string outside_secret = temp_dir_ + "/m2_outside_secret.txt";
+  {
+    std::ofstream secret(outside_secret, std::ios::binary);
+    ASSERT_TRUE(secret.good());
+    secret << "outside secret\n";
+  }
+  const std::string outside_dir = temp_dir_ + "/m2_outside_dir";
+  std::filesystem::create_directories(outside_dir, ec);
+  ASSERT_FALSE(ec);
+  {
+    std::ofstream secret(outside_dir + "/secret.txt", std::ios::binary);
+    ASSERT_TRUE(secret.good());
+    secret << "outside dir secret\n";
+  }
+
+  bool file_link_created = false;
+  ec.clear();
+  std::filesystem::create_symlink(outside_secret, worktree / "escape.txt",
+                                  ec);
+  if (!ec) {
+    file_link_created =
+        std::filesystem::is_symlink(
+            std::filesystem::symlink_status(worktree / "escape.txt", ec));
+  }
+  bool dir_link_created = false;
+  ec.clear();
+  std::filesystem::create_directory_symlink(outside_dir,
+                                            worktree / "escape_dir", ec);
+  if (!ec) {
+    dir_link_created =
+        std::filesystem::is_symlink(
+            std::filesystem::symlink_status(worktree / "escape_dir", ec));
+  }
+#ifdef _WIN32
+  if (!dir_link_created) {
+    std::error_code remove_ec;
+    std::filesystem::remove(worktree / "escape_dir", remove_ec);
+    const std::string link_native =
+        (worktree / "escape_dir").make_preferred().string();
+    const std::string target_native =
+        std::filesystem::path(outside_dir).make_preferred().string();
+    if (RunProcessArgs(
+            {"cmd.exe", "/c", "mklink", "/J", link_native, target_native},
+            git_log)) {
+      std::error_code status_ec;
+      dir_link_created =
+          std::filesystem::exists(worktree / "escape_dir", status_ec);
+    }
+  }
+#endif
+
+  auto get_session_api = [&](const std::string& suffix,
+                             HttpResponse* out) {
+    return GetApi(cookie, "/api/managed-sessions/" + session_id + suffix,
+                  out);
+  };
+  auto expect_api_error = [&](const std::string& method,
+                              const std::string& target,
+                              unsigned expected_status,
+                              const std::string& expected_code) {
+    HttpResponse local;
+    if (method == "GET") {
+      EXPECT_TRUE(GetApi(cookie, target, &local)) << target;
+    } else if (method == "DELETE") {
+      EXPECT_TRUE(DeleteApi(cookie, target, &local)) << target;
+    } else {
+      ADD_FAILURE() << "unexpected method " << method;
+      return;
+    }
+    EXPECT_EQ(local.status, expected_status)
+        << target << ": " << local.body;
+    EXPECT_EQ(StringField(ParseObject(local.body), "error"), expected_code)
+        << target << ": " << local.body;
+  };
+
+  // Tree/list at root and in a subdirectory. Entries are workspace-relative.
+  ASSERT_TRUE(get_session_api("/files", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  boost::json::object root_list = ParseObject(response.body);
+  EXPECT_EQ(StringField(root_list, "session_id"), session_id);
+  EXPECT_EQ(IntField(root_list, "workspace_id"), workspace_id);
+  EXPECT_EQ(StringField(root_list, "path"), "");
+  EXPECT_FALSE(BoolField(root_list, "truncated"));
+  const boost::json::value* root_entries_value =
+      root_list.if_contains("entries");
+  ASSERT_NE(root_entries_value, nullptr);
+  ASSERT_TRUE(root_entries_value->is_array());
+  auto find_entry = [](const boost::json::object& list,
+                       const std::string& path) -> const boost::json::object* {
+    const boost::json::value* entries = list.if_contains("entries");
+    if (entries == nullptr || !entries->is_array()) {
+      return nullptr;
+    }
+    for (const boost::json::value& item : entries->get_array()) {
+      if (!item.is_object()) {
+        continue;
+      }
+      const boost::json::value* item_path =
+          item.as_object().if_contains("path");
+      if (item_path != nullptr && item_path->is_string() &&
+          item_path->as_string() == path) {
+        return &item.as_object();
+      }
+    }
+    return nullptr;
+  };
+  const boost::json::object* src_entry = find_entry(root_list, "src");
+  ASSERT_NE(src_entry, nullptr) << response.body;
+  EXPECT_EQ(StringField(*src_entry, "type"), "directory");
+  EXPECT_EQ(StringField(*src_entry, "name"), "src");
+  EXPECT_NE(find_entry(root_list, "README.md"), nullptr);
+  for (const boost::json::value& item : root_entries_value->get_array()) {
+    ASSERT_TRUE(item.is_object());
+    const std::string entry_path =
+        StringField(item.as_object(), "path");
+    EXPECT_FALSE(entry_path.starts_with("/"));
+    EXPECT_EQ(entry_path.find('\\'), std::string::npos);
+    EXPECT_EQ(entry_path.find("C:"), std::string::npos);
+    EXPECT_TRUE(entry_path == "README.md" || entry_path == "src" ||
+                entry_path == "escape.txt" ||
+                entry_path == "escape_dir")
+        << "unexpected root entry: " << entry_path;
+    if (entry_path == "escape.txt" || entry_path == "escape_dir") {
+      ADD_FAILURE() << "escaping symlink/junction leaked into root listing: "
+                    << entry_path;
+    }
+  }
+
+  ASSERT_TRUE(get_session_api("/files?path=.", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "path"), "");
+
+  ASSERT_TRUE(get_session_api("/files?path=src", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  boost::json::object src_list = ParseObject(response.body);
+  EXPECT_EQ(StringField(src_list, "path"), "src");
+  ASSERT_NE(find_entry(src_list, "src/hello.txt"), nullptr);
+  ASSERT_NE(find_entry(src_list, "src/data.bin"), nullptr);
+  ASSERT_NE(find_entry(src_list, "src/large.txt"), nullptr);
+  ASSERT_NE(find_entry(src_list, "src/untracked.txt"), nullptr);
+
+  ASSERT_TRUE(get_session_api("/files?limit=1", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  boost::json::object limited_list = ParseObject(response.body);
+  EXPECT_TRUE(BoolField(limited_list, "truncated"));
+  const boost::json::value* limited_entries =
+      limited_list.if_contains("entries");
+  ASSERT_NE(limited_entries, nullptr);
+  ASSERT_TRUE(limited_entries->is_array());
+  EXPECT_EQ(limited_entries->get_array().size(), 1u);
+  expect_api_error("GET",
+                   "/api/managed-sessions/" + session_id +
+                       "/files?depth=999",
+                   400, "invalid_request");
+  expect_api_error("GET",
+                   "/api/managed-sessions/" + session_id +
+                       "/files?limit=5000",
+                   400, "invalid_request");
+
+  // Path validation rejects traversal, absolute, Windows drive, and backslash
+  // paths before any host file can be reached.
+  for (const std::string& bad_path :
+       {std::string(".."), std::string("..%2Fm2_outside_secret.txt"),
+        std::string("src%2F..%2F..%2Fm2_outside_secret.txt"),
+        std::string("%2Fetc%2Fpasswd"),
+        std::string("C%3A%5CWindows%5Cwin.ini"),
+        std::string("src%5C..%5C..%5Cm2_outside_secret.txt")}) {
+    expect_api_error("GET",
+                     "/api/managed-sessions/" + session_id +
+                         "/file?path=" + bad_path,
+                     400, "path_outside_workspace");
+    expect_api_error("GET",
+                     "/api/managed-sessions/" + session_id +
+                         "/files?path=" + bad_path,
+                     400, "path_outside_workspace");
+  }
+  if (file_link_created) {
+    expect_api_error("GET",
+                     "/api/managed-sessions/" + session_id +
+                         "/file?path=escape.txt",
+                     400, "path_outside_workspace");
+  }
+  if (dir_link_created) {
+    expect_api_error("GET",
+                     "/api/managed-sessions/" + session_id +
+                         "/files?path=escape_dir",
+                     400, "path_outside_workspace");
+  }
+
+  // Text file read returns content with encoding/size metadata.
+  ASSERT_TRUE(get_session_api("/file?path=src%2Fhello.txt", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  boost::json::object hello_file = ParseObject(response.body);
+  EXPECT_EQ(StringField(hello_file, "path"), "src/hello.txt");
+  ASSERT_TRUE(get_session_api("/file?path=.%2Fsrc%2Fhello.txt", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "path"),
+            "src/hello.txt");
+  EXPECT_EQ(StringField(hello_file, "content"), "hello world\n");
+  EXPECT_EQ(StringField(hello_file, "encoding"), "utf-8");
+  EXPECT_FALSE(BoolField(hello_file, "binary"));
+  EXPECT_FALSE(BoolField(hello_file, "too_large"));
+  EXPECT_FALSE(BoolField(hello_file, "truncated"));
+  EXPECT_EQ(IntField(hello_file, "size"), 12);
+  EXPECT_EQ(IntField(hello_file, "max_bytes"),
+            static_cast<std::int64_t>(protocol::kMaxWorkspaceFileBytes));
+
+  // Binary and oversized files return structured error states without bytes.
+  ASSERT_TRUE(get_session_api("/file?path=src%2Fdata.bin", &response));
+  EXPECT_NE(response.status, 200u) << response.body;
+  boost::json::object binary_body = ParseObject(response.body);
+  EXPECT_EQ(StringField(binary_body, "error"), "binary_file");
+  EXPECT_TRUE(BoolField(binary_body, "binary"));
+  EXPECT_FALSE(BoolField(binary_body, "too_large"));
+  EXPECT_EQ(IntField(binary_body, "size"), 3);
+  EXPECT_FALSE(binary_body.contains("content"));
+
+  ASSERT_TRUE(get_session_api("/file?path=src%2Flarge.txt", &response));
+  EXPECT_NE(response.status, 200u) << response.body;
+  boost::json::object large_body = ParseObject(response.body);
+  EXPECT_EQ(StringField(large_body, "error"), "file_too_large");
+  EXPECT_TRUE(BoolField(large_body, "too_large"));
+  EXPECT_FALSE(BoolField(large_body, "binary"));
+  EXPECT_GT(IntField(large_body, "size"),
+            static_cast<std::int64_t>(protocol::kMaxWorkspaceFileBytes));
+  EXPECT_EQ(IntField(large_body, "max_bytes"),
+            static_cast<std::int64_t>(protocol::kMaxWorkspaceFileBytes));
+  EXPECT_FALSE(large_body.contains("content"));
+
+  // Git status exposes tracked and untracked entries with workspace-relative
+  // paths; clean is false while changes exist.
+  ASSERT_TRUE(get_session_api("/git/status", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  boost::json::object status_body = ParseObject(response.body);
+  EXPECT_FALSE(BoolField(status_body, "clean"));
+  const boost::json::value* status_entries =
+      status_body.if_contains("entries");
+  ASSERT_NE(status_entries, nullptr);
+  ASSERT_TRUE(status_entries->is_array());
+  bool found_readme_modified = false;
+  bool found_untracked = false;
+  for (const boost::json::value& item : status_entries->get_array()) {
+    ASSERT_TRUE(item.is_object());
+    const boost::json::object& entry = item.as_object();
+    const std::string entry_path = StringField(entry, "path");
+    EXPECT_FALSE(entry_path.starts_with("/"));
+    EXPECT_EQ(entry_path.find('\\'), std::string::npos);
+    if (entry_path == "README.md" &&
+        StringField(entry, "state") == "modified" &&
+        !BoolField(entry, "untracked")) {
+      found_readme_modified = true;
+    }
+    if (entry_path == "src/untracked.txt" &&
+        StringField(entry, "state") == "untracked" &&
+        BoolField(entry, "untracked")) {
+      found_untracked = true;
+    }
+  }
+  EXPECT_TRUE(found_readme_modified) << response.body;
+  EXPECT_TRUE(found_untracked) << response.body;
+
+  ASSERT_TRUE(get_session_api("/git/status?path=src", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  boost::json::object scoped_status = ParseObject(response.body);
+  const boost::json::value* scoped_entries =
+      scoped_status.if_contains("entries");
+  ASSERT_NE(scoped_entries, nullptr);
+  ASSERT_TRUE(scoped_entries->is_array());
+  EXPECT_FALSE(scoped_entries->get_array().empty());
+  for (const boost::json::value& item : scoped_entries->get_array()) {
+    ASSERT_TRUE(item.is_object());
+    const std::string entry_path =
+        StringField(item.as_object(), "path");
+    EXPECT_TRUE(entry_path == "src" || entry_path.starts_with("src/"))
+        << entry_path;
+  }
+
+  // Git diff includes tracked README changes and lists untracked files
+  // separately without folding their contents into the patch.
+  ASSERT_TRUE(get_session_api("/git/diff", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  boost::json::object diff_body = ParseObject(response.body);
+  EXPECT_TRUE(BoolField(diff_body, "has_changes"));
+  EXPECT_FALSE(BoolField(diff_body, "truncated"));
+  const std::string diff_text = StringField(diff_body, "diff");
+  EXPECT_NE(diff_text.find("diff --git a/README.md b/README.md"),
+            std::string::npos) << diff_text;
+  EXPECT_NE(diff_text.find("+changed line"), std::string::npos)
+      << diff_text;
+  EXPECT_EQ(diff_text.find("untracked file"), std::string::npos)
+      << diff_text;
+  const boost::json::value* untracked_value =
+      diff_body.if_contains("untracked");
+  ASSERT_NE(untracked_value, nullptr);
+  ASSERT_TRUE(untracked_value->is_array());
+  bool listed_untracked = false;
+  for (const boost::json::value& item : untracked_value->get_array()) {
+    ASSERT_TRUE(item.is_string());
+    if (item.as_string() == "src/untracked.txt") {
+      listed_untracked = true;
+    }
+  }
+  EXPECT_TRUE(listed_untracked) << response.body;
+  EXPECT_EQ(IntField(diff_body, "max_bytes"),
+            static_cast<std::int64_t>(protocol::kMaxWorkspaceGitOutputBytes));
+
+  // Removal is refused while the session is active.
+  ASSERT_TRUE(DeleteApi(
+      cookie, "/api/managed-sessions/" + session_id + "/workspace",
+      &response));
+  EXPECT_EQ(response.status, 409u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "workspace_busy");
+  EXPECT_TRUE(std::filesystem::is_directory(worktree, ec));
+
+  // Closing keeps the worktree and branch.
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/close",
+                      "{}", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  EXPECT_EQ(StringField(ObjectField(ParseObject(response.body), "session"),
+                        "state"),
+            "closed");
+  EXPECT_TRUE(std::filesystem::is_directory(worktree, ec));
+
+  // Removal is refused while uncommitted changes exist.
+  ASSERT_TRUE(DeleteApi(
+      cookie, "/api/managed-sessions/" + session_id + "/workspace",
+      &response));
+  EXPECT_EQ(response.status, 409u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "workspace_busy");
+  EXPECT_TRUE(std::filesystem::is_directory(worktree, ec));
+
+  // Commit the workspace changes, then explicit removal succeeds. The branch
+  // survives in the repository while the worktree directory is deleted.
+  ASSERT_TRUE(RunProcessArgs(
+      {git_path, "-C", worktree.string(), "add", "-A"}, git_log));
+  ASSERT_TRUE(RunProcessArgs(
+      {git_path, "-C", worktree.string(), "commit", "-m",
+       "workspace changes"},
+      git_log));
+  ASSERT_TRUE(get_session_api("/git/status", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  EXPECT_TRUE(BoolField(ParseObject(response.body), "clean"));
+  ASSERT_TRUE(get_session_api("/git/diff", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  boost::json::object clean_diff = ParseObject(response.body);
+  EXPECT_FALSE(BoolField(clean_diff, "has_changes"));
+  EXPECT_TRUE(StringField(clean_diff, "diff").empty());
+  {
+    const boost::json::value* untracked = clean_diff.if_contains("untracked");
+    ASSERT_NE(untracked, nullptr);
+    ASSERT_TRUE(untracked->is_array());
+    EXPECT_TRUE(untracked->get_array().empty());
+  }
+
+  ASSERT_TRUE(DeleteApi(
+      cookie, "/api/managed-sessions/" + session_id + "/workspace",
+      &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  boost::json::object removed_body = ParseObject(response.body);
+  EXPECT_TRUE(BoolField(removed_body, "ok"));
+  EXPECT_EQ(StringField(ObjectField(removed_body, "workspace"), "state"),
+            "removed");
+  EXPECT_EQ(StringField(
+                ObjectField(ObjectField(removed_body, "session"), "workspace"),
+                "state"),
+            "removed");
+  EXPECT_FALSE(std::filesystem::exists(worktree, ec));
+  EXPECT_TRUE(RunProcessArgs(
+      {git_path, "-C", repo_path, "rev-parse", "--verify",
+       "refs/heads/" + branch},
+      git_log));
+
+  ASSERT_TRUE(get_session_api("", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  EXPECT_EQ(StringField(ObjectField(ParseObject(response.body), "workspace"),
+                        "state"),
+            "removed");
+  expect_api_error("GET",
+                   "/api/managed-sessions/" + session_id + "/files",
+                   409, "workspace_not_ready");
+  expect_api_error("DELETE",
+                   "/api/managed-sessions/" + session_id + "/workspace",
+                   409, "workspace_not_ready");
+}
+
+TEST_F(HubBlackBoxTest, ManagedSessionScratchWorkspaceFilesAndRemoval) {
+  if (agent_hub::tests::g_node_bin.empty() ||
+      agent_hub::tests::g_fake_acp_agent.empty()) {
+    GTEST_SKIP() << "node and fake ACP agent are required";
+  }
+  const std::string worktree_root = temp_dir_ + "/scratch_worktrees";
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartManagedWorker(
+      "success", {"--worktree-root", worktree_root}));
+  ASSERT_TRUE(WaitForWorkerIngestReady(
+      worker_ingest_port_, std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr));
+
+  std::string session_id;
+  HttpResponse response;
+  ASSERT_TRUE(PostApi(
+      cookie, "/api/managed-sessions",
+      R"({"machine_id":"machine-a","workspace_kind":"scratch","runtime":"fake"})",
+      &response));
+  ASSERT_EQ(response.status, 200u) << response.body
+                                   << "\n"
+                                   << ReadFileOrEmpty(worker_log_path_);
+  boost::json::object created = ParseObject(response.body);
+  const boost::json::object session = ObjectField(created, "session");
+  session_id = StringField(session, "session_id");
+  const std::int64_t workspace_id = IntField(session, "workspace_id");
+  ASSERT_FALSE(session_id.empty());
+  const std::filesystem::path scratch_dir =
+      std::filesystem::path(worktree_root) / "scratch" /
+      ("w" + std::to_string(workspace_id));
+  std::error_code ec;
+  ASSERT_TRUE(std::filesystem::is_directory(scratch_dir, ec));
+  {
+    std::ofstream note(scratch_dir / "note.txt", std::ios::binary);
+    ASSERT_TRUE(note.good());
+    note << "scratch note\n";
+  }
+
+  ASSERT_TRUE(GetApi(cookie,
+                     "/api/managed-sessions/" + session_id + "/files",
+                     &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  boost::json::object list = ParseObject(response.body);
+  const boost::json::value* entries = list.if_contains("entries");
+  ASSERT_NE(entries, nullptr);
+  ASSERT_TRUE(entries->is_array());
+  ASSERT_EQ(entries->get_array().size(), 1u);
+  const boost::json::object entry = entries->get_array()[0].as_object();
+  EXPECT_EQ(StringField(entry, "path"), "note.txt");
+  EXPECT_EQ(StringField(entry, "type"), "file");
+
+  ASSERT_TRUE(GetApi(cookie,
+                     "/api/managed-sessions/" + session_id +
+                         "/file?path=note.txt",
+                     &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "content"),
+            "scratch note\n");
+
+  // Git operations are unavailable for scratch workspaces and fail with the
+  // stable git_error code.
+  ASSERT_TRUE(GetApi(cookie,
+                     "/api/managed-sessions/" + session_id + "/git/status",
+                     &response));
+  EXPECT_EQ(response.status, 400u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"), "git_error");
+  ASSERT_TRUE(GetApi(cookie,
+                     "/api/managed-sessions/" + session_id + "/git/diff",
+                     &response));
+  EXPECT_EQ(response.status, 400u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"), "git_error");
+
+  // Active session blocks removal.
+  ASSERT_TRUE(DeleteApi(
+      cookie, "/api/managed-sessions/" + session_id + "/workspace",
+      &response));
+  EXPECT_EQ(response.status, 409u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "workspace_busy");
+  EXPECT_TRUE(std::filesystem::is_directory(scratch_dir, ec));
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/close",
+                      "{}", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  ASSERT_TRUE(std::filesystem::is_directory(scratch_dir, ec));
+
+  ASSERT_TRUE(DeleteApi(
+      cookie, "/api/managed-sessions/" + session_id + "/workspace",
+      &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  EXPECT_EQ(StringField(ObjectField(ParseObject(response.body), "workspace"),
+                        "state"),
+            "removed");
+  EXPECT_FALSE(std::filesystem::exists(scratch_dir, ec));
 }
 
 TEST_F(HubBlackBoxTest, ManagedSessionProtocolCreateItemAckDedupAndClose) {

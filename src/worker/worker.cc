@@ -43,7 +43,9 @@
 #include "protocol/checkpoint.h"
 #include "protocol/messages.h"
 #include "worker/managed_session_manager.h"
+#include "worker/process_executor.h"
 #include "worker/task_runner.h"
+#include "worker/workspace_manager.h"
 
 namespace agent_hub::worker {
 namespace {
@@ -1423,6 +1425,158 @@ class Connection : public ConnectionControl,
                   result.error_code(), result.error(), reply_corr));
             }
           });
+      return;
+    }
+    if (type == protocol::message_type::kWorkspaceList) {
+      auto request = protocol::ParseWorkspaceList(object);
+      if (!request.ok()) {
+        QueueFrame(protocol::BuildError("invalid_request", request.error(),
+                                        correlation_id));
+        return;
+      }
+      if (config_ == nullptr) {
+        QueueFrame(protocol::BuildError("workspace_not_ready",
+                                        "worker configuration is unavailable",
+                                        correlation_id));
+        return;
+      }
+      protocol::WorkspaceListResult result =
+          ListWorkspaceFiles(*config_, request.value());
+      QueueFrame(
+          protocol::BuildWorkspaceListed(result, correlation_id));
+      return;
+    }
+    if (type == protocol::message_type::kWorkspaceRead) {
+      auto request = protocol::ParseWorkspaceRead(object);
+      if (!request.ok()) {
+        QueueFrame(protocol::BuildError("invalid_request", request.error(),
+                                        correlation_id));
+        return;
+      }
+      if (config_ == nullptr) {
+        QueueFrame(protocol::BuildError("workspace_not_ready",
+                                        "worker configuration is unavailable",
+                                        correlation_id));
+        return;
+      }
+      protocol::WorkspaceReadResult result =
+          ReadWorkspaceFile(*config_, request.value());
+      QueueFrame(
+          protocol::BuildWorkspaceReadResult(result, correlation_id));
+      return;
+    }
+    if (type == protocol::message_type::kWorkspaceGitStatus) {
+      auto request = protocol::ParseWorkspaceGitStatus(object);
+      if (!request.ok()) {
+        QueueFrame(protocol::BuildError("invalid_request", request.error(),
+                                        correlation_id));
+        return;
+      }
+      if (config_ == nullptr) {
+        QueueFrame(protocol::BuildError("workspace_not_ready",
+                                        "worker configuration is unavailable",
+                                        correlation_id));
+        return;
+      }
+      auto weak_self = this->weak_from_this();
+      const std::string reply_corr = correlation_id;
+      const std::string git_command = config_->git_command;
+      asio::co_spawn(
+          executor_,
+          [weak_self, request = request.value(), reply_corr,
+           git_command]() -> asio::awaitable<void> {
+            auto self = weak_self.lock();
+            if (self == nullptr || self->config_ == nullptr) {
+              co_return;
+            }
+            WorkerConfig config = *self->config_;
+            config.git_command = git_command;
+            ProcessExecutor executor(self->executor_);
+            auto result = co_await ReadWorkspaceGitStatus(
+                &executor, config, request);
+            if (self->closed_) {
+              co_return;
+            }
+            self->QueueFrame(protocol::BuildWorkspaceGitStatusResult(
+                result, reply_corr));
+          },
+          asio::detached);
+      return;
+    }
+    if (type == protocol::message_type::kWorkspaceGitDiff) {
+      auto request = protocol::ParseWorkspaceGitDiff(object);
+      if (!request.ok()) {
+        QueueFrame(protocol::BuildError("invalid_request", request.error(),
+                                        correlation_id));
+        return;
+      }
+      if (config_ == nullptr) {
+        QueueFrame(protocol::BuildError("workspace_not_ready",
+                                        "worker configuration is unavailable",
+                                        correlation_id));
+        return;
+      }
+      auto weak_self = this->weak_from_this();
+      const std::string reply_corr = correlation_id;
+      const std::string git_command = config_->git_command;
+      asio::co_spawn(
+          executor_,
+          [weak_self, request = request.value(), reply_corr,
+           git_command]() -> asio::awaitable<void> {
+            auto self = weak_self.lock();
+            if (self == nullptr || self->config_ == nullptr) {
+              co_return;
+            }
+            WorkerConfig config = *self->config_;
+            config.git_command = git_command;
+            ProcessExecutor executor(self->executor_);
+            auto result = co_await ReadWorkspaceGitDiff(
+                &executor, config, request);
+            if (self->closed_) {
+              co_return;
+            }
+            self->QueueFrame(protocol::BuildWorkspaceGitDiffResult(
+                result, reply_corr));
+          },
+          asio::detached);
+      return;
+    }
+    if (type == protocol::message_type::kWorkspaceRemove) {
+      auto request = protocol::ParseWorkspaceRemove(object);
+      if (!request.ok()) {
+        QueueFrame(protocol::BuildError("invalid_request", request.error(),
+                                        correlation_id));
+        return;
+      }
+      if (config_ == nullptr) {
+        QueueFrame(protocol::BuildError("workspace_not_ready",
+                                        "worker configuration is unavailable",
+                                        correlation_id));
+        return;
+      }
+      auto weak_self = this->weak_from_this();
+      const std::string reply_corr = correlation_id;
+      const std::string git_command = config_->git_command;
+      asio::co_spawn(
+          executor_,
+          [weak_self, request = request.value(), reply_corr,
+           git_command]() -> asio::awaitable<void> {
+            auto self = weak_self.lock();
+            if (self == nullptr || self->config_ == nullptr) {
+              co_return;
+            }
+            WorkerConfig config = *self->config_;
+            config.git_command = git_command;
+            ProcessExecutor executor(self->executor_);
+            auto result =
+                co_await RemoveWorkspace(&executor, config, request);
+            if (self->closed_) {
+              co_return;
+            }
+            self->QueueFrame(protocol::BuildWorkspaceRemoved(
+                result, reply_corr));
+          },
+          asio::detached);
       return;
     }
     LOG(WARNING) << "worker received unsupported hub message type: " << type;

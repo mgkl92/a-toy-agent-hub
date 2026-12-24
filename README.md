@@ -62,6 +62,24 @@ Implemented and exercised by the black-box test suite:
   `session_item_ack` deduplication and replay on reconnect; ephemeral
   `session_delta` frames, `session_turn_completed` and `session_lost` update
   hub state.
+- Workspace files and lifecycle (M2): hub-to-worker v2 frames relay
+  `workspace_list`, `workspace_read`, `workspace_git_status`,
+  `workspace_git_diff` and `workspace_remove`, addressed only by workspace id
+  and metadata (the worker resolves the local worktree/scratch path). The
+  operator APIs are `GET /api/managed-sessions/{id}/files` (workspace-relative
+  tree with `path`, `depth`, `limit` and `truncated`), `GET .../file?path=...`
+  (read-only text with UTF-8/size/encoding metadata; binary and oversized
+  files return structured `binary_file`/`file_too_large` errors without raw
+  bytes), `GET .../git/status`, `GET .../git/diff`, and `DELETE .../workspace`
+  (or `POST .../workspace/remove`). Paths are workspace-relative POSIX paths;
+  `..`, absolute paths, drive/UNC paths, backslashes, `.git` metadata and
+  symlink/junction escapes are rejected. Workspace removal refuses active
+  sessions and clean-check failures with `workspace_busy`, removes the
+  worktree or scratch directory safely without following links, keeps the Git
+  branch, and marks the workspace `removed`. Stable errors include
+  `invalid_request`, `session_not_found`, `workspace_not_ready`,
+  `workspace_busy`, `worker_timeout`, `path_outside_workspace`,
+  `file_too_large`, `binary_file` and `git_error`.
 - Web console (M1b): `web/` is a typed React 19 + Vite + Tailwind CSS app
   built by CMake (`npm ci` and `npm run build`) with production assets
   embedded into the hub. Served at `/console`, it provides token login, a
@@ -71,9 +89,12 @@ Implemented and exercised by the black-box test suite:
   workspaces, durable conversation items with cursor pagination and live
   `session_item`/`session_delta` merging, prompt/cancel/close controls,
   inline approval of session-scoped permission gates, workspace metadata and
-  turns, and a Machines descriptor view. Files and Diff tabs are placeholders
-  until M2; the legacy v1 WebUI remains served at `/` for unmigrated panels.
-  CTest includes a `frontend_assets` check for the built bundle.
+  turns, a read-only Files tab (directory browser with text preview and
+  structured binary/oversized states), a Diff tab (git status, untracked list
+  and unified diff, with a scratch-workspace message), a Workspace tab with an
+  explicit remove-workspace action and refusal reasons, and a Machines
+  descriptor view. The legacy v1 WebUI remains served at `/` for unmigrated
+  panels. CTest includes a `frontend_assets` check for the built bundle.
 - Worker WebSocket `/ws/worker`: bearer-token auth (with persisted revocation),
   `hello` → `welcome`, heartbeat, sequenced `events` batches deduped by the
   per-session `acked_seq` high-water cursor (retries/replays at or below it

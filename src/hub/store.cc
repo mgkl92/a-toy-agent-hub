@@ -1519,6 +1519,66 @@ bool LoadManagedSessionById(sqlite3* db, std::string_view session_id,
   return true;
 }
 
+bool LoadWorkspaceById(sqlite3* db, std::int64_t workspace_id,
+                       WorkspaceRecord* workspace, bool* found,
+                       ErrorCode* ec) {
+  SqliteStatement stmt = PrepareOn(
+      db,
+      "SELECT id, machine_id, kind, repo, base_ref, branch, head_commit, "
+      "state, created_at_ms, updated_at_ms FROM workspaces WHERE id = ?;",
+      ec);
+  if (!stmt) {
+    return false;
+  }
+  stmt.BindInt64(1, workspace_id);
+  const int rc = stmt.Step();
+  if (rc == SQLITE_DONE) {
+    *found = false;
+    return true;
+  }
+  if (rc != SQLITE_ROW) {
+    *ec = SqlError(rc);
+    return false;
+  }
+  *found = true;
+  workspace->id = stmt.ColumnInt64(0);
+  workspace->machine_id = stmt.ColumnText(1);
+  workspace->kind = stmt.ColumnText(2);
+  workspace->repo = stmt.ColumnText(3);
+  workspace->base_ref = stmt.ColumnText(4);
+  workspace->branch = stmt.ColumnText(5);
+  workspace->head_commit = stmt.ColumnText(6);
+  workspace->state = stmt.ColumnText(7);
+  workspace->created_at_ms = stmt.ColumnInt64(8);
+  workspace->updated_at_ms = stmt.ColumnInt64(9);
+  return true;
+}
+
+bool HasActiveSessionForWorkspace(sqlite3* db, std::int64_t workspace_id,
+                                  bool* active, ErrorCode* ec) {
+  SqliteStatement stmt = PrepareOn(
+      db,
+      "SELECT 1 FROM managed_sessions WHERE workspace_id = ? AND "
+      "state IN ('provisioning', 'idle', 'running', 'waiting_gate') "
+      "LIMIT 1;",
+      ec);
+  if (!stmt) {
+    return false;
+  }
+  stmt.BindInt64(1, workspace_id);
+  const int rc = stmt.Step();
+  if (rc == SQLITE_ROW) {
+    *active = true;
+    return true;
+  }
+  if (rc == SQLITE_DONE) {
+    *active = false;
+    return true;
+  }
+  *ec = SqlError(rc);
+  return false;
+}
+
 bool LoadManagedSessionTurns(sqlite3* db, std::string_view session_id,
                              std::vector<ManagedSessionTurnRecord>* turns,
                              ErrorCode* ec) {
@@ -4252,6 +4312,100 @@ void Store::ListSessionItemsAsync(
       },
       std::move(complete));
 }
+void Store::CheckWorkspaceRemovableAsync(
+    std::int64_t workspace_id,
+    ResultCompletion<WorkspaceRecord> complete) {
+  SubmitDb<WorkspaceRecord>(
+      [workspace_id](sqlite3* db) {
+        ErrorCode ec;
+        WorkspaceRecord workspace;
+        bool found = false;
+        if (!LoadWorkspaceById(db, workspace_id, &workspace, &found, &ec)) {
+          return common::Result<WorkspaceRecord>::Failure(ec.message());
+        }
+        if (!found) {
+          return common::Result<WorkspaceRecord>::Failure(
+              "workspace_not_found", "workspace not found");
+        }
+        if (workspace.state != "ready") {
+          return common::Result<WorkspaceRecord>::Failure(
+              "workspace_not_ready",
+              "workspace is " + workspace.state);
+        }
+        bool active = false;
+        if (!HasActiveSessionForWorkspace(db, workspace_id, &active, &ec)) {
+          return common::Result<WorkspaceRecord>::Failure(ec.message());
+        }
+        if (active) {
+          return common::Result<WorkspaceRecord>::Failure(
+              "workspace_busy",
+              "workspace has an active managed session");
+        }
+        return common::Result<WorkspaceRecord>::Success(
+            std::move(workspace));
+      },
+      std::move(complete));
+}
+
+void Store::MarkWorkspaceRemovedAsync(
+    std::int64_t workspace_id,
+    ResultCompletion<WorkspaceRecord> complete) {
+  const std::int64_t now_ms = common::NowMillis();
+  SubmitDb<WorkspaceRecord>(
+      [workspace_id, now_ms](sqlite3* db) {
+        ErrorCode ec;
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<WorkspaceRecord>::Failure(ec.message());
+        }
+        WorkspaceRecord workspace;
+        bool found = false;
+        if (!LoadWorkspaceById(db, workspace_id, &workspace, &found, &ec)) {
+          return RollbackDbFailure<WorkspaceRecord>(db, ec.message());
+        }
+        if (!found) {
+          return RollbackBusinessFailure<WorkspaceRecord>(
+              db, "workspace_not_found", "workspace not found");
+        }
+        if (workspace.state != "ready") {
+          return RollbackBusinessFailure<WorkspaceRecord>(
+              db, "workspace_not_ready",
+              "workspace is " + workspace.state);
+        }
+        bool active = false;
+        if (!HasActiveSessionForWorkspace(db, workspace_id, &active, &ec)) {
+          return RollbackDbFailure<WorkspaceRecord>(db, ec.message());
+        }
+        if (active) {
+          return RollbackBusinessFailure<WorkspaceRecord>(
+              db, "workspace_busy",
+              "workspace has an active managed session");
+        }
+        {
+          SqliteStatement stmt = PrepareOn(
+              db,
+              "UPDATE workspaces SET state = 'removed', updated_at_ms = ? "
+              "WHERE id = ?;",
+              &ec);
+          if (!stmt) {
+            return RollbackDbFailure<WorkspaceRecord>(db, ec.message());
+          }
+          stmt.BindInt64(1, now_ms);
+          stmt.BindInt64(2, workspace_id);
+          if (!CheckStep(stmt.Step(), SQLITE_DONE, &ec)) {
+            return RollbackDbFailure<WorkspaceRecord>(db, ec.message());
+          }
+        }
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<WorkspaceRecord>(db, ec.message());
+        }
+        workspace.state = "removed";
+        workspace.updated_at_ms = now_ms;
+        return common::Result<WorkspaceRecord>::Success(
+            std::move(workspace));
+      },
+      std::move(complete));
+}
+
 void Store::RequestSessionPermissionAsync(
     std::string machine_id, protocol::PermissionRequest request,
     ResultCompletion<GatePendingResult> complete) {
