@@ -12,6 +12,7 @@
 #include <boost/json/value.hpp>
 
 #include "common/result.h"
+#include "protocol/capabilities.h"
 
 namespace agent_hub::protocol {
 
@@ -149,6 +150,8 @@ struct RuntimeDescriptor {
   bool available = false;
   std::string agent_name;
   std::string agent_version;
+  std::string adapter;
+  std::optional<SessionCapabilities> capabilities;
 };
 
 struct Hello {

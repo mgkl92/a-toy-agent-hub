@@ -30,7 +30,7 @@ namespace {
 
 using ErrorCode = boost::system::error_code;
 
-constexpr int kSchemaVersion = 8;
+constexpr int kSchemaVersion = 9;
 constexpr int kMaxEventSnapshotLimit = 500;
 constexpr int kMaxAlertSnapshotLimit = 500;
 constexpr int kMaxAgentInboxPage = 100;
@@ -215,6 +215,8 @@ CREATE TABLE IF NOT EXISTS managed_sessions (
   closed_at_ms INTEGER,
   error_code TEXT NOT NULL DEFAULT '',
   error_message TEXT NOT NULL DEFAULT '',
+  adapter TEXT NOT NULL DEFAULT '',
+  capabilities_json TEXT NOT NULL DEFAULT '',
   FOREIGN KEY (workspace_id) REFERENCES workspaces(id),
   FOREIGN KEY (machine_id) REFERENCES machines(machine_id)
 );
@@ -254,7 +256,7 @@ CREATE TABLE IF NOT EXISTS session_items (
 );
 CREATE INDEX IF NOT EXISTS session_items_session_seq_idx
   ON session_items(session_id, item_seq);
-PRAGMA user_version = 8;
+PRAGMA user_version = 9;
 COMMIT;
 )SQL";
 
@@ -331,6 +333,14 @@ CREATE TABLE session_items (
 CREATE INDEX session_items_session_seq_idx
   ON session_items(session_id, item_seq);
 PRAGMA user_version = 8;
+COMMIT;
+)SQL";
+
+constexpr char kMigrationV8ToV9Sql[] = R"SQL(
+BEGIN IMMEDIATE;
+ALTER TABLE managed_sessions ADD COLUMN adapter TEXT NOT NULL DEFAULT '';
+ALTER TABLE managed_sessions ADD COLUMN capabilities_json TEXT NOT NULL DEFAULT '';
+PRAGMA user_version = 9;
 COMMIT;
 )SQL";
 
@@ -700,6 +710,13 @@ boost::json::array RuntimesToJsonArray(
     item["available"] = runtime.available;
     item["agent_name"] = runtime.agent_name;
     item["agent_version"] = runtime.agent_version;
+    if (!runtime.adapter.empty()) {
+      item["adapter"] = runtime.adapter;
+    }
+    if (runtime.capabilities.has_value()) {
+      item["capabilities"] =
+          protocol::SessionCapabilitiesToJson(*runtime.capabilities);
+    }
     array.push_back(std::move(item));
   }
   return array;
@@ -769,9 +786,48 @@ std::vector<protocol::RuntimeDescriptor> ParseStoredRuntimes(
     if (agent_version != nullptr && agent_version->is_string()) {
       descriptor.agent_version = std::string(agent_version->as_string());
     }
+    const boost::json::value* adapter = object.if_contains("adapter");
+    if (adapter != nullptr && adapter->is_string()) {
+      descriptor.adapter = std::string(adapter->as_string());
+    }
+    const boost::json::value* capabilities =
+        object.if_contains("capabilities");
+    if (capabilities != nullptr && capabilities->is_object()) {
+      auto parsed = protocol::ParseSessionCapabilities(
+          capabilities->get_object());
+      if (parsed.ok()) {
+        descriptor.capabilities = std::move(parsed).TakeValue();
+      }
+    }
     runtimes.push_back(std::move(descriptor));
   }
   return runtimes;
+}
+
+std::string SessionCapabilitiesToStoredJson(
+    const std::optional<protocol::SessionCapabilities>& capabilities) {
+  if (!capabilities.has_value()) {
+    return std::string();
+  }
+  return protocol::SerializeJson(
+      protocol::SessionCapabilitiesToJson(*capabilities));
+}
+
+std::optional<protocol::SessionCapabilities> ParseStoredSessionCapabilities(
+    const std::string& text) {
+  if (text.empty()) {
+    return std::nullopt;
+  }
+  const boost::json::value parsed = ParseStoredJson(text);
+  if (!parsed.is_object()) {
+    return std::nullopt;
+  }
+  auto capabilities =
+      protocol::ParseSessionCapabilities(parsed.get_object());
+  if (!capabilities.ok()) {
+    return std::nullopt;
+  }
+  return std::move(capabilities).TakeValue();
 }
 
 std::string JoinStrings(const std::vector<std::string>& values) {
@@ -1466,7 +1522,8 @@ bool LoadManagedSessionById(sqlite3* db, std::string_view session_id,
       "ms.error_message, w.machine_id, w.kind, w.repo, w.base_ref, "
       "w.branch, w.head_commit, w.state, w.created_at_ms, "
       "w.updated_at_ms, (SELECT COALESCE(MAX(si.item_seq), 0) FROM "
-      "session_items si WHERE si.session_id = ms.session_id) "
+      "session_items si WHERE si.session_id = ms.session_id), "
+      "ms.adapter, ms.capabilities_json "
       "FROM managed_sessions ms JOIN workspaces w "
       "ON w.id = ms.workspace_id WHERE ms.session_id = ?;",
       ec);
@@ -1514,6 +1571,9 @@ bool LoadManagedSessionById(sqlite3* db, std::string_view session_id,
   workspace.created_at_ms = stmt.ColumnInt64(22);
   workspace.updated_at_ms = stmt.ColumnInt64(23);
   record.last_item_seq = stmt.ColumnInt64(24);
+  record.adapter = stmt.ColumnText(25);
+  record.capabilities =
+      ParseStoredSessionCapabilities(stmt.ColumnText(26));
   record.workspace = std::move(workspace);
   *session = std::move(record);
   return true;
@@ -1767,6 +1827,30 @@ bool IsTerminalTaskState(std::string_view state) {
   return state == "done" || state == "failed" || state == "cancelled";
 }
 
+protocol::TaskCapabilities ComputeTaskCapabilities(const TaskRecord& task) {
+  protocol::TaskCapabilities capabilities;
+  capabilities.can_cancel = !IsTerminalTaskState(task.state);
+  const std::string mode = task.execution_mode.empty()
+                               ? std::string(protocol::kExecutionModeLaunch)
+                               : task.execution_mode;
+  const bool managed = mode == protocol::kExecutionModeManaged;
+  const bool attach = mode == protocol::kExecutionModeAttach;
+  capabilities.attach_code = attach && task.state == "pending";
+  capabilities.can_create_pr =
+      !task.branch.empty() && !task.pull_request.has_value();
+  capabilities.can_refresh_pr = task.pull_request.has_value();
+  capabilities.can_export_checkpoint =
+      !task.owner_machine.empty() && !task.owner_session.empty();
+  capabilities.can_open_session =
+      managed && !task.owner_session.empty();
+  capabilities.can_prompt = managed;
+  capabilities.workspace_files = managed;
+  capabilities.workspace_git = managed;
+  capabilities.workspace_remove = managed;
+  capabilities.inbox_messages = attach;
+  return capabilities;
+}
+
 }  // namespace
 
 boost::json::object PullRequestToJson(const PullRequestRecord& pull_request) {
@@ -1795,14 +1879,37 @@ boost::json::object TaskToJson(const TaskRecord& task) {
   } else {
     object["pull_request"] = nullptr;
   }
+  object["capabilities"] =
+      protocol::TaskCapabilitiesToJson(ComputeTaskCapabilities(task));
   return object;
 }
 
 boost::json::object TaskDetailToJson(const TaskDetailRecord& detail) {
   boost::json::object task_json = TaskToJson(detail.task);
+  protocol::TaskCapabilities capabilities =
+      ComputeTaskCapabilities(detail.task);
+  if (detail.has_session) {
+    const protocol::SessionCapabilities session_capabilities =
+        protocol::EffectiveSessionCapabilities(
+            detail.session.session.adapter,
+            detail.session.session.capabilities);
+    capabilities.can_prompt =
+        capabilities.can_prompt && session_capabilities.can_prompt;
+    capabilities.workspace_files =
+        capabilities.workspace_files && session_capabilities.workspace_files;
+    capabilities.workspace_git =
+        capabilities.workspace_git && session_capabilities.workspace_git;
+    capabilities.workspace_remove =
+        capabilities.workspace_remove && session_capabilities.workspace_remove;
+    capabilities.inbox_messages = session_capabilities.inbox_messages;
+  }
+  boost::json::object capabilities_json =
+      protocol::TaskCapabilitiesToJson(capabilities);
+  task_json["capabilities"] = capabilities_json;
   boost::json::object object = task_json;
   object["ok"] = true;
   object["task"] = std::move(task_json);
+  object["capabilities"] = std::move(capabilities_json);
   if (detail.has_session) {
     object["session"] = ManagedSessionDetailToJson(detail.session);
     object["workspace"] =
@@ -1881,6 +1988,10 @@ boost::json::object ManagedSessionToJson(const ManagedSessionRecord& session) {
   object["workspace"] = WorkspaceToJson(session.workspace);
   object["runtime"] = session.runtime;
   object["runtime_protocol_version"] = session.runtime_protocol_version;
+  object["adapter"] = protocol::EffectiveAdapter(session.adapter);
+  object["capabilities"] = protocol::SessionCapabilitiesToJson(
+      protocol::EffectiveSessionCapabilities(session.adapter,
+                                             session.capabilities));
   object["agent_name"] = session.agent_name;
   object["agent_version"] = session.agent_version;
   object["state"] = session.state;
@@ -2112,6 +2223,8 @@ bool Store::Migrate(std::string* error) {
       script = kMigrationV6ToV7Sql;
     } else if (current == 7) {
       script = kMigrationV7ToV8Sql;
+    } else if (current == 8) {
+      script = kMigrationV8ToV9Sql;
     }
     if (script == nullptr || !writer_db_.Exec(script, &exec_error)) {
       if (error != nullptr) {
@@ -2981,13 +3094,18 @@ void Store::SnapshotSessionsAsync(SnapshotCompletion complete) {
       [](SqliteConnection* db) {
         return QueryRows(
             db,
-            "SELECT machine_id, session_id, runtime, label, working_dir, "
-            "state, last_event_ms, acked_seq FROM sessions "
-            "ORDER BY machine_id, session_id;",
+            "SELECT s.machine_id, s.session_id, s.runtime, s.label, "
+            "s.working_dir, s.state, s.last_event_ms, s.acked_seq, "
+            "COALESCE((SELECT t.execution_mode FROM tasks t "
+            "WHERE t.owner_machine = s.machine_id "
+            "AND t.owner_session = s.session_id "
+            "ORDER BY t.id DESC LIMIT 1), '') "
+            "FROM sessions s ORDER BY s.machine_id, s.session_id;",
             [](SqliteStatement&) {},
             [](SqliteStatement& stmt) -> boost::json::value {
               boost::json::object object;
-              object["machine_id"] = stmt.ColumnText(0);
+              const std::string machine_id = stmt.ColumnText(0);
+              object["machine_id"] = machine_id;
               object["session_id"] = stmt.ColumnText(1);
               object["runtime"] = stmt.ColumnText(2);
               object["label"] = stmt.ColumnText(3);
@@ -2999,6 +3117,16 @@ void Store::SnapshotSessionsAsync(SnapshotCompletion complete) {
                 object["last_event_ms"] = stmt.ColumnInt64(6);
               }
               object["acked_seq"] = stmt.ColumnInt64(7);
+              const std::string task_mode = stmt.ColumnText(8);
+              std::string adapter(protocol::kAdapterExternalAttach);
+              if (machine_id == kGitHookSyntheticMachine) {
+                adapter = std::string(protocol::kAdapterHubInternal);
+              } else if (task_mode == protocol::kExecutionModeLaunch) {
+                adapter = std::string(protocol::kAdapterCliLaunch);
+              }
+              object["adapter"] = adapter;
+              object["capabilities"] = protocol::SessionCapabilitiesToJson(
+                  protocol::DefaultSessionCapabilities(adapter));
               return boost::json::value(std::move(object));
             });
       },
@@ -3063,30 +3191,24 @@ void Store::SnapshotTasksAsync(SnapshotCompletion complete) {
             "ORDER BY t.id DESC;",
             [](SqliteStatement&) {},
             [](SqliteStatement& stmt) -> boost::json::value {
-              boost::json::object object;
-              object["id"] = stmt.ColumnInt64(0);
-              object["title"] = stmt.ColumnText(1);
-              object["goal"] = stmt.ColumnText(2);
-              object["repo"] = stmt.ColumnText(3);
-              object["base_ref"] = stmt.ColumnText(4);
-              object["branch"] = stmt.ColumnText(5);
-              object["required_capabilities"] =
-                  ParseStoredJson(stmt.ColumnText(6));
-              object["path_scope"] = ParseStoredJson(stmt.ColumnText(7));
-              object["state"] = stmt.ColumnText(8);
-              object["owner_machine"] = stmt.ColumnText(9);
-              object["owner_session"] = stmt.ColumnText(10);
-              object["created_at_ms"] = stmt.ColumnInt64(11);
-              object["updated_at_ms"] = stmt.ColumnInt64(12);
-              object["execution_mode"] = stmt.ColumnText(13);
-              auto pull_request =
+              TaskRecord task;
+              task.id = stmt.ColumnInt64(0);
+              task.title = stmt.ColumnText(1);
+              task.goal = stmt.ColumnText(2);
+              task.repo = stmt.ColumnText(3);
+              task.base_ref = stmt.ColumnText(4);
+              task.branch = stmt.ColumnText(5);
+              task.required_capabilities = ParseStringList(stmt.ColumnText(6));
+              task.path_scope = ParseStringList(stmt.ColumnText(7));
+              task.state = stmt.ColumnText(8);
+              task.owner_machine = stmt.ColumnText(9);
+              task.owner_session = stmt.ColumnText(10);
+              task.created_at_ms = stmt.ColumnInt64(11);
+              task.updated_at_ms = stmt.ColumnInt64(12);
+              task.execution_mode = stmt.ColumnText(13);
+              task.pull_request =
                   ParseStoredPullRequest(stmt.ColumnText(14));
-              if (pull_request.has_value()) {
-                object["pull_request"] =
-                    PullRequestToJson(*pull_request);
-              } else {
-                object["pull_request"] = nullptr;
-              }
+              boost::json::object object = TaskToJson(task);
               object["session_state"] = stmt.ColumnText(15);
               object["workspace_state"] = stmt.ColumnText(16);
               return boost::json::value(std::move(object));
@@ -3254,7 +3376,8 @@ void Store::SnapshotManagedSessionsAsync(SnapshotCompletion complete) {
             "ms.error_code, ms.error_message, w.machine_id, w.kind, "
             "w.repo, w.base_ref, w.branch, w.head_commit, w.state, "
             "w.created_at_ms, w.updated_at_ms, (SELECT COALESCE(MAX(si.item_seq), "
-            "0) FROM session_items si WHERE si.session_id = ms.session_id) "
+            "0) FROM session_items si WHERE si.session_id = ms.session_id), "
+            "ms.adapter, ms.capabilities_json "
             "FROM managed_sessions ms JOIN workspaces w "
             "ON w.id = ms.workspace_id ORDER BY ms.created_at_ms, ms.session_id;",
             [](SqliteStatement&) {},
@@ -3290,6 +3413,9 @@ void Store::SnapshotManagedSessionsAsync(SnapshotCompletion complete) {
               workspace.created_at_ms = stmt.ColumnInt64(22);
               workspace.updated_at_ms = stmt.ColumnInt64(23);
               record.last_item_seq = stmt.ColumnInt64(24);
+              record.adapter = stmt.ColumnText(25);
+              record.capabilities =
+                  ParseStoredSessionCapabilities(stmt.ColumnText(26));
               record.workspace = std::move(workspace);
               return boost::json::value(ManagedSessionToJson(record));
             });
@@ -3375,10 +3501,11 @@ void Store::CreateManagedSessionProvisioningAsync(
               db,
               "INSERT INTO managed_sessions (session_id, machine_id, "
               "connection_id, workspace_id, runtime, "
-              "runtime_protocol_version, agent_name, agent_version, state, "
+              "runtime_protocol_version, adapter, capabilities_json, "
+              "agent_name, agent_version, state, "
               "active_turn_id, created_at_ms, updated_at_ms, closed_at_ms, "
-              "error_code, error_message) VALUES (?, ?, ?, ?, ?, ?, '', '', "
-              "'provisioning', '', ?, ?, NULL, '', '');",
+              "error_code, error_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, "
+              "'', '', 'provisioning', '', ?, ?, NULL, '', '');",
               &ec);
           if (!session_stmt) {
             return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
@@ -3389,8 +3516,12 @@ void Store::CreateManagedSessionProvisioningAsync(
           session_stmt.BindInt64(4, workspace_id);
           session_stmt.BindText(5, input.runtime);
           session_stmt.BindInt64(6, input.runtime_protocol_version);
-          session_stmt.BindInt64(7, now_ms);
-          session_stmt.BindInt64(8, now_ms);
+          session_stmt.BindText(
+              7, protocol::EffectiveAdapter(input.adapter));
+          session_stmt.BindText(
+              8, SessionCapabilitiesToStoredJson(input.capabilities));
+          session_stmt.BindInt64(9, now_ms);
+          session_stmt.BindInt64(10, now_ms);
           if (!CheckStep(session_stmt.Step(), SQLITE_DONE, &ec)) {
             return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
           }
@@ -4534,6 +4665,14 @@ void Store::RequestSessionPermissionAsync(
         if (session.machine_id != machine_id) {
           return RollbackBusinessFailure<GatePendingResult>(
               db, "invalid_request", "session belongs to another machine");
+        }
+        const protocol::SessionCapabilities capabilities =
+            protocol::EffectiveSessionCapabilities(session.adapter,
+                                                   session.capabilities);
+        if (!capabilities.permission_gates) {
+          return RollbackBusinessFailure<GatePendingResult>(
+              db, std::string(protocol::kCapabilityNotSupported),
+              "session adapter does not support permission gates");
         }
         if ((session.state != "running" && session.state != "waiting_gate") ||
             session.active_turn_id.empty()) {

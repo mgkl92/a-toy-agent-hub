@@ -1,4 +1,5 @@
 add_library(agent_hub_protocol STATIC
+  capabilities.cc
   checkpoint.cc
   messages.cc
 )

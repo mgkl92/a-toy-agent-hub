@@ -643,7 +643,8 @@ http::response<http::string_body> MakeManagedSessionFailureResponse(
   }
   if (code == "invalid_state" || code == "session_busy" ||
       code == "machine_offline" || code == "worker_offline" ||
-      code == "session_lost") {
+      code == "session_lost" ||
+      code == protocol::kCapabilityNotSupported) {
     return MakeErrorResponse(http::status::conflict, code, message, request);
   }
   if (code == "worker_timeout") {
@@ -682,7 +683,8 @@ http::response<http::string_body> MakeWorkspaceFailureResponse(
     status = http::status::not_found;
   } else if (code == "workspace_busy" || code == "workspace_not_ready" ||
              code == "invalid_state" || code == "session_busy" ||
-             code == "worker_offline" || code == "machine_offline") {
+             code == "worker_offline" || code == "machine_offline" ||
+             code == protocol::kCapabilityNotSupported) {
     status = http::status::conflict;
   } else if (code == "worker_timeout") {
     status = http::status::gateway_timeout;
@@ -4241,6 +4243,15 @@ HttpServer::Impl::ProvisionManagedSession(
   input.base_ref = options.base_ref;
   input.runtime = options.runtime;
   input.runtime_protocol_version = protocol::kAcpProtocolVersion;
+  for (const protocol::RuntimeDescriptor& descriptor :
+       target.value().runtimes) {
+    if (descriptor.name == options.runtime && descriptor.available) {
+      input.adapter = protocol::EffectiveAdapter(descriptor.adapter);
+      input.capabilities = protocol::EffectiveSessionCapabilities(
+          descriptor.adapter, descriptor.capabilities);
+      break;
+    }
+  }
   auto created = co_await RunAsync<ManagedSessionRecord>(
       executor,
       [this, input = std::move(input)](
@@ -4371,6 +4382,14 @@ HttpServer::Impl::StartManagedTurn(const Executor& executor,
         detail.error_code(), detail.error());
   }
   const ManagedSessionRecord session = detail.value().session;
+  const protocol::SessionCapabilities capabilities =
+      protocol::EffectiveSessionCapabilities(session.adapter,
+                                             session.capabilities);
+  if (!capabilities.can_prompt) {
+    co_return common::Result<ManagedSessionTurnRecord>::Failure(
+        std::string(protocol::kCapabilityNotSupported),
+        "session adapter does not support prompts");
+  }
   if (session.state == "running" || session.state == "waiting_gate") {
     co_return common::Result<ManagedSessionTurnRecord>::Failure(
         "session_busy", "session already has an active turn");
@@ -4474,6 +4493,12 @@ asio::awaitable<void> HttpServer::Impl::CancelManagedTurnBestEffort(
     co_return;
   }
   const ManagedSessionRecord session = detail.value().session;
+  const protocol::SessionCapabilities capabilities =
+      protocol::EffectiveSessionCapabilities(session.adapter,
+                                             session.capabilities);
+  if (!capabilities.can_cancel) {
+    co_return;
+  }
   if ((session.state != "running" && session.state != "waiting_gate") ||
       session.active_turn_id.empty()) {
     co_return;
@@ -4662,6 +4687,15 @@ HttpServer::Impl::HandleCancelManagedSession(
         "managed session cancel failed");
   }
   const ManagedSessionRecord session = detail.value().session;
+  const protocol::SessionCapabilities capabilities =
+      protocol::EffectiveSessionCapabilities(session.adapter,
+                                             session.capabilities);
+  if (!capabilities.can_cancel) {
+    co_return MakeErrorResponse(http::status::conflict,
+                                protocol::kCapabilityNotSupported,
+                                "session adapter does not support cancel",
+                                request);
+  }
   if ((session.state != "running" && session.state != "waiting_gate") ||
       session.active_turn_id.empty()) {
     co_return MakeErrorResponse(http::status::conflict, "invalid_state",
@@ -4723,6 +4757,15 @@ HttpServer::Impl::HandleCloseManagedSession(
         "managed session close failed");
   }
   const ManagedSessionRecord session = detail.value().session;
+  const protocol::SessionCapabilities capabilities =
+      protocol::EffectiveSessionCapabilities(session.adapter,
+                                             session.capabilities);
+  if (!capabilities.can_close) {
+    co_return MakeErrorResponse(http::status::conflict,
+                                protocol::kCapabilityNotSupported,
+                                "session adapter does not support closing",
+                                request);
+  }
   ManagedSessionRecord closed = session;
   if (session.state != "closed") {
     auto closed_result = co_await RunAsync<ManagedSessionRecord>(
@@ -4780,6 +4823,25 @@ HttpServer::Impl::HandleListManagedSessionItems(
                                 params.error(), request);
   }
   const Executor executor = co_await asio::this_coro::executor;
+  auto detail = co_await RunAsync<ManagedSessionDetail>(
+      executor,
+      [this, session_id](Store::ResultCompletion<ManagedSessionDetail> complete) {
+        store_->GetManagedSessionAsync(session_id, std::move(complete));
+      });
+  if (!detail.ok()) {
+    co_return MakeManagedSessionFailureResponse(
+        detail.error_code(), detail.error(), request,
+        "managed session items lookup failed");
+  }
+  const ManagedSessionRecord& session = detail.value().session;
+  const protocol::SessionCapabilities capabilities =
+      protocol::EffectiveSessionCapabilities(session.adapter,
+                                             session.capabilities);
+  if (!capabilities.streaming_items) {
+    co_return MakeErrorResponse(
+        http::status::conflict, protocol::kCapabilityNotSupported,
+        "session adapter does not expose streaming items", request);
+  }
   const std::int64_t after_seq = params.value().after_seq;
   const int limit = params.value().limit;
   auto result = co_await RunAsync<SessionItemPage>(
@@ -4829,6 +4891,15 @@ HttpServer::Impl::HandleListWorkspaceFiles(
         "workspace file list failed");
   }
   const ManagedSessionRecord session = detail.value().session;
+  const protocol::SessionCapabilities capabilities =
+      protocol::EffectiveSessionCapabilities(session.adapter,
+                                             session.capabilities);
+  if (!capabilities.workspace_files) {
+    co_return MakeWorkspaceFailureResponse(
+        protocol::kCapabilityNotSupported,
+        "session adapter does not support workspace files", request,
+        "workspace file list failed");
+  }
   if (session.workspace.state != "ready") {
     co_return MakeWorkspaceFailureResponse(
         "workspace_not_ready", "workspace is " + session.workspace.state,
@@ -4925,6 +4996,15 @@ HttpServer::Impl::HandleReadWorkspaceFile(
         "workspace file read failed");
   }
   const ManagedSessionRecord session = detail.value().session;
+  const protocol::SessionCapabilities capabilities =
+      protocol::EffectiveSessionCapabilities(session.adapter,
+                                             session.capabilities);
+  if (!capabilities.workspace_files) {
+    co_return MakeWorkspaceFailureResponse(
+        protocol::kCapabilityNotSupported,
+        "session adapter does not support workspace files", request,
+        "workspace file read failed");
+  }
   if (session.workspace.state != "ready") {
     co_return MakeWorkspaceFailureResponse(
         "workspace_not_ready", "workspace is " + session.workspace.state,
@@ -5018,6 +5098,15 @@ HttpServer::Impl::HandleGetWorkspaceGitStatus(
         "workspace git status failed");
   }
   const ManagedSessionRecord session = detail.value().session;
+  const protocol::SessionCapabilities capabilities =
+      protocol::EffectiveSessionCapabilities(session.adapter,
+                                             session.capabilities);
+  if (!capabilities.workspace_git) {
+    co_return MakeWorkspaceFailureResponse(
+        protocol::kCapabilityNotSupported,
+        "session adapter does not support workspace git", request,
+        "workspace git status failed");
+  }
   if (session.workspace.state != "ready") {
     co_return MakeWorkspaceFailureResponse(
         "workspace_not_ready", "workspace is " + session.workspace.state,
@@ -5114,6 +5203,15 @@ HttpServer::Impl::HandleGetWorkspaceGitDiff(
         "workspace git diff failed");
   }
   const ManagedSessionRecord session = detail.value().session;
+  const protocol::SessionCapabilities capabilities =
+      protocol::EffectiveSessionCapabilities(session.adapter,
+                                             session.capabilities);
+  if (!capabilities.workspace_git) {
+    co_return MakeWorkspaceFailureResponse(
+        protocol::kCapabilityNotSupported,
+        "session adapter does not support workspace git", request,
+        "workspace git diff failed");
+  }
   if (session.workspace.state != "ready") {
     co_return MakeWorkspaceFailureResponse(
         "workspace_not_ready", "workspace is " + session.workspace.state,
@@ -5193,6 +5291,15 @@ HttpServer::Impl::HandleRemoveManagedWorkspace(
         "workspace removal failed");
   }
   const ManagedSessionRecord session = detail.value().session;
+  const protocol::SessionCapabilities capabilities =
+      protocol::EffectiveSessionCapabilities(session.adapter,
+                                             session.capabilities);
+  if (!capabilities.workspace_remove) {
+    co_return MakeWorkspaceFailureResponse(
+        protocol::kCapabilityNotSupported,
+        "session adapter does not support workspace removal", request,
+        "workspace removal failed");
+  }
   auto removable = co_await RunAsync<WorkspaceRecord>(
       executor,
       [this, workspace_id = session.workspace_id](

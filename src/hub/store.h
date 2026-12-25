@@ -23,6 +23,7 @@
 #include "common/result.h"
 #include "hub/config.h"
 #include "hub/sqlite.h"
+#include "protocol/capabilities.h"
 #include "protocol/messages.h"
 
 namespace agent_hub::hub {
@@ -252,6 +253,8 @@ struct ManagedSessionRecord {
   std::int64_t workspace_id = 0;
   std::string runtime;
   int runtime_protocol_version = 0;
+  std::string adapter;
+  std::optional<protocol::SessionCapabilities> capabilities;
   std::string agent_name;
   std::string agent_version;
   std::string state;
@@ -311,6 +314,8 @@ struct CreateManagedSessionInput {
   std::string base_ref;
   std::string runtime;
   int runtime_protocol_version = 0;
+  std::string adapter;
+  std::optional<protocol::SessionCapabilities> capabilities;
 };
 
 struct CompleteManagedSessionInput {

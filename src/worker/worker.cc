@@ -469,6 +469,9 @@ class Connection : public ConnectionControl,
       descriptor.name = runtime_name;
       descriptor.protocol_version = protocol::kAcpProtocolVersion;
       descriptor.available = true;
+      descriptor.adapter = std::string(protocol::kAdapterAcpManaged);
+      descriptor.capabilities = protocol::DefaultSessionCapabilities(
+          descriptor.adapter);
       hello.runtimes.push_back(std::move(descriptor));
     }
     hello.resume_cursors = spool_->ResumeCursors();

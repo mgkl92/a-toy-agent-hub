@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "common/strings.h"
+#include "protocol/capabilities.h"
 
 namespace agent_hub::protocol {
 namespace {
@@ -302,6 +303,27 @@ common::Result<std::vector<RuntimeDescriptor>> ParseRuntimes(
     descriptor.available = available->get_bool();
     descriptor.agent_name = std::move(agent_name).TakeValue();
     descriptor.agent_version = std::move(agent_version).TakeValue();
+    auto adapter = GetOptionalStringField(object, "adapter");
+    if (!adapter.ok()) {
+      return common::Result<std::vector<RuntimeDescriptor>>::Failure(
+          adapter.error());
+    }
+    descriptor.adapter = std::move(adapter).TakeValue();
+    const boost::json::value* capabilities = object.if_contains("capabilities");
+    if (capabilities != nullptr) {
+      if (!capabilities->is_object()) {
+        return common::Result<std::vector<RuntimeDescriptor>>::Failure(
+            "runtime capabilities must be an object");
+      }
+      auto parsed =
+          ParseSessionCapabilities(capabilities->get_object());
+      if (!parsed.ok()) {
+        return common::Result<std::vector<RuntimeDescriptor>>::Failure(
+            parsed.error());
+      }
+      descriptor.capabilities =
+          std::move(parsed).TakeValue();
+    }
     runtimes.push_back(std::move(descriptor));
   }
   return common::Result<std::vector<RuntimeDescriptor>>::Success(
@@ -891,6 +913,13 @@ std::string BuildHello(const Hello& hello) {
     }
     if (!runtime.agent_version.empty()) {
       item["agent_version"] = runtime.agent_version;
+    }
+    if (!runtime.adapter.empty()) {
+      item["adapter"] = runtime.adapter;
+    }
+    if (runtime.capabilities.has_value()) {
+      item["capabilities"] =
+          SessionCapabilitiesToJson(*runtime.capabilities);
     }
     runtimes.push_back(std::move(item));
   }
