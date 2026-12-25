@@ -2,6 +2,16 @@
 
 Status: ready-for-agent
 
+> Integration terminology: Agent Hub supports three first-class integration
+> paths documented in
+> [integration-architecture.md](integration-architecture.md): ACP managed
+> sessions, CLI launch (`execution_mode=launch` with the worker
+> `--runtime-command` path), and external/attach integrations (worker loopback
+> ingest, `/attach`, `/messages`, `/inbox` and the Pi/Kilocode adapters;
+> observed and attached sessions). "Legacy" refers only to the retired v1 Web
+> page under `src/hub/web/` and superseded v1 contracts; it must not describe
+> any supported non-ACP integration path.
+
 > The v2 managed-session direction is specified in
 > [v2-mvp-prd.md](v2-mvp-prd.md) and [m0-poc-report.md](m0-poc-report.md).
 > For v2 work, the v2 PRD supersedes conflicting v1 decisions (frontend build

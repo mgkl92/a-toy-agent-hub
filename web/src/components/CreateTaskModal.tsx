@@ -211,9 +211,10 @@ export function CreateTaskModal({
                   onChange={() => setMode("launch")}
                   disabled={submitting}
                 />
-                <div className="text-sm font-medium text-slate-100">Legacy launch</div>
+                <div className="text-sm font-medium text-slate-100">CLI launch</div>
                 <div className="mt-1 text-[11px] leading-relaxed text-slate-400">
-                  Existing worker runtime command path, kept for compatibility.
+                  Runs the worker's configured runtime command through the task queue. No linked
+                  managed session or conversation items.
                 </div>
               </label>
             </div>
@@ -364,11 +365,11 @@ export function CreateTaskModal({
           ) : (
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
-                <label htmlFor="task-legacy-repo" className="mb-1.5 block text-xs font-medium text-slate-300">
+                <label htmlFor="task-launch-repo" className="mb-1.5 block text-xs font-medium text-slate-300">
                   Repository
                 </label>
                 <input
-                  id="task-legacy-repo"
+                  id="task-launch-repo"
                   value={repoName}
                   onChange={(event) => setRepoName(event.target.value)}
                   disabled={submitting}
@@ -377,11 +378,11 @@ export function CreateTaskModal({
                 />
               </div>
               <div>
-                <label htmlFor="task-legacy-base-ref" className="mb-1.5 block text-xs font-medium text-slate-300">
+                <label htmlFor="task-launch-base-ref" className="mb-1.5 block text-xs font-medium text-slate-300">
                   Base ref
                 </label>
                 <input
-                  id="task-legacy-base-ref"
+                  id="task-launch-base-ref"
                   value={baseRef}
                   onChange={(event) => setBaseRef(event.target.value)}
                   disabled={submitting}
@@ -390,8 +391,9 @@ export function CreateTaskModal({
                 />
               </div>
               <p className="text-[11px] leading-relaxed text-slate-500 sm:col-span-2">
-                Legacy tasks are claimed by a compatible worker through the existing task queue and
-                runtime command path. They do not get a linked managed session.
+                CLI launch tasks are claimed by a compatible worker through the task queue and
+                runtime command path. They do not get a linked managed session. External/attach
+                integrations bind IDE sessions through an attach code instead.
               </p>
             </div>
           )}
@@ -424,7 +426,7 @@ export function CreateTaskModal({
                   : "Creating task…"
                 : mode === "managed"
                   ? "Launch task"
-                  : "Create legacy task"}
+                  : "Create CLI launch task"}
             </button>
           </div>
         </form>

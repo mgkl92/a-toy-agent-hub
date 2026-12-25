@@ -65,8 +65,8 @@ credential values were printed or written into this report.
   possible) and must not assume the first `agent_message_chunk` is the answer.
   Runtime configuration can use Pi's quiet startup setting if desired.
 - The spawned Pi runtime inherits the host's user Pi profile and extensions.
-  The first probe inherited the legacy Agent Hub extension with its ingestion
-  environment present; a follow-up probe removed the legacy ingestion
+  The first probe inherited the existing Agent Hub extension with its ingestion
+  environment present; a follow-up probe removed the observation ingestion
   environment variables and the extension loaded from the profile and warned
   that its ingest token was absent. Managed runtimes need an isolated profile
   or explicit duplicate-reporting controls.
@@ -88,8 +88,8 @@ ACP agent in CI and keep the real Pi run as an explicit compatibility smoke.
 - Environment: Windows host, Pi 1.10.0, `pi-acp` 0.0.36, Node.js 22.23.5.
 - Command: `node scripts/real_pi_acp_smoke.mjs --adapter-entry <temp>/pi-acp/dist/index.js --require-cancel`.
 - The script removed `AGENT_HUB_INGEST_URL`, `AGENT_HUB_INGEST_TOKEN` and
-  `AGENT_HUB_SESSION_ID` from the adapter environment to avoid duplicate legacy
-  ingestion.
+  `AGENT_HUB_SESSION_ID` from the adapter environment to avoid duplicate
+  observation ingestion.
 - Observations:
   - `initialize` returned `protocolVersion: 1` with agent info `pi-acp 0.0.36`.
   - `session/new` returned a native session id and streamed the Pi startup

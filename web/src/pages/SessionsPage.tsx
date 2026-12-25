@@ -805,8 +805,9 @@ export function SessionsPage({
 
         {listScope === "observed" ? (
           <div className="mx-3 mt-3 rounded-lg border border-slate-800 bg-slate-900/40 px-3 py-2 text-[11px] leading-relaxed text-slate-500">
-            Observed sessions are legacy telemetry-only records from Pi/Kilocode integrations; the
-            hub does not control their runtime. Inspect their events in{" "}
+            Observed sessions are read-only telemetry records from external/attached integrations
+            such as Pi and Kilocode; the hub does not control their runtime. Attach an external
+            session to a task with its attach code, inspect its events in{" "}
             <AppLink to="/console/activity" className="text-indigo-300 hover:text-indigo-200">
               Activity
             </AppLink>
@@ -907,8 +908,8 @@ export function SessionsPage({
               <SessionsIcon className="mx-auto h-6 w-6 text-slate-600" />
               <p className="mt-2 text-sm font-medium text-slate-300">No observed sessions yet</p>
               <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                Legacy Pi and Kilocode integrations report sessions through the worker ingest
-                endpoint. They appear here as read-only telemetry records.
+                Pi and Kilocode integrations report observed sessions through the worker loopback
+                ingest endpoint. They appear here as read-only external/attached telemetry records.
               </p>
             </div>
           ) : (

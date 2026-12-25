@@ -12,14 +12,20 @@ live in [`.scratch/agent-hub/v2-mvp-prd.md`](.scratch/agent-hub/v2-mvp-prd.md)
 with the M0 proof notes in
 [`.scratch/agent-hub/m0-poc-report.md`](.scratch/agent-hub/m0-poc-report.md).
 
+Agent Hub is runtime-agnostic and supports three first-class integration
+paths: ACP managed sessions, CLI launch tasks and external/attach integrations.
+See
+[`.scratch/agent-hub/integration-architecture.md`](.scratch/agent-hub/integration-architecture.md)
+for their boundaries and shared contracts.
+
 ## Current status
 
 Implemented and exercised by the black-box test suite:
 
 - Hub HTTP API on Boost.Asio/Beast: `GET /healthz`, embedded v2 console
   (`/` and `/console`, `/console/assets/*` with browser-history fallback for
-  `/console/...` routes; the legacy v1 page and `/app.js`/`/app.css` routes are
-  retired and return 404), cookie login
+  `/console/...` routes; the retired v1 Web page and its `/app.js`/`/app.css`
+  routes return 404), cookie login
   `POST /api/login`, and JSON snapshots for machines, sessions, events,
   tasks, leases, gates, checkpoints, alerts and agent messages
   (`GET /api/messages`). Event
@@ -107,10 +113,10 @@ Implemented and exercised by the black-box test suite:
   turn completion maps to `done`/`failed`/`cancelled`, runtime loss or worker
   disconnect marks it `failed`, and session close marks an active task
   `cancelled`. Cancelling a managed task denies its pending session-scoped
-  gates and sends `session/cancel` to the worker (best effort). Legacy
-  `launch` and `attach` task creation remains the default when no mode or
-  managed fields are supplied, and the worker `--runtime-command` path is
-  unchanged.
+  gates and sends `session/cancel` to the worker (best effort). CLI launch
+  (`launch`) and external/attach (`attach`) task creation remain supported
+  first-class paths; omitting `execution_mode` and managed fields defaults to
+  `launch`, and the worker `--runtime-command` path is unchanged.
 - Web console (M1b/M2/M3/M4): `web/` is a typed Preact-compatible React
   runtime + Vite + Tailwind CSS app built by CMake (`npm ci` and `npm run build`)
   with production assets embedded into the hub. The bundle is split into
@@ -119,7 +125,8 @@ Implemented and exercised by the black-box test suite:
   persistent navigation shell (primary Sessions, Tasks, Machines, Approvals and
   secondary Operations entries for Activity/Audit, Alerts, Leases, Messages and
   Checkpoints; no v1 link), a separate read-only Observed sessions list for
-  legacy telemetry records with links to Activity and operator messaging,
+  external/attached telemetry records with links to Activity and operator
+  messaging,
   managed session creation for Git worktree or scratch workspaces, durable
   conversation items with cursor pagination and live
   `session_item`/`session_delta` merging, prompt/cancel/close controls,
@@ -130,8 +137,8 @@ Implemented and exercised by the black-box test suite:
   explicit remove-workspace action and refusal reasons, a Machines descriptor
   view with explicit token revocation, a Tasks board with lifecycle columns
   (Pending, Claimed, Running, Waiting gate, Done, Failed, Cancelled), a task
-  creation modal that defaults to managed-session execution with a legacy
-  launch fallback, and a task detail drawer linking the managed session,
+  creation modal that defaults to managed-session execution with a CLI launch
+  fallback, and a task detail drawer linking the managed session,
   workspace Files/Diff tabs, approvals, alerts, pull request, attach-code
   rotation and checkpoint export. A lazy Pi Web history browser
   (`/console/history`, deep-linkable per session) lists historical sessions
@@ -151,7 +158,7 @@ Implemented and exercised by the black-box test suite:
   state/machine/session/keyword filters; and a Checkpoints page with task
   export, neutral payload inspection and destination-machine import with a
   link to the imported session. `/console/audit` and `/console/gates` are
-  aliases. The legacy v1 page is retired: `/` serves the v2 console, the old
+  aliases. The v1 Web page is retired: `/` serves the v2 console, the old
   `/app.js` and `/app.css` routes return 404, and the v1 sources under
   `src/hub/web/` remain untouched for reference. CTest includes a
   `frontend_assets` check for the built bundle.
@@ -755,8 +762,9 @@ clipboard before acknowledging it through `/inbox/ack`.
   dedicated OS account and apply host-level filesystem, network or container
   isolation appropriate to the threat model.
 - Managed ACP runtimes inherit the machine's Pi profile. To avoid duplicate
-  observation ingestion, disable the legacy Agent Hub Pi extension in the
-  profile used by managed runtimes (or do not export `AGENT_HUB_INGEST_URL` /
+  observation ingestion, disable the Agent Hub Pi extension used for
+  external/attach observation in the profile used by managed runtimes (or do
+  not export `AGENT_HUB_INGEST_URL` /
   `AGENT_HUB_INGEST_TOKEN` into that environment) and do not assume a clean
   default profile. Configure quiet startup where the adapter supports it so
   startup prelude text does not pollute conversation items.
@@ -768,8 +776,8 @@ clipboard before acknowledging it through `/inbox/ack`.
   worker reconnects and replays pending items against the existing session
   records. Prune terminal-session items with `--session-item-retention-ms`
   (default 30 days, `0` disables); active sessions are never pruned.
-- The v2 console is served at `/` and `/console`; the legacy v1 page and its
-  `/app.js` and `/app.css` routes are retired and return 404. Existing JSON
+- The v2 console is served at `/` and `/console`; the retired v1 Web page and
+  its `/app.js` and `/app.css` routes return 404. Existing JSON
   operator APIs, worker ingestion endpoints and Pi/Kilocode loopback
   integrations are unchanged by the console migration.
 

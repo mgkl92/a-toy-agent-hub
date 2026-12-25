@@ -280,9 +280,9 @@ export function ActivityPage({
               Activity
             </h1>
             <p className="mt-1 text-xs text-slate-500">
-              Audit and activity search across telemetry events from observed sessions and hub audit
-              sources. Select an observed session in Sessions or filter by machine and session for a
-              live session view.
+              Audit and activity search across telemetry events from observed/attached sessions and
+              hub audit sources. Select a session in Observed sessions or filter by machine and
+              session for a live session view.
             </p>
           </div>
           <button
@@ -464,7 +464,7 @@ export function ActivityPage({
             <p className="mt-1 text-xs text-slate-500">
               {activeFilters
                 ? "Adjust the search or clear filters to inspect all telemetry events."
-                : "Observed sessions and hub audit actions will appear here as events arrive."}
+                : "Observed/attached sessions and hub audit actions will appear here as events arrive."}
             </p>
           </div>
         ) : (

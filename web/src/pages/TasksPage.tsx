@@ -183,8 +183,8 @@ export function TasksPage({
         <div className="min-w-0">
           <h1 className="text-sm font-semibold text-slate-100">Task board</h1>
           <p className="truncate text-[11px] text-slate-500">
-            {tasks.length} {tasks.length === 1 ? "task" : "tasks"} · managed sessions and legacy
-            task queue
+            {tasks.length} {tasks.length === 1 ? "task" : "tasks"} · managed sessions, CLI launch
+            and attach integrations
           </p>
         </div>
         <div className="flex items-center gap-1.5">

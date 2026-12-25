@@ -49,13 +49,22 @@ available, `ctest` includes `repo_hygiene`.
   bounded per-client send queues, and all SQLite access goes through
   `Store`'s single database worker thread behind a bounded queue. HTTP/WS
   handlers never touch SQLite directly and await snapshots asynchronously.
-- UI assets live in `src/hub/web/` and are embedded at build time by
-  `cmake/embed_asset.cmake`; never serve files from disk by request path.
+- UI source lives in `web/` (typed Preact/Vite/Tailwind, built and embedded
+  at build time by `cmake/embed_asset.cmake`); never serve files from disk by
+  request path. `src/hub/web/` keeps the retired v1 Web page for reference
+  only and is not built or served.
 
 ## Scope and commits
 
 - Product scope, contracts and out-of-scope items live in
   `.scratch/agent-hub/spec.md`; update it when an implementation decision
   changes the contracts.
+- Integration architecture lives in
+  `.scratch/agent-hub/integration-architecture.md`: ACP managed, CLI launch
+  and external/attach integrations are all first-class supported paths. Use
+  "legacy" only for the retired v1 Web page/assets (`src/hub/web/`) or
+  historical pre-v2 contracts; never for external/attach integrations, CLI
+  launch, observed/attached sessions or loopback ingest. Do not remove
+  loopback ingest/attach/messages/inbox or the Pi/Kilocode adapters.
 - Commit messages: Conventional Commit title (`<type>(<scope>): <summary>`),
   then a blank line and `-` bullet summary lines.

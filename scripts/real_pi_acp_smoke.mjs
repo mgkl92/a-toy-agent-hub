@@ -46,9 +46,9 @@ Prompt options:
 Other:
   -h, --help              Show this help
 
-Legacy AGENT_HUB_INGEST_URL, AGENT_HUB_INGEST_TOKEN and AGENT_HUB_SESSION_ID
-variables are removed from the adapter environment to avoid duplicate
-observation ingestion.
+Agent Hub observation ingestion variables AGENT_HUB_INGEST_URL,
+AGENT_HUB_INGEST_TOKEN and AGENT_HUB_SESSION_ID are removed from the adapter
+environment to avoid duplicate observation ingestion.
 `;
 }
 
@@ -532,7 +532,7 @@ async function main() {
   }
   if (stripped.length > 0) {
     console.error(
-      `note: removed legacy ingestion environment: ${stripped.join(', ')}`,
+      `note: removed observation ingestion environment: ${stripped.join(', ')}`,
     );
   }
 

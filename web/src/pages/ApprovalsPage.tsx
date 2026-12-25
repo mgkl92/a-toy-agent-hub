@@ -254,8 +254,8 @@ export function ApprovalsPage({
                   <ApprovalsIcon className="mx-auto h-6 w-6 text-slate-600" />
                   <p className="mt-2 text-sm font-medium text-slate-300">No pending approvals</p>
                   <p className="mt-1 text-xs text-slate-500">
-                    No gates yet. Permission requests from managed sessions and legacy tasks appear
-                    here.
+                    No gates yet. Permission requests from managed sessions, CLI launch tasks and
+                    attached integrations appear here.
                   </p>
                 </div>
               ) : (

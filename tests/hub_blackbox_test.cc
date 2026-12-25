@@ -1803,7 +1803,7 @@ TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
   EXPECT_EQ(response.status, 404u);
   ASSERT_TRUE(HttpRequest(port_, "GET", "/app.css", "", {}, &response));
   EXPECT_EQ(response.status, 404u);
-  ASSERT_TRUE(HttpRequest(port_, "GET", "/legacy", "", {}, &response));
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/v1", "", {}, &response));
   EXPECT_EQ(response.status, 404u);
 
   ASSERT_TRUE(HttpRequest(port_, "GET", "/console", "", {}, &response));
@@ -2214,14 +2214,14 @@ TEST_F(HubBlackBoxTest, HelloValidationAndVersionRefusal) {
   EXPECT_FALSE(version_worker.Recv(&frame));
 
   // A full protocol v1 hello is refused with a clear version error.
-  WsClient legacy_worker;
-  ASSERT_TRUE(ConnectWorker(&legacy_worker, kWorkerTokenA));
-  ASSERT_TRUE(legacy_worker.Send(MakeHello("machine-a", 1)));
-  ASSERT_TRUE(legacy_worker.Recv(&frame));
-  const boost::json::object legacy_error = ParseObject(frame);
-  EXPECT_EQ(StringField(legacy_error, "type"), "error");
-  EXPECT_EQ(StringField(legacy_error, "code"), "unsupported_version");
-  EXPECT_FALSE(legacy_worker.Recv(&frame));
+  WsClient v1_worker;
+  ASSERT_TRUE(ConnectWorker(&v1_worker, kWorkerTokenA));
+  ASSERT_TRUE(v1_worker.Send(MakeHello("machine-a", 1)));
+  ASSERT_TRUE(v1_worker.Recv(&frame));
+  const boost::json::object v1_error = ParseObject(frame);
+  EXPECT_EQ(StringField(v1_error, "type"), "error");
+  EXPECT_EQ(StringField(v1_error, "code"), "unsupported_version");
+  EXPECT_FALSE(v1_worker.Recv(&frame));
 
   // machine_id in hello must match the bearer token's machine.
   WsClient mismatch_worker;
@@ -10153,24 +10153,24 @@ TEST_F(HubBlackBoxTest, ManagedTaskLaunchLinksSessionWorkspaceAndDetail) {
   EXPECT_EQ(StringField(listed, "session_state"), "idle");
   EXPECT_EQ(StringField(listed, "workspace_state"), "ready");
 
-  // Legacy task creation without a mode stays on the launch path.
-  boost::json::object legacy_body;
-  legacy_body["title"] = "Legacy task";
-  legacy_body["goal"] = "legacy work";
-  legacy_body["repo"] = "demo";
-  legacy_body["base_ref"] = "main";
-  legacy_body["required_capabilities"] = boost::json::array();
-  boost::json::array scopes;
-  scopes.push_back("src/**");
-  legacy_body["path_scope"] = std::move(scopes);
-  ASSERT_TRUE(PostApi(cookie, "/api/tasks", protocol::SerializeJson(legacy_body),
+  // Default task creation without a mode stays on the CLI launch path.
+  boost::json::object launch_body;
+  launch_body["title"] = "Launch task";
+  launch_body["goal"] = "launch work";
+  launch_body["repo"] = "demo";
+  launch_body["base_ref"] = "main";
+  launch_body["required_capabilities"] = boost::json::array();
+  boost::json::array launch_scopes;
+  launch_scopes.push_back("src/**");
+  launch_body["path_scope"] = std::move(launch_scopes);
+  ASSERT_TRUE(PostApi(cookie, "/api/tasks", protocol::SerializeJson(launch_body),
                       &response));
   ASSERT_EQ(response.status, 200u) << response.body;
-  const boost::json::object legacy_task =
+  const boost::json::object launch_task =
       ObjectField(ParseObject(response.body), "task");
-  EXPECT_EQ(StringField(legacy_task, "execution_mode"), "launch");
-  EXPECT_EQ(StringField(legacy_task, "state"), "pending");
-  EXPECT_EQ(StringField(legacy_task, "owner_session"), "");
+  EXPECT_EQ(StringField(launch_task, "execution_mode"), "launch");
+  EXPECT_EQ(StringField(launch_task, "state"), "pending");
+  EXPECT_EQ(StringField(launch_task, "owner_session"), "");
 
   // Unknown task detail returns a structured 404.
   ASSERT_TRUE(GetApi(cookie, "/api/tasks/999999", &response));

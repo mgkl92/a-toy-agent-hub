@@ -2,6 +2,15 @@
 
 Status: ready-for-agent
 
+> Integration terminology (post-M5): the three supported integration paths are
+> first-class: ACP managed sessions, CLI launch, and external/attach
+> integrations (see [integration-architecture.md](integration-architecture.md)).
+> Earlier drafts called the Pi/Kilocode external/attach path "legacy
+> observation"; that label was a historical misnomer, not a deprecation. Only
+> the retired v1 Web page and assets are legacy. Loopback ingest, attach,
+> messages/inbox and observed/attached sessions remain supported and must not
+> be removed.
+
 ## Problem Statement
 
 The owner runs coding agents on several personal machines connected by
@@ -44,9 +53,9 @@ SQLite ledger, authentication and existing coordination primitives.
   managed session conversations from persisted items plus live deltas, shows a
   read-only file tree and diff for the session's workspace, and includes a
   task board that links tasks to sessions, approvals and files.
-- The legacy observation path (Pi extension and Kilocode attach mode) stays
-  available and read-only; it is no longer the primary way to control an
-  agent. Observed sessions and managed sessions are distinguishable in the
+- The external/attach integration path (Pi extension and Kilocode attach
+  mode) stays available and read-only; it is not the primary managed control
+  path. Observed sessions and managed sessions are distinguishable in the
   ledger.
 
 M0 proves the ACP path with a real Pi runtime, freezes the contracts below,
@@ -167,8 +176,9 @@ result.
 41. As a maintainer, I want protocol version 2 with explicit capability
     negotiation and a clean rejection of old workers, so that new runtime
     frames do not corrupt v1 implementations.
-42. As a maintainer, I want legacy observation ingestion, task attachment and
-    agent messaging to keep working through their existing loopback endpoints,
+42. As a maintainer, I want external/attach observation ingestion, task
+    attachment and agent messaging to keep working through their existing
+    loopback endpoints,
     so that deploying v2 does not break current Pi or Kilocode use.
 43. As a maintainer, I want a deterministic fake ACP agent that exercises
     streaming, tool updates, cancellation, permission requests and errors, so
@@ -202,8 +212,9 @@ result.
 
 - **Managed session**: a session whose ACP runtime process and worktree are
   owned by a worker and controlled through hub APIs.
-- **Observed session**: a session created from legacy Pi/Kilocode ingestion or
-  attach tasks; it is read-only and cannot receive ACP control commands.
+- **Observed session**: a session created from Pi/Kilocode external/attach
+  ingestion or attach tasks; it is read-only and cannot receive ACP control
+  commands.
 - **Workspace**: one hub-visible record for a worker-local working directory
   isolated as a Git worktree. The hub stores an opaque identifier, repo name,
   base ref, branch and lifecycle state; it never stores the host absolute path.
@@ -327,8 +338,8 @@ result.
 - Runtime processes are supervised with a dedicated bidirectional process
   transport, bounded stdout/stderr buffers, request timeouts, process-group or
   job-object termination and graceful close. Existing one-shot output-capture
-  execution remains for legacy tasks and git commands.
-- The worker must isolate managed runtimes from the legacy observation
+  execution remains for CLI launch tasks and git commands.
+- The worker must isolate managed runtimes from the external/attach observation
   extension/profile where possible, or document and detect duplicate event
   reporting. Managed runtime credentials use the operator's configured local
   profile.
@@ -373,7 +384,7 @@ result.
 ### Protocol and API contracts
 
 - Wire protocol version becomes 2. Hub and worker require exact version match;
-  mismatched peers are rejected with a clear version error. Legacy loopback
+  mismatched peers are rejected with a clear version error. Existing loopback
   observation endpoints on the worker remain unchanged for observed sessions.
 - New worker/hub runtime frames use correlation identifiers for commands and
   acknowledgements. Hub-to-worker runtime commands cover workspace/session
@@ -443,7 +454,7 @@ result.
   routed through the same runtime/workspace manager; session-scoped permission
   gates surfaced in the approval UI.
 - **M4 — console migration**: migrate machines, alerts, messages, leases/gates,
-  checkpoints and legacy activity views into the new shell; responsive polish
+  checkpoints and existing activity views into the new shell; responsive polish
   and theme; retire the v1 page.
 - **M5 — hardening and delivery**: worker crash/restart behavior, backpressure,
   grace and item retention, protocol upgrade tests, Windows/Linux packaging
@@ -466,8 +477,8 @@ result.
   The console must represent it without corrupting the message stream, and
   managed runtime configuration should support quiet startup where available.
 - The runtime inherits user Pi settings/extensions; managed runtime deployment
-  must avoid duplicate observation ingestion by the legacy Agent Hub Pi
-  extension and must not assume a clean default profile.
+  must avoid duplicate observation ingestion by the Agent Hub Pi extension and
+  must not assume a clean default profile.
 
 ## Testing Decisions
 
@@ -515,7 +526,7 @@ result.
   new UI loads asset shells and existing static assertions cover key controls
   and client-side helpers. Browser automation is out of scope for M0/M1 and
   can be added when the migrated UI stabilizes.
-- **Compatibility tests**: protocol version mismatch is rejected; legacy Pi
+- **Compatibility tests**: protocol version mismatch is rejected; Pi
   observation and Kilocode attach/ingest tests keep passing; v1 snapshots and
   actions remain available throughout migration.
 
@@ -532,7 +543,7 @@ result.
 - Session load/resume after worker restart, session fork/delete native
   semantics, and automatic worktree cleanup.
 - Managed runtimes other than ACP-configured agents in the first MVP; Kilocode
-  remains on its legacy attach path until it exposes a suitable CLI/ACP
+  remains on its external/attach path until it exposes a suitable CLI/ACP
   adapter.
 - Model provider proxying, API key storage in the hub, or automatic runtime
   package installation from the hub.
@@ -551,7 +562,7 @@ result.
   tracker configuration or triage vocabulary configured; the spec is stored
   locally with status `ready-for-agent`. Run `/setup-matt-pocock-skills` before
   publishing specs or tickets to a tracker.
-- Legacy v1 contracts remain in the existing spec until the v2 milestones land;
+- Existing v1 contracts remain in the existing spec until the v2 milestones land;
   where this PRD changes a contract (frontend build chain, new protocol version,
   managed session ownership, separate item persistence), this PRD supersedes
   for v2 work.
@@ -559,11 +570,11 @@ result.
   adapter compatibility explicitly; a direct Pi RPC bridge remains a fallback
   if the adapter becomes incompatible.
 - The M0 probes avoided printing tokens. The first real Pi probe inherited
-  the host Pi profile (including its legacy Agent Hub extension configuration)
+  the host Pi profile (including its Agent Hub extension configuration)
   and ingestion environment; the follow-up cancellation probe removed the
-  legacy ingestion environment variables and observed the Agent Hub extension
+  observation ingestion environment variables and observed the Agent Hub extension
   load from that profile and warn when its token was absent. Managed runtime
-  deployment should isolate or disable duplicate legacy hooks in the Pi
+  deployment should isolate or disable duplicate observation hooks in the Pi
   profile used for managed sessions.
 - Seam check for the user: M0/M1 tests stay at the existing process-level
   black-box seam (real hub/worker binaries plus fake ACP subprocess), with the

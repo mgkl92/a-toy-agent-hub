@@ -54,9 +54,9 @@ function executionModeLabel(mode: string): string {
     return "Managed session";
   }
   if (mode === "attach") {
-    return "Legacy attach";
+    return "External attach";
   }
-  return "Legacy launch";
+  return "CLI launch";
 }
 
 function GateRow({ gate }: { gate: Gate }) {
@@ -495,8 +495,10 @@ export function TaskDetailDrawer({
                 ) : (
                   <p className="mt-2 text-xs leading-relaxed text-slate-400">
                     {detail.owner_session
-                      ? `Linked to legacy session ${shortId(detail.owner_session, 32)}.`
-                      : "This legacy task is not linked to a managed session. It uses the worker task queue and runtime command path."}
+                      ? `Linked to session ${shortId(detail.owner_session, 32)} (${executionModeLabel(detail.execution_mode)}).`
+                      : detail.execution_mode === "attach"
+                        ? "This external/attach task binds an external runtime session through an attach code. It is not linked to a managed session."
+                        : "This CLI launch task is not linked to a managed session. It uses the worker task queue and runtime command path."}
                   </p>
                 )}
               </section>
