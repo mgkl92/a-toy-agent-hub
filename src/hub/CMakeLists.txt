@@ -1,4 +1,5 @@
 set(HUB_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+find_package(ZLIB REQUIRED)
 set(HUB_FRONTEND_DIR "${PROJECT_SOURCE_DIR}/web")
 set(HUB_WEBAPP_DIR "${CMAKE_CURRENT_BINARY_DIR}/webapp")
 set(HUB_FRONTEND_STAMP "${CMAKE_CURRENT_BINARY_DIR}/webapp_node_modules.stamp")
@@ -114,6 +115,7 @@ target_link_libraries(agent_hub_hub
     Boost::json
     OpenSSL::SSL
     OpenSSL::Crypto
+    ZLIB::ZLIB
     glog::glog
     Threads::Threads
 )

@@ -575,7 +575,10 @@ Pi Web history pages. Pi Web history is lazy/read-only: the worker reads its
 local `pi-web-session-index.json` and `sessions/**.jsonl` on demand when
 started with `--pi-web-dir`; the hub stores nothing and proxies bounded list
 and reverse-paginated message reads (`GET /api/history/sessions` and `GET
-/api/history/sessions/{id}/messages`). Activity accepts free-text search and
+/api/history/sessions/{id}/messages`). Console JS/CSS assets and JSON API
+responses are gzip-compressed when `Accept-Encoding: gzip` is sent; static
+assets carry ETags and answer conditional requests with 304 Not Modified.
+Activity accepts free-text search and
 machine/session/task filters backed by the hub's FTS index and a live event
 tail; Alerts support state, type, machine/session keyword filters with
 `View session` / `View task` navigation; Messages supports operator sends

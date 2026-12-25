@@ -25,6 +25,10 @@ struct HttpResponse {
   std::string body;
   std::string set_cookie;
   std::string content_type;
+  std::string content_encoding;
+  std::string etag;
+  std::string cache_control;
+  std::string vary;
 };
 
 // Blocking HTTP/1.1 request against 127.0.0.1:port. Used by the black-box

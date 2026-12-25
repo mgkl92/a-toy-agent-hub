@@ -1901,6 +1901,57 @@ TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
   EXPECT_EQ(response.status, 404u);
 }
 
+TEST_F(HubBlackBoxTest, ConsoleAssetsSupportGzipAndConditionalGet) {
+  HttpResponse identity;
+  ASSERT_TRUE(
+      HttpRequest(port_, "GET", "/console/assets/app.js", "", {}, &identity));
+  EXPECT_EQ(identity.status, 200u);
+  EXPECT_TRUE(identity.content_encoding.empty());
+  EXPECT_EQ(identity.cache_control, "no-cache");
+  EXPECT_FALSE(identity.etag.empty());
+  EXPECT_EQ(identity.vary, "Accept-Encoding");
+
+  HttpResponse compressed;
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/console/assets/app.js", "",
+                          {{"Accept-Encoding", "gzip"}}, &compressed));
+  EXPECT_EQ(compressed.status, 200u);
+  EXPECT_EQ(compressed.content_encoding, "gzip");
+  EXPECT_EQ(compressed.content_type, "text/javascript; charset=utf-8");
+  EXPECT_EQ(compressed.cache_control, "no-cache");
+  EXPECT_EQ(compressed.vary, "Accept-Encoding");
+  EXPECT_NE(compressed.etag, identity.etag);
+  EXPECT_NE(compressed.etag.find("-gzip"), std::string::npos);
+  EXPECT_LT(compressed.body.size(), identity.body.size());
+  ASSERT_GE(compressed.body.size(), 2u);
+  EXPECT_EQ(static_cast<unsigned char>(compressed.body[0]), 0x1fu);
+  EXPECT_EQ(static_cast<unsigned char>(compressed.body[1]), 0x8bu);
+
+  HttpResponse revalidated;
+  ASSERT_TRUE(HttpRequest(
+      port_, "GET", "/console/assets/app.js", "",
+      {{"Accept-Encoding", "gzip"}, {"If-None-Match", compressed.etag}},
+      &revalidated));
+  EXPECT_EQ(revalidated.status, 304u);
+  EXPECT_TRUE(revalidated.body.empty());
+  EXPECT_EQ(revalidated.etag, compressed.etag);
+  EXPECT_EQ(revalidated.cache_control, "no-cache");
+
+  HttpResponse refused_gzip;
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/console/assets/app.js", "",
+                          {{"Accept-Encoding", "gzip;q=0"}}, &refused_gzip));
+  EXPECT_EQ(refused_gzip.status, 200u);
+  EXPECT_TRUE(refused_gzip.content_encoding.empty());
+  EXPECT_EQ(refused_gzip.etag, identity.etag);
+  EXPECT_EQ(refused_gzip.body, identity.body);
+
+  HttpResponse css;
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/console/assets/app.css", "",
+                          {{"Accept-Encoding", "br, gzip;q=0.5"}}, &css));
+  EXPECT_EQ(css.status, 200u);
+  EXPECT_EQ(css.content_encoding, "gzip");
+  EXPECT_EQ(css.content_type, "text/css; charset=utf-8");
+}
+
 TEST_F(HubBlackBoxTest, LoginIssuesHttpOnlyCookie) {
   HttpResponse response;
   ASSERT_TRUE(HttpRequest(port_, "POST", "/api/login",
@@ -10552,6 +10603,23 @@ TEST_F(HubBlackBoxTest, PiWebHistoryListsAndReadsLazily) {
       StringField(large_assistant, "text");
   EXPECT_LE(bounded_text.size(), protocol::kMaxPiWebHistoryTextBytes);
   EXPECT_NE(bounded_text.find("[truncated]"), std::string::npos);
+
+  HttpResponse compressed;
+  ASSERT_TRUE(HubRequest(
+      port_, "GET",
+      "/api/history/sessions/" + id_two +
+          "/messages?machine_id=machine-a&limit=10",
+      "",
+      {{"Cookie", "agent_hub_session=" + cookie},
+       {"Accept-Encoding", "gzip"}},
+      &compressed));
+  EXPECT_EQ(compressed.status, 200u);
+  EXPECT_EQ(compressed.content_encoding, "gzip");
+  EXPECT_EQ(compressed.vary, "Accept-Encoding");
+  EXPECT_LT(compressed.body.size(), response.body.size());
+  ASSERT_GE(compressed.body.size(), 2u);
+  EXPECT_EQ(static_cast<unsigned char>(compressed.body[0]), 0x1fu);
+  EXPECT_EQ(static_cast<unsigned char>(compressed.body[1]), 0x8bu);
 
   ASSERT_TRUE(GetApi(cookie,
                      "/api/history/sessions?machine_id=machine-a&limit=201",

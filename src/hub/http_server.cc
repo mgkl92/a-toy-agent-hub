@@ -8,15 +8,19 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <zlib.h>
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/awaitable.hpp>
@@ -87,11 +91,161 @@ constexpr auto kForgeWaitTimeout = std::chrono::seconds(15);
 constexpr char kServerName[] = "agent-hub";
 constexpr char kSessionCookieName[] = "agent_hub_session";
 
+constexpr std::size_t kMinCompressBytes = 512;
+
+std::string_view TrimAsciiWhitespace(std::string_view text) {
+  while (!text.empty()) {
+    const unsigned char front = static_cast<unsigned char>(text.front());
+    if (front != ' ' && front != '\t' && front != '\r' && front != '\n') {
+      break;
+    }
+    text.remove_prefix(1);
+  }
+  while (!text.empty()) {
+    const unsigned char back = static_cast<unsigned char>(text.back());
+    if (back != ' ' && back != '\t' && back != '\r' && back != '\n') {
+      break;
+    }
+    text.remove_suffix(1);
+  }
+  return text;
+}
+
+bool AsciiEqualsIgnoreCase(std::string_view left, std::string_view right) {
+  if (left.size() != right.size()) {
+    return false;
+  }
+  for (std::size_t i = 0; i < left.size(); ++i) {
+    const unsigned char a = static_cast<unsigned char>(left[i]);
+    const unsigned char b = static_cast<unsigned char>(right[i]);
+    const auto lower = [](unsigned char value) -> unsigned char {
+      return value >= 'A' && value <= 'Z'
+                 ? static_cast<unsigned char>(value - 'A' + 'a')
+                 : value;
+    };
+    if (lower(a) != lower(b)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsZeroQuality(std::string_view value) {
+  bool saw_digit = false;
+  bool saw_nonzero = false;
+  for (const char c : value) {
+    if (c == '.') {
+      continue;
+    }
+    if (c < '0' || c > '9') {
+      return true;
+    }
+    saw_digit = true;
+    if (c != '0') {
+      saw_nonzero = true;
+    }
+  }
+  return !saw_digit || !saw_nonzero;
+}
+
+bool ClientAcceptsGzip(const http::request<http::string_body>& request) {
+  const auto it = request.find(http::field::accept_encoding);
+  if (it == request.end()) {
+    return false;
+  }
+  std::string_view header = it->value();
+  bool gzip_seen = false;
+  bool gzip_allowed = false;
+  bool wildcard_allowed = false;
+  while (!header.empty()) {
+    const std::size_t comma = header.find(',');
+    const std::string_view item = TrimAsciiWhitespace(
+        header.substr(0, comma == std::string_view::npos ? header.size()
+                                                        : comma));
+    if (comma == std::string_view::npos) {
+      header = {};
+    } else {
+      header.remove_prefix(comma + 1);
+    }
+    if (item.empty()) {
+      continue;
+    }
+    const std::size_t semicolon = item.find(';');
+    const std::string_view coding = TrimAsciiWhitespace(
+        item.substr(0, semicolon == std::string_view::npos
+                           ? item.size()
+                           : semicolon));
+    bool quality_allowed = true;
+    std::size_t pos = semicolon == std::string_view::npos
+                          ? item.size()
+                          : semicolon + 1;
+    while (pos < item.size()) {
+      const std::size_t next = item.find(';', pos);
+      const std::string_view param = TrimAsciiWhitespace(item.substr(
+          pos, next == std::string_view::npos ? item.size() - pos
+                                              : next - pos));
+      if (param.size() >= 2 && AsciiEqualsIgnoreCase(param.substr(0, 2),
+                                                      "q=")) {
+        quality_allowed =
+            !IsZeroQuality(TrimAsciiWhitespace(param.substr(2)));
+      }
+      pos = next == std::string_view::npos ? item.size() : next + 1;
+    }
+    if (AsciiEqualsIgnoreCase(coding, "gzip")) {
+      gzip_seen = true;
+      gzip_allowed = quality_allowed;
+    } else if (coding == "*") {
+      wildcard_allowed = quality_allowed;
+    }
+  }
+  return gzip_seen ? gzip_allowed : wildcard_allowed;
+}
+
+std::optional<std::string> GzipCompress(std::string_view input) {
+  if (input.size() > std::numeric_limits<uInt>::max()) {
+    return std::nullopt;
+  }
+  z_stream stream{};
+  if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
+                   MAX_WBITS + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+    return std::nullopt;
+  }
+  stream.next_in = reinterpret_cast<Bytef*>(
+      const_cast<char*>(input.data()));
+  stream.avail_in = static_cast<uInt>(input.size());
+  const uLong bound =
+      deflateBound(&stream, static_cast<uLong>(input.size()));
+  std::string output;
+  output.resize(static_cast<std::size_t>(bound));
+  stream.next_out = reinterpret_cast<Bytef*>(output.data());
+  stream.avail_out = static_cast<uInt>(output.size());
+  const int result = deflate(&stream, Z_FINISH);
+  if (result != Z_STREAM_END) {
+    deflateEnd(&stream);
+    return std::nullopt;
+  }
+  const std::size_t produced = output.size() - stream.avail_out;
+  deflateEnd(&stream);
+  output.resize(produced);
+  return output;
+}
+
 http::response<http::string_body> MakeJsonResponse(
     http::status status, const json::value& body,
     const http::request<http::string_body>& request) {
-  return common::MakeJsonResponse(status, body, request, kServerName,
-                                  request.keep_alive());
+  http::response<http::string_body> response = common::MakeJsonResponse(
+      status, body, request, kServerName, request.keep_alive());
+  response.set(http::field::vary, "Accept-Encoding");
+  if (response.body().size() >= kMinCompressBytes &&
+      ClientAcceptsGzip(request)) {
+    auto compressed = GzipCompress(response.body());
+    if (compressed.has_value() && compressed->size() < response.body().size()) {
+      response.body() = std::move(*compressed);
+      response.set(http::field::content_encoding, "gzip");
+      response.prepare_payload();
+    }
+  }
+  return response;
 }
 
 http::response<http::string_body> MakeErrorResponse(
@@ -101,15 +255,94 @@ http::response<http::string_body> MakeErrorResponse(
                                    request.keep_alive());
 }
 
+struct CachedAsset {
+  std::string gzip_body;
+  std::string etag_identity;
+  std::string etag_gzip;
+};
+
+CachedAsset BuildCachedAsset(std::string_view body) {
+  CachedAsset asset;
+  const std::string hash = common::Sha256Digest::Compute(body).ToHex();
+  asset.etag_identity = "\"" + hash + "\"";
+  auto compressed = GzipCompress(body);
+  if (compressed.has_value() && compressed->size() < body.size()) {
+    asset.gzip_body = std::move(*compressed);
+    asset.etag_gzip = "\"" + hash + "-gzip\"";
+  }
+  return asset;
+}
+
+const CachedAsset& ConsoleAppJsAsset() {
+  static const CachedAsset asset = BuildCachedAsset(kConsoleAppJs);
+  return asset;
+}
+
+const CachedAsset& ConsoleAppCssAsset() {
+  static const CachedAsset asset = BuildCachedAsset(kConsoleAppCss);
+  return asset;
+}
+
+bool IfNoneMatchMatches(std::string_view header, std::string_view etag) {
+  while (!header.empty()) {
+    const std::size_t comma = header.find(',');
+    std::string_view candidate = TrimAsciiWhitespace(
+        header.substr(0, comma == std::string_view::npos ? header.size()
+                                                        : comma));
+    if (comma == std::string_view::npos) {
+      header = {};
+    } else {
+      header.remove_prefix(comma + 1);
+    }
+    if (candidate.size() >= 2 && candidate.substr(0, 2) == "W/") {
+      candidate.remove_prefix(2);
+    }
+    if (candidate == "*" || candidate == etag) {
+      return true;
+    }
+  }
+  return false;
+}
+
 http::response<http::string_body> MakeAssetResponse(
     std::string_view body, std::string_view content_type,
+    const CachedAsset* cache,
     const http::request<http::string_body>& request) {
+  const bool use_gzip = cache != nullptr && !cache->gzip_body.empty() &&
+                        ClientAcceptsGzip(request);
+  if (cache != nullptr) {
+    const std::string& etag =
+        use_gzip ? cache->etag_gzip : cache->etag_identity;
+    const auto inm = request.find(http::field::if_none_match);
+    if (inm != request.end() && IfNoneMatchMatches(inm->value(), etag)) {
+      http::response<http::string_body> response{
+          http::status::not_modified, request.version()};
+      response.set(http::field::server, kServerName);
+      response.set(http::field::cache_control, "no-cache");
+      response.set(http::field::etag, etag);
+      response.set(http::field::vary, "Accept-Encoding");
+      response.keep_alive(request.keep_alive());
+      response.prepare_payload();
+      return response;
+    }
+  }
   http::response<http::string_body> response{http::status::ok,
                                              request.version()};
   response.set(http::field::server, kServerName);
   response.set(http::field::content_type, content_type);
-  response.set(http::field::cache_control, "no-store");
-  response.body() = std::string(body);
+  response.set(http::field::cache_control,
+               cache == nullptr ? "no-store" : "no-cache");
+  if (cache != nullptr) {
+    response.set(http::field::etag,
+                 use_gzip ? cache->etag_gzip : cache->etag_identity);
+    response.set(http::field::vary, "Accept-Encoding");
+  }
+  if (use_gzip) {
+    response.set(http::field::content_encoding, "gzip");
+    response.body() = cache->gzip_body;
+  } else {
+    response.body() = std::string(body);
+  }
   response.keep_alive(request.keep_alive());
   response.prepare_payload();
   return response;
@@ -5407,7 +5640,8 @@ HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
                                   request);
     }
     co_return MakeAssetResponse(kConsoleIndexHtml,
-                                "text/html; charset=utf-8", request);
+                                "text/html; charset=utf-8", nullptr,
+                                request);
   }
 
   if (path == "/console" || path.starts_with("/console/")) {
@@ -5418,18 +5652,20 @@ HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
     }
     if (path == "/console/assets/app.js") {
       co_return MakeAssetResponse(kConsoleAppJs,
-                                  "text/javascript; charset=utf-8", request);
+                                  "text/javascript; charset=utf-8",
+                                  &ConsoleAppJsAsset(), request);
     }
     if (path == "/console/assets/app.css") {
       co_return MakeAssetResponse(kConsoleAppCss, "text/css; charset=utf-8",
-                                  request);
+                                  &ConsoleAppCssAsset(), request);
     }
     if (path.starts_with("/console/assets")) {
       co_return MakeErrorResponse(http::status::not_found, "not_found",
                                   "asset not found", request);
     }
     co_return MakeAssetResponse(kConsoleIndexHtml,
-                                "text/html; charset=utf-8", request);
+                                "text/html; charset=utf-8", nullptr,
+                                request);
   }
 
   if (is_post && path == "/api/login") {

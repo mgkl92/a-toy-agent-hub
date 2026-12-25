@@ -12,6 +12,7 @@
     "boost-system",
     "glog",
     "gtest",
-    "openssl"
+    "openssl",
+    "zlib"
   ]
 }

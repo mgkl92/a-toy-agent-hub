@@ -161,6 +161,28 @@ bool PerformRequest(Stream& stream,
   if (content_type_it != response.end()) {
     out->content_type = std::string(content_type_it->value());
   }
+  out->content_encoding.clear();
+  const auto content_encoding_it =
+      response.find(http::field::content_encoding);
+  if (content_encoding_it != response.end()) {
+    out->content_encoding = std::string(content_encoding_it->value());
+  }
+  out->etag.clear();
+  const auto etag_it = response.find(http::field::etag);
+  if (etag_it != response.end()) {
+    out->etag = std::string(etag_it->value());
+  }
+  out->cache_control.clear();
+  const auto cache_control_it =
+      response.find(http::field::cache_control);
+  if (cache_control_it != response.end()) {
+    out->cache_control = std::string(cache_control_it->value());
+  }
+  out->vary.clear();
+  const auto vary_it = response.find(http::field::vary);
+  if (vary_it != response.end()) {
+    out->vary = std::string(vary_it->value());
+  }
   return true;
 }
 
