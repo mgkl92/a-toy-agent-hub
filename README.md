@@ -69,7 +69,13 @@ Implemented and exercised by the black-box test suite:
   back to the worker. Worker item upserts use a durable outbox with
   `session_item_ack` deduplication and replay on reconnect; ephemeral
   `session_delta` frames, `session_turn_completed` and `session_lost` update
-  hub state.
+  hub state. Workers advertise optional `adapter` and session
+  `capabilities` metadata on runtime descriptors; the hub persists effective
+  adapter/capabilities on managed sessions (schema v9 additive columns),
+  projects capabilities on observed sessions and tasks, and returns
+  `409 capability_not_supported` when a managed route or permission request
+  exceeds the advertised adapter capabilities. Console controls and workspace
+  views follow these capabilities with adapter defaults for older snapshots.
 - Workspace files and lifecycle (M2): hub-to-worker v2 frames relay
   `workspace_list`, `workspace_read`, `workspace_git_status`,
   `workspace_git_diff` and `workspace_remove`, addressed only by workspace id
@@ -127,7 +133,7 @@ Implemented and exercised by the black-box test suite:
   persistent navigation shell (primary Sessions, Tasks, Machines, Approvals and
   secondary Operations entries for Activity/Audit, Alerts, Leases, Messages and
   Checkpoints; no v1 link), a separate read-only Observed sessions list for
-  external/attached telemetry records with links to Activity and operator
+  external/attached telemetry records with capability-gated links to Activity and operator
   messaging,
   managed session creation for Git worktree or scratch workspaces, durable
   conversation items with cursor pagination and live
