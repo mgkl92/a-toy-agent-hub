@@ -10259,6 +10259,21 @@ TEST_F(HubBlackBoxTest, RuntimeAdapterCapabilitiesAndGates) {
   EXPECT_EQ(StringField(detail.as_object(), "adapter"), "external-attach");
   EXPECT_FALSE(BoolField(ObjectField(detail.as_object(), "capabilities"),
                          "can_prompt"));
+
+  protocol::PermissionRequest permission;
+  permission.session_id = limited_id;
+  permission.permission_id = "perm-1";
+  permission.tool_call["name"] = "bash";
+  permission.options = boost::json::array{};
+  permission.risk_reason = "test capability gate";
+  ASSERT_TRUE(fake_worker.Send(
+      protocol::BuildPermissionRequestFrame(permission, "perm-gate")));
+  ASSERT_TRUE(fake_worker.Recv(&frame));
+  const boost::json::object permission_error = ParseObject(frame);
+  EXPECT_EQ(StringField(permission_error, "type"), "error");
+  EXPECT_EQ(StringField(permission_error, "code"),
+            "capability_not_supported");
+  EXPECT_EQ(StringField(permission_error, "correlation_id"), "perm-gate");
 }
 
 TEST_F(HubBlackBoxTest, ManagedSessionUiNotifications) {
