@@ -694,7 +694,26 @@ async function main() {
       child.kill();
     }
     if (removeWorkspace !== null) {
-      await rm(removeWorkspace, { recursive: true, force: true });
+      let removed = false;
+      let lastError = null;
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        try {
+          await rm(removeWorkspace, { recursive: true, force: true });
+          removed = true;
+          break;
+        } catch (error) {
+          lastError = error;
+          await new Promise((resolveWait) => {
+            setTimeout(resolveWait, 200 * (attempt + 1));
+          });
+        }
+      }
+      if (!removed) {
+        console.warn(
+          `warning: could not remove temporary workspace ` +
+            `${removeWorkspace}: ${lastError?.message ?? lastError}`,
+        );
+      }
     }
   }
   process.exitCode = exitCode;

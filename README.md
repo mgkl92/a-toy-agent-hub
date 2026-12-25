@@ -766,7 +766,10 @@ Use `--verbose` to print truncated streamed text samples and
 `--keep-workspace` to inspect the temporary workspace. The real Pi run needs a
 local Pi profile and model access, so it is intentionally not a CI gate; the
 `real_pi_smoke_script` CTest case only exercises the smoke script itself
-against `tests/fake_acp_agent.mjs` when Node is available.
+against `tests/fake_acp_agent.mjs` when Node is available. The script was also
+run explicitly on 2026-12-25 against a Windows host with Pi 1.10.0 and
+`pi-acp` 0.0.36: handshake, streaming, cancellation and clean close all
+matched the M0 observations (see `.scratch/agent-hub/m0-poc-report.md`).
 
 ## Pi extension
 

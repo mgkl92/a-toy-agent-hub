@@ -82,3 +82,22 @@ credential values were printed or written into this report.
 Proceed with ACP protocol version 1 as the managed runtime interface and keep
 the minimal operator subset frozen in the v2 MVP PRD. Use a deterministic fake
 ACP agent in CI and keep the real Pi run as an explicit compatibility smoke.
+
+## Reproducible smoke script validation (2026-12-25)
+
+- Environment: Windows host, Pi 1.10.0, `pi-acp` 0.0.36, Node.js 22.23.5.
+- Command: `node scripts/real_pi_acp_smoke.mjs --adapter-entry <temp>/pi-acp/dist/index.js --require-cancel`.
+- The script removed `AGENT_HUB_INGEST_URL`, `AGENT_HUB_INGEST_TOKEN` and
+  `AGENT_HUB_SESSION_ID` from the adapter environment to avoid duplicate legacy
+  ingestion.
+- Observations:
+  - `initialize` returned `protocolVersion: 1` with agent info `pi-acp 0.0.36`.
+  - `session/new` returned a native session id and streamed the Pi startup
+    prelude plus response as 3 `agent_message_chunk` updates (3488 characters,
+    55 thought characters, 3 usage updates), ending with `stopReason:
+    end_turn`.
+  - `session/cancel` resolved the active prompt with `stopReason: cancelled`
+    after one cancellation probe.
+  - `session/close` succeeded and the adapter exited with code 0.
+- No credentials or model text samples were printed, and the temporary
+  workspace was removed after the run.
