@@ -80,6 +80,18 @@ Implemented and exercised by the black-box test suite:
   `invalid_request`, `session_not_found`, `workspace_not_ready`,
   `workspace_busy`, `worker_timeout`, `path_outside_workspace`,
   `file_too_large`, `binary_file` and `git_error`.
+- Lazy Pi Web history browsing: operators can list historical Pi Web sessions
+  and read transcripts page by page without importing them into the hub ledger.
+  `GET /api/history/sessions?machine_id=...&offset=0&limit=50` (default 50,
+  max 200) returns metadata from the worker's Pi Web session index sorted by
+  most-recently-modified first; `GET /api/history/sessions/{session_id}/messages?machine_id=...&before_offset=...&limit=30`
+  (default 30, max 100) reads pages backward from the transcript tail and
+  returns messages oldest-to-newest with `next_before_offset`/`has_more`.
+  Transcripts are read on demand by the worker (`--pi-web-dir`), bounded per
+  line/page (text, thinking and page byte caps) and never copied into the
+  hub database; index/transcript paths are canonicalized and constrained to
+  the configured `sessions/` directory, with safe error codes
+  `history_not_found`/`history_unavailable`.
 - Tasks and managed-session integration (M3): `POST /api/tasks` accepts
   `"execution_mode": "managed"` (and infers managed mode when `machine_id`
   and `runtime` are supplied). Before creating a managed task the hub
@@ -119,7 +131,13 @@ Implemented and exercised by the black-box test suite:
   creation modal that defaults to managed-session execution with a legacy
   launch fallback, and a task detail drawer linking the managed session,
   workspace Files/Diff tabs, approvals, alerts, pull request, attach-code
-  rotation and checkpoint export. The Approvals page is a unified inbox for
+  rotation and checkpoint export. A lazy Pi Web history browser
+  (`/console/history`, deep-linkable per session) lists historical sessions
+  with incremental "Load more sessions" paging, reads transcript pages
+  backward with "Load earlier messages"/scroll-near-top loading, prefetches
+  one older page at a time and reloads on demand; the read-only browser
+  renders bounded message text, reasoning, tool calls/results and timestamps
+  without storing history in the hub. The Approvals page is a unified inbox for
   pending task- and session-scoped gates with approve/deny actions and recent
   decisions (also reachable at `/console/gates`). M4 migrations add:
   Activity/Audit event search with machine/session/task/keyword filters, live
@@ -552,12 +570,17 @@ all disables the feature), `-h` / `--help`. With both TLS options the same liste
 WSS; without them it serves plain HTTP/WS for local development.
 
 The v2 console at `/` (or `/console`) provides authenticated Sessions, Tasks,
-Machines, Approvals, Activity/Audit, Alerts, Leases, Messages and Checkpoints
-pages. Activity accepts free-text search and machine/session/task filters
-backed by the hub's FTS index and a live event tail; Alerts support state,
-type, machine/session keyword filters with `View session` / `View task`
-navigation; Messages supports operator sends plus filters and delivery
-timestamps; Checkpoints supports task export and destination-machine import.
+Machines, Approvals, Activity/Audit, Alerts, Leases, Messages, Checkpoints and
+Pi Web history pages. Pi Web history is lazy/read-only: the worker reads its
+local `pi-web-session-index.json` and `sessions/**.jsonl` on demand when
+started with `--pi-web-dir`; the hub stores nothing and proxies bounded list
+and reverse-paginated message reads (`GET /api/history/sessions` and `GET
+/api/history/sessions/{id}/messages`). Activity accepts free-text search and
+machine/session/task filters backed by the hub's FTS index and a live event
+tail; Alerts support state, type, machine/session keyword filters with
+`View session` / `View task` navigation; Messages supports operator sends
+plus filters and delivery timestamps; Checkpoints supports task export and
+destination-machine import.
 
 Open `http://127.0.0.1:8787/`, sign in with the operator token, and watch
 connected machines and live events arrive.
@@ -581,7 +604,10 @@ drains pending spooled events and exits. On Windows, `agent_worker service
 native Windows service managed by the Service Control Manager and appends
 stdout/stderr to `<working-directory>\logs\worker.out.log` and
 `worker.err.log`. Use `agent_worker --help` for all
-options including heartbeat and reconnect intervals and the spool size cap.
+options including heartbeat and reconnect intervals, the spool size cap and
+`--pi-web-dir PATH` (Pi Web agent directory containing
+`pi-web-session-index.json` and `sessions/`; enables read-only, on-demand
+Pi Web history browsing for this machine; empty or unset disables it).
 `--hub-url` accepts `ws://` for local loopback development or `wss://` for
 TLS. A `wss://` URL requires `--ca-bundle PATH`, a PEM CA bundle used to
 verify the hub with hostname verification on; `--ca-bundle` is rejected with
@@ -937,7 +963,8 @@ forwards arbitrary transcript events.
   `src/`).
 - `src/worker/` – worker executable, outbound WebSocket client, heartbeat and
   reconnect manager, durable event spool, loopback ingestion endpoint, task
-  execution loop, process executor, git worktree manager and gate policy.
+  execution loop, process executor, git worktree manager, gate policy and the
+  lazy Pi Web history reader (`pi_web_history.*`).
 - `third_party/sqlite/` – vendored SQLite amalgamation (3.55.0).
 - `tests/` – process-level black-box suite: spawns the real hub and worker
   binaries and drives them through the public HTTP/WS protocol, including the

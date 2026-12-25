@@ -27,6 +27,13 @@ inline constexpr std::size_t kMaxWorkspaceGitOutputBytes = 256 * 1024;
 inline constexpr std::size_t kMaxWorkspaceTreePathBytes = 256 * 1024;
 inline constexpr int kMaxWorkspaceTreeDepth = 8;
 inline constexpr int kMaxWorkspaceTreeEntries = 2000;
+inline constexpr int kDefaultPiWebHistoryListLimit = 50;
+inline constexpr int kMaxPiWebHistoryListLimit = 200;
+inline constexpr int kDefaultPiWebHistoryMessageLimit = 30;
+inline constexpr int kMaxPiWebHistoryMessageLimit = 100;
+inline constexpr std::size_t kMaxPiWebHistoryTextBytes = 16 * 1024;
+inline constexpr std::size_t kMaxPiWebHistoryThinkingBytes = 4 * 1024;
+inline constexpr std::size_t kMaxPiWebHistoryPageBytes = 256 * 1024;
 inline constexpr std::string_view kCorrelationIdField = "correlation_id";
 inline constexpr std::string_view kExecutionModeLaunch = "launch";
 inline constexpr std::string_view kExecutionModeAttach = "attach";
@@ -73,6 +80,8 @@ inline constexpr std::string_view kWorkspaceRead = "workspace_read";
 inline constexpr std::string_view kWorkspaceGitStatus = "workspace_git_status";
 inline constexpr std::string_view kWorkspaceGitDiff = "workspace_git_diff";
 inline constexpr std::string_view kWorkspaceRemove = "workspace_remove";
+inline constexpr std::string_view kPiWebHistoryList = "pi_web_history_list";
+inline constexpr std::string_view kPiWebHistoryRead = "pi_web_history_read";
 
 // Hub -> worker.
 inline constexpr std::string_view kWelcome = "welcome";
@@ -108,6 +117,10 @@ inline constexpr std::string_view kWorkspaceGitStatusResult =
 inline constexpr std::string_view kWorkspaceGitDiffResult =
     "workspace_git_diff_result";
 inline constexpr std::string_view kWorkspaceRemoved = "workspace_removed";
+inline constexpr std::string_view kPiWebHistoryListed =
+    "pi_web_history_listed";
+inline constexpr std::string_view kPiWebHistoryReadResult =
+    "pi_web_history_read_result";
 
 // Hub -> WebUI notifications.
 inline constexpr std::string_view kMachine = "machine";
@@ -552,6 +565,67 @@ struct WorkspaceRemoveResult {
   std::string workspace_kind;
 };
 
+// Read-only Pi Web history requests. The hub addresses sessions by opaque
+// session id; the worker resolves transcript files locally from its configured
+// Pi Web agent directory and never accepts host paths from the hub. Message
+// pages are read lazily from the end of the transcript using a byte cursor.
+struct PiWebHistoryListRequest {
+  int offset = 0;
+  int limit = kDefaultPiWebHistoryListLimit;
+};
+
+struct PiWebHistorySession {
+  std::string session_id;
+  std::string title;
+  std::string preview;
+  std::string working_dir;
+  std::int64_t message_count = 0;
+  std::int64_t created_at_ms = 0;
+  std::int64_t modified_at_ms = 0;
+};
+
+struct PiWebHistoryListResult {
+  bool ok = true;
+  std::string code;
+  std::string message;
+  int offset = 0;
+  int limit = kDefaultPiWebHistoryListLimit;
+  std::int64_t total = 0;
+  bool has_more = false;
+  std::vector<PiWebHistorySession> sessions;
+};
+
+struct PiWebHistoryReadRequest {
+  std::string session_id;
+  std::int64_t before_offset = 0;
+  int limit = kDefaultPiWebHistoryMessageLimit;
+};
+
+struct PiWebHistoryMessage {
+  std::string message_id;
+  std::string role;
+  std::string text;
+  std::string thinking;
+  std::string tool_name;
+  std::string tool_call_id;
+  bool is_error = false;
+  bool truncated = false;
+  std::int64_t timestamp_ms = 0;
+};
+
+struct PiWebHistoryReadResult {
+  bool ok = true;
+  std::string code;
+  std::string message;
+  std::string session_id;
+  std::string title;
+  std::string working_dir;
+  std::int64_t message_count = 0;
+  std::int64_t next_before_offset = 0;
+  bool has_more = false;
+  std::vector<PiWebHistoryMessage> messages;
+};
+
 boost::json::object SessionItemToJson(const SessionItem& item);
 common::Result<SessionItem> ParseSessionItem(const boost::json::object& object);
 
@@ -680,6 +754,14 @@ common::Result<WorkspaceGitStatusResult> ParseWorkspaceGitStatusResult(
 common::Result<WorkspaceGitDiffResult> ParseWorkspaceGitDiffResult(
     const boost::json::object& message);
 common::Result<WorkspaceRemoveResult> ParseWorkspaceRemoved(
+    const boost::json::object& message);
+common::Result<PiWebHistoryListRequest> ParsePiWebHistoryList(
+    const boost::json::object& message);
+common::Result<PiWebHistoryListResult> ParsePiWebHistoryListed(
+    const boost::json::object& message);
+common::Result<PiWebHistoryReadRequest> ParsePiWebHistoryRead(
+    const boost::json::object& message);
+common::Result<PiWebHistoryReadResult> ParsePiWebHistoryReadResult(
     const boost::json::object& message);
 
 boost::json::object AgentMessageToJson(const AgentMessage& message);
@@ -813,6 +895,15 @@ std::string BuildWorkspaceRemove(const WorkspaceRemoveRequest& request,
                                  std::string_view correlation_id = {});
 std::string BuildWorkspaceRemoved(const WorkspaceRemoveResult& result,
                                   std::string_view correlation_id = {});
+std::string BuildPiWebHistoryList(const PiWebHistoryListRequest& request,
+                                  std::string_view correlation_id = {});
+std::string BuildPiWebHistoryListed(const PiWebHistoryListResult& result,
+                                    std::string_view correlation_id = {});
+std::string BuildPiWebHistoryRead(const PiWebHistoryReadRequest& request,
+                                  std::string_view correlation_id = {});
+std::string BuildPiWebHistoryReadResult(
+    const PiWebHistoryReadResult& result,
+    std::string_view correlation_id = {});
 
 // Builds serialized hub -> WebUI notifications.
 std::string BuildManagedSessionNotification(std::string_view session_id);

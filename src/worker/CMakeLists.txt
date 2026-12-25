@@ -9,6 +9,7 @@ add_executable(agent_hub_worker
   ingest_server.cc
   main.cc
   managed_session_manager.cc
+  pi_web_history.cc
   process_executor.cc
   spool.cc
   task_runner.cc

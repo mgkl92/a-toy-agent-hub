@@ -314,6 +314,10 @@ http::response<http::string_body> MakeWorkspaceFailureResponse(
   http::status status = http::status::bad_request;
   if (code == "store_error") {
     status = http::status::internal_server_error;
+  } else if (code == "history_not_found") {
+    status = http::status::not_found;
+  } else if (code == "history_unavailable") {
+    status = http::status::service_unavailable;
   } else if (code == "session_not_found" || code == "workspace_not_found") {
     status = http::status::not_found;
   } else if (code == "workspace_busy" || code == "workspace_not_ready" ||
@@ -347,6 +351,80 @@ struct WorkspaceQueryParams {
   int depth = 1;
   int limit = 200;
 };
+
+struct PiWebHistoryQueryParams {
+  std::string machine_id;
+  int offset = 0;
+  int limit = 0;
+  std::int64_t before_offset = 0;
+};
+
+common::Result<PiWebHistoryQueryParams> ParsePiWebHistoryQuery(
+    std::string_view query, int default_limit, int max_limit) {
+  PiWebHistoryQueryParams params;
+  params.limit = default_limit;
+  std::size_t pos = 0;
+  while (pos < query.size()) {
+    const std::size_t amp = query.find('&', pos);
+    const std::string_view part =
+        query.substr(pos, amp == std::string_view::npos
+                              ? std::string_view::npos
+                              : amp - pos);
+    pos = amp == std::string_view::npos ? query.size() : amp + 1;
+    if (part.empty()) {
+      continue;
+    }
+    const std::size_t equals = part.find('=');
+    const std::string key = UrlDecode(part.substr(0, equals));
+    const std::string value =
+        equals == std::string_view::npos
+            ? std::string()
+            : UrlDecode(part.substr(equals + 1));
+    if (key == "machine_id") {
+      params.machine_id = value;
+    } else if (key == "offset") {
+      int parsed = 0;
+      const auto [ptr, ec] =
+          std::from_chars(value.data(), value.data() + value.size(), parsed);
+      if (ec != std::errc() || ptr != value.data() + value.size() ||
+          parsed < 0) {
+        return common::Result<PiWebHistoryQueryParams>::Failure(
+            "invalid offset");
+      }
+      params.offset = parsed;
+    } else if (key == "limit") {
+      int parsed = 0;
+      const auto [ptr, ec] =
+          std::from_chars(value.data(), value.data() + value.size(), parsed);
+      if (ec != std::errc() || ptr != value.data() + value.size() ||
+          parsed < 1 || parsed > max_limit) {
+        return common::Result<PiWebHistoryQueryParams>::Failure(
+            "invalid limit");
+      }
+      params.limit = parsed;
+    } else if (key == "before_offset") {
+      if (value.empty()) {
+        return common::Result<PiWebHistoryQueryParams>::Failure(
+            "invalid before_offset");
+      }
+      std::int64_t parsed = 0;
+      const auto [ptr, ec] =
+          std::from_chars(value.data(), value.data() + value.size(), parsed);
+      if (ec != std::errc() || ptr != value.data() + value.size() ||
+          parsed < 0) {
+        return common::Result<PiWebHistoryQueryParams>::Failure(
+            "invalid before_offset");
+      }
+      params.before_offset = parsed;
+    }
+  }
+  if (!IsValidResourceName(params.machine_id)) {
+    return common::Result<PiWebHistoryQueryParams>::Failure(
+        "machine_id is required");
+  }
+  return common::Result<PiWebHistoryQueryParams>::Success(
+      std::move(params));
+}
 
 common::Result<WorkspaceQueryParams> ParseWorkspaceQuery(
     std::string_view query) {
@@ -842,6 +920,10 @@ class WsConnectionBase : public std::enable_shared_from_this<WsConnectionBase> {
       auto [ec, bytes] = co_await self->ws->AsyncRead(buffer);
       (void)bytes;
       if (ec) {
+        if (ec != websocket::error::closed &&
+            ec != asio::error::operation_aborted) {
+          LOG(WARNING) << "websocket read failed: " << ec.message();
+        }
         break;
       }
       const bool is_text = self->ws->GotText();
@@ -974,7 +1056,9 @@ struct WorkerConnection : public WsConnectionBase {
         type == protocol::message_type::kWorkspaceReadResult ||
         type == protocol::message_type::kWorkspaceGitStatusResult ||
         type == protocol::message_type::kWorkspaceGitDiffResult ||
-        type == protocol::message_type::kWorkspaceRemoved) {
+        type == protocol::message_type::kWorkspaceRemoved ||
+        type == protocol::message_type::kPiWebHistoryListed ||
+        type == protocol::message_type::kPiWebHistoryReadResult) {
       if (!RequireRegistered(type, correlation_id)) {
         return;
       }
@@ -2201,6 +2285,14 @@ class HttpServer::Impl {
   asio::awaitable<http::response<http::string_body>>
   HandleRemoveManagedWorkspace(
       const std::string& session_id,
+      const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>>
+  HandleListPiWebHistory(
+      std::string_view query,
+      const http::request<http::string_body>& request);
+  asio::awaitable<http::response<http::string_body>>
+  HandleReadPiWebHistory(
+      const std::string& session_id, std::string_view query,
       const http::request<http::string_body>& request);
   asio::awaitable<common::Result<boost::json::object>> SendWorkerRequest(
       const Executor& waiting_executor,
@@ -4821,6 +4913,157 @@ HttpServer::Impl::HandleRemoveManagedWorkspace(
 }
 
 asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleListPiWebHistory(
+    std::string_view query,
+    const http::request<http::string_body>& request) {
+  auto params = ParsePiWebHistoryQuery(
+      query, protocol::kDefaultPiWebHistoryListLimit,
+      protocol::kMaxPiWebHistoryListLimit);
+  if (!params.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_query",
+                                params.error(), request);
+  }
+  const Executor executor = co_await asio::this_coro::executor;
+  auto worker = FindReadyWorkerForMachine(params.value().machine_id);
+  if (worker == nullptr) {
+    co_return MakeWorkspaceFailureResponse(
+        "worker_offline", "machine has no online worker", request,
+        "Pi Web history list failed");
+  }
+  protocol::PiWebHistoryListRequest worker_request;
+  worker_request.offset = params.value().offset;
+  worker_request.limit = params.value().limit;
+  const std::string correlation =
+      "history-list-" + params.value().machine_id + "-" +
+      common::RandomHex(6);
+  auto worker_result = co_await SendWorkerRequest(
+      executor, worker,
+      protocol::BuildPiWebHistoryList(worker_request, correlation),
+      correlation);
+  if (!worker_result.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        worker_result.error_code(), worker_result.error(), request,
+        "Pi Web history list failed");
+  }
+  auto parsed =
+      protocol::ParsePiWebHistoryListed(worker_result.value());
+  if (!parsed.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        "invalid_worker_response", parsed.error(), request,
+        "Pi Web history list failed");
+  }
+  const protocol::PiWebHistoryListResult& result = parsed.value();
+  if (!result.ok) {
+    co_return MakeWorkspaceFailureResponse(
+        result.code, result.message, request,
+        "Pi Web history list failed");
+  }
+  json::array sessions;
+  for (const protocol::PiWebHistorySession& session : result.sessions) {
+    json::object entry;
+    entry["session_id"] = session.session_id;
+    entry["title"] = session.title;
+    entry["preview"] = session.preview;
+    entry["working_dir"] = session.working_dir;
+    entry["message_count"] = session.message_count;
+    entry["created_at_ms"] = session.created_at_ms;
+    entry["modified_at_ms"] = session.modified_at_ms;
+    sessions.push_back(std::move(entry));
+  }
+  json::object body;
+  body["ok"] = true;
+  body["machine_id"] = params.value().machine_id;
+  body["offset"] = result.offset;
+  body["limit"] = result.limit;
+  body["total"] = result.total;
+  body["has_more"] = result.has_more;
+  body["sessions"] = std::move(sessions);
+  co_return MakeJsonResponse(http::status::ok,
+                             json::value(std::move(body)), request);
+}
+
+asio::awaitable<http::response<http::string_body>>
+HttpServer::Impl::HandleReadPiWebHistory(
+    const std::string& session_id, std::string_view query,
+    const http::request<http::string_body>& request) {
+  auto params = ParsePiWebHistoryQuery(
+      query, protocol::kDefaultPiWebHistoryMessageLimit,
+      protocol::kMaxPiWebHistoryMessageLimit);
+  if (!params.ok()) {
+    co_return MakeErrorResponse(http::status::bad_request, "invalid_query",
+                                params.error(), request);
+  }
+  const Executor executor = co_await asio::this_coro::executor;
+  auto worker = FindReadyWorkerForMachine(params.value().machine_id);
+  if (worker == nullptr) {
+    co_return MakeWorkspaceFailureResponse(
+        "worker_offline", "machine has no online worker", request,
+        "Pi Web history read failed");
+  }
+  protocol::PiWebHistoryReadRequest worker_request;
+  worker_request.session_id = session_id;
+  worker_request.before_offset = params.value().before_offset;
+  worker_request.limit = params.value().limit;
+  const std::string correlation =
+      "history-read-" + params.value().machine_id + "-" +
+      common::RandomHex(6);
+  auto worker_result = co_await SendWorkerRequest(
+      executor, worker,
+      protocol::BuildPiWebHistoryRead(worker_request, correlation),
+      correlation);
+  if (!worker_result.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        worker_result.error_code(), worker_result.error(), request,
+        "Pi Web history read failed");
+  }
+  auto parsed =
+      protocol::ParsePiWebHistoryReadResult(worker_result.value());
+  if (!parsed.ok()) {
+    co_return MakeWorkspaceFailureResponse(
+        "invalid_worker_response", parsed.error(), request,
+        "Pi Web history read failed");
+  }
+  const protocol::PiWebHistoryReadResult& result = parsed.value();
+  if (!result.ok) {
+    co_return MakeWorkspaceFailureResponse(
+        result.code, result.message, request,
+        "Pi Web history read failed");
+  }
+  if (result.session_id != session_id) {
+    co_return MakeWorkspaceFailureResponse(
+        "invalid_worker_response",
+        "worker history read result does not match request", request,
+        "Pi Web history read failed");
+  }
+  json::array messages;
+  for (const protocol::PiWebHistoryMessage& message : result.messages) {
+    json::object entry;
+    entry["message_id"] = message.message_id;
+    entry["role"] = message.role;
+    entry["text"] = message.text;
+    entry["thinking"] = message.thinking;
+    entry["tool_name"] = message.tool_name;
+    entry["tool_call_id"] = message.tool_call_id;
+    entry["is_error"] = message.is_error;
+    entry["truncated"] = message.truncated;
+    entry["timestamp_ms"] = message.timestamp_ms;
+    messages.push_back(std::move(entry));
+  }
+  json::object body;
+  body["ok"] = true;
+  body["machine_id"] = params.value().machine_id;
+  body["session_id"] = session_id;
+  body["title"] = result.title;
+  body["working_dir"] = result.working_dir;
+  body["message_count"] = result.message_count;
+  body["next_before_offset"] = result.next_before_offset;
+  body["has_more"] = result.has_more;
+  body["messages"] = std::move(messages);
+  co_return MakeJsonResponse(http::status::ok,
+                             json::value(std::move(body)), request);
+}
+
+asio::awaitable<http::response<http::string_body>>
 HttpServer::Impl::HandleDecideGate(
     std::int64_t gate_id, bool approve,
     const http::request<http::string_body>& request) {
@@ -5484,6 +5727,22 @@ HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
       }
       co_return MakeErrorResponse(http::status::not_found, "task_not_found",
                                   "task not found", request);
+    }
+    if (is_get && path == "/api/history/sessions") {
+      co_return co_await HandleListPiWebHistory(query, request);
+    }
+    if (is_get && path.starts_with("/api/history/sessions/") &&
+        path.ends_with("/messages")) {
+      const std::string_view session_id =
+          MatchIdPath(path, "/api/history/sessions/", "/messages");
+      if (IsValidResourceName(session_id)) {
+        co_return co_await HandleReadPiWebHistory(std::string(session_id),
+                                                  query, request);
+      }
+      co_return MakeErrorResponse(http::status::not_found,
+                                  "history_not_found",
+                                  "Pi Web history session not found",
+                                  request);
     }
     if (is_get) {
       const SnapshotRoute* route = FindSnapshotRoute(path);

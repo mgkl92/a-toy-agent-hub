@@ -3303,6 +3303,426 @@ common::Result<WorkspaceRemoveResult> ParseWorkspaceRemoved(
   return common::Result<WorkspaceRemoveResult>::Success(std::move(result));
 }
 
+namespace {
+
+common::Result<int> ParseHistoryLimit(const boost::json::object& message,
+                                      std::string_view key, int default_limit,
+                                      int max_limit) {
+  std::int64_t limit = default_limit;
+  if (!GetOptionalInt64(message, key, &limit) || limit < 1 ||
+      limit > max_limit) {
+    return common::Result<int>::Failure(std::string(key) +
+                                        " is invalid");
+  }
+  return common::Result<int>::Success(static_cast<int>(limit));
+}
+
+common::Result<std::string> GetBoundedStringField(
+    const boost::json::object& object, std::string_view key,
+    std::size_t max_bytes, bool allow_empty) {
+  auto value = GetOptionalStringWithDefault(object, key);
+  if (!value.ok()) {
+    return value;
+  }
+  if ((!allow_empty && value.value().empty()) ||
+      value.value().size() > max_bytes) {
+    return common::Result<std::string>::Failure(
+        "invalid string field: " + std::string(key));
+  }
+  return value;
+}
+
+}  // namespace
+
+std::string BuildPiWebHistoryList(const PiWebHistoryListRequest& request,
+                                  std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kPiWebHistoryList;
+  object["offset"] = request.offset;
+  object["limit"] = request.limit;
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<PiWebHistoryListRequest> ParsePiWebHistoryList(
+    const boost::json::object& message) {
+  PiWebHistoryListRequest request;
+  std::int64_t offset = 0;
+  if (!GetOptionalInt64(message, "offset", &offset) || offset < 0 ||
+      offset > std::numeric_limits<int>::max()) {
+    return common::Result<PiWebHistoryListRequest>::Failure(
+        "offset is invalid");
+  }
+  auto limit = ParseHistoryLimit(message, "limit",
+                                 kDefaultPiWebHistoryListLimit,
+                                 kMaxPiWebHistoryListLimit);
+  if (!limit.ok()) {
+    return common::Result<PiWebHistoryListRequest>::Failure(limit.error());
+  }
+  request.offset = static_cast<int>(offset);
+  request.limit = limit.value();
+  return common::Result<PiWebHistoryListRequest>::Success(
+      std::move(request));
+}
+
+std::string BuildPiWebHistoryListed(const PiWebHistoryListResult& result,
+                                    std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kPiWebHistoryListed;
+  object["ok"] = result.ok;
+  object["offset"] = result.offset;
+  object["limit"] = result.limit;
+  object["total"] = result.total;
+  object["has_more"] = result.has_more;
+  if (!result.ok) {
+    object["code"] = result.code;
+    object["message"] = result.message;
+  } else {
+    boost::json::array sessions;
+    for (const PiWebHistorySession& session : result.sessions) {
+      boost::json::object session_object;
+      session_object["session_id"] = session.session_id;
+      session_object["title"] = session.title;
+      session_object["preview"] = session.preview;
+      session_object["working_dir"] = session.working_dir;
+      session_object["message_count"] = session.message_count;
+      session_object["created_at_ms"] = session.created_at_ms;
+      session_object["modified_at_ms"] = session.modified_at_ms;
+      sessions.push_back(std::move(session_object));
+    }
+    object["sessions"] = std::move(sessions);
+  }
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<PiWebHistoryListResult> ParsePiWebHistoryListed(
+    const boost::json::object& message) {
+  PiWebHistoryListResult result;
+  auto ok = GetBoolField(message, "ok");
+  if (!ok.ok()) {
+    return common::Result<PiWebHistoryListResult>::Failure(ok.error());
+  }
+  result.ok = ok.value();
+  std::int64_t offset = 0;
+  if (!GetOptionalInt64(message, "offset", &offset) || offset < 0 ||
+      offset > std::numeric_limits<int>::max()) {
+    return common::Result<PiWebHistoryListResult>::Failure(
+        "invalid offset in pi_web_history_listed");
+  }
+  result.offset = static_cast<int>(offset);
+  auto limit = ParseHistoryLimit(message, "limit",
+                                 kDefaultPiWebHistoryListLimit,
+                                 kMaxPiWebHistoryListLimit);
+  if (!limit.ok()) {
+    return common::Result<PiWebHistoryListResult>::Failure(limit.error());
+  }
+  result.limit = limit.value();
+  if (!GetOptionalInt64(message, "total", &result.total) ||
+      result.total < 0) {
+    return common::Result<PiWebHistoryListResult>::Failure(
+        "invalid total in pi_web_history_listed");
+  }
+  if (!GetOptionalBool(message, "has_more", &result.has_more)) {
+    return common::Result<PiWebHistoryListResult>::Failure(
+        "has_more must be a boolean");
+  }
+  auto code = GetOptionalStringWithDefault(message, "code");
+  if (!code.ok()) {
+    return common::Result<PiWebHistoryListResult>::Failure(code.error());
+  }
+  result.code = std::move(code).TakeValue();
+  auto error_message = GetOptionalStringWithDefault(message, "message");
+  if (!error_message.ok()) {
+    return common::Result<PiWebHistoryListResult>::Failure(
+        error_message.error());
+  }
+  result.message = std::move(error_message).TakeValue();
+  if (!result.ok) {
+    if (result.code.empty()) {
+      return common::Result<PiWebHistoryListResult>::Failure(
+          "failed history list result requires code");
+    }
+    return common::Result<PiWebHistoryListResult>::Success(
+        std::move(result));
+  }
+  const boost::json::value* sessions_value = message.if_contains("sessions");
+  if (sessions_value == nullptr || !sessions_value->is_array()) {
+    return common::Result<PiWebHistoryListResult>::Failure(
+        "sessions must be an array");
+  }
+  for (const boost::json::value& item : sessions_value->get_array()) {
+    if (!item.is_object()) {
+      return common::Result<PiWebHistoryListResult>::Failure(
+          "history session must be an object");
+    }
+    const boost::json::object& object = item.as_object();
+    PiWebHistorySession session;
+    auto session_id = GetStringField(object, "session_id");
+    if (!session_id.ok() || session_id.value().empty() ||
+        session_id.value().size() > 256) {
+      return common::Result<PiWebHistoryListResult>::Failure(
+          "invalid history session id");
+    }
+    session.session_id = std::move(session_id).TakeValue();
+    auto title = GetBoundedStringField(object, "title", 1024, true);
+    if (!title.ok()) {
+      return common::Result<PiWebHistoryListResult>::Failure(title.error());
+    }
+    session.title = std::move(title).TakeValue();
+    auto preview = GetBoundedStringField(object, "preview", 4096, true);
+    if (!preview.ok()) {
+      return common::Result<PiWebHistoryListResult>::Failure(preview.error());
+    }
+    session.preview = std::move(preview).TakeValue();
+    auto working_dir =
+        GetBoundedStringField(object, "working_dir", 4096, true);
+    if (!working_dir.ok()) {
+      return common::Result<PiWebHistoryListResult>::Failure(
+          working_dir.error());
+    }
+    session.working_dir = std::move(working_dir).TakeValue();
+    if (!GetOptionalInt64(object, "message_count", &session.message_count) ||
+        session.message_count < 0) {
+      return common::Result<PiWebHistoryListResult>::Failure(
+          "invalid history session message_count");
+    }
+    if (!GetOptionalInt64(object, "created_at_ms", &session.created_at_ms) ||
+        session.created_at_ms < 0 ||
+        !GetOptionalInt64(object, "modified_at_ms",
+                           &session.modified_at_ms) ||
+        session.modified_at_ms < 0) {
+      return common::Result<PiWebHistoryListResult>::Failure(
+          "invalid history session timestamp");
+    }
+    result.sessions.push_back(std::move(session));
+  }
+  if (result.sessions.size() > static_cast<std::size_t>(result.limit)) {
+    return common::Result<PiWebHistoryListResult>::Failure(
+        "history session page exceeds limit");
+  }
+  return common::Result<PiWebHistoryListResult>::Success(std::move(result));
+}
+
+std::string BuildPiWebHistoryRead(const PiWebHistoryReadRequest& request,
+                                  std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kPiWebHistoryRead;
+  object["session_id"] = request.session_id;
+  object["before_offset"] = request.before_offset;
+  object["limit"] = request.limit;
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<PiWebHistoryReadRequest> ParsePiWebHistoryRead(
+    const boost::json::object& message) {
+  PiWebHistoryReadRequest request;
+  auto session_id = GetStringField(message, "session_id");
+  if (!session_id.ok() || session_id.value().empty() ||
+      session_id.value().size() > 128 ||
+      !IsValidResourceName(session_id.value())) {
+    return common::Result<PiWebHistoryReadRequest>::Failure(
+        "invalid history session_id");
+  }
+  request.session_id = std::move(session_id).TakeValue();
+  if (!GetOptionalInt64(message, "before_offset", &request.before_offset) ||
+      request.before_offset < 0) {
+    return common::Result<PiWebHistoryReadRequest>::Failure(
+        "before_offset is invalid");
+  }
+  auto limit = ParseHistoryLimit(message, "limit",
+                                 kDefaultPiWebHistoryMessageLimit,
+                                 kMaxPiWebHistoryMessageLimit);
+  if (!limit.ok()) {
+    return common::Result<PiWebHistoryReadRequest>::Failure(limit.error());
+  }
+  request.limit = limit.value();
+  return common::Result<PiWebHistoryReadRequest>::Success(
+      std::move(request));
+}
+
+std::string BuildPiWebHistoryReadResult(
+    const PiWebHistoryReadResult& result,
+    std::string_view correlation_id) {
+  boost::json::object object;
+  object["type"] = message_type::kPiWebHistoryReadResult;
+  object["ok"] = result.ok;
+  if (!result.ok) {
+    object["code"] = result.code;
+    object["message"] = result.message;
+    if (!result.session_id.empty()) {
+      object["session_id"] = result.session_id;
+    }
+  } else {
+    object["session_id"] = result.session_id;
+    object["title"] = result.title;
+    object["working_dir"] = result.working_dir;
+    object["message_count"] = result.message_count;
+    object["next_before_offset"] = result.next_before_offset;
+    object["has_more"] = result.has_more;
+    boost::json::array messages;
+    for (const PiWebHistoryMessage& message_item : result.messages) {
+      boost::json::object message_object;
+      message_object["message_id"] = message_item.message_id;
+      message_object["role"] = message_item.role;
+      message_object["text"] = message_item.text;
+      if (!message_item.thinking.empty()) {
+        message_object["thinking"] = message_item.thinking;
+      }
+      if (!message_item.tool_name.empty()) {
+        message_object["tool_name"] = message_item.tool_name;
+      }
+      if (!message_item.tool_call_id.empty()) {
+        message_object["tool_call_id"] = message_item.tool_call_id;
+      }
+      if (message_item.is_error) {
+        message_object["is_error"] = true;
+      }
+      if (message_item.truncated) {
+        message_object["truncated"] = true;
+      }
+      message_object["timestamp_ms"] = message_item.timestamp_ms;
+      messages.push_back(std::move(message_object));
+    }
+    object["messages"] = std::move(messages);
+  }
+  SetCorrelationId(&object, correlation_id);
+  return SerializeJson(object);
+}
+
+common::Result<PiWebHistoryReadResult> ParsePiWebHistoryReadResult(
+    const boost::json::object& message) {
+  PiWebHistoryReadResult result;
+  auto ok = GetBoolField(message, "ok");
+  if (!ok.ok()) {
+    return common::Result<PiWebHistoryReadResult>::Failure(ok.error());
+  }
+  result.ok = ok.value();
+  auto session_id = GetOptionalStringWithDefault(message, "session_id");
+  if (!session_id.ok()) {
+    return common::Result<PiWebHistoryReadResult>::Failure(
+        session_id.error());
+  }
+  result.session_id = std::move(session_id).TakeValue();
+  auto code = GetOptionalStringWithDefault(message, "code");
+  if (!code.ok()) {
+    return common::Result<PiWebHistoryReadResult>::Failure(code.error());
+  }
+  result.code = std::move(code).TakeValue();
+  auto error_message = GetOptionalStringWithDefault(message, "message");
+  if (!error_message.ok()) {
+    return common::Result<PiWebHistoryReadResult>::Failure(
+        error_message.error());
+  }
+  result.message = std::move(error_message).TakeValue();
+  if (!result.ok) {
+    if (result.code.empty()) {
+      return common::Result<PiWebHistoryReadResult>::Failure(
+          "failed history read result requires code");
+    }
+    return common::Result<PiWebHistoryReadResult>::Success(
+        std::move(result));
+  }
+  if (result.session_id.empty()) {
+    return common::Result<PiWebHistoryReadResult>::Failure(
+        "history read result requires session_id");
+  }
+  auto title = GetBoundedStringField(message, "title", 1024, true);
+  if (!title.ok()) {
+    return common::Result<PiWebHistoryReadResult>::Failure(title.error());
+  }
+  result.title = std::move(title).TakeValue();
+  auto working_dir =
+      GetBoundedStringField(message, "working_dir", 4096, true);
+  if (!working_dir.ok()) {
+    return common::Result<PiWebHistoryReadResult>::Failure(
+        working_dir.error());
+  }
+  result.working_dir = std::move(working_dir).TakeValue();
+  if (!GetOptionalInt64(message, "message_count", &result.message_count) ||
+      result.message_count < 0 ||
+      !GetOptionalInt64(message, "next_before_offset",
+                        &result.next_before_offset) ||
+      result.next_before_offset < 0 ||
+      !GetOptionalBool(message, "has_more", &result.has_more)) {
+    return common::Result<PiWebHistoryReadResult>::Failure(
+        "invalid history read result metadata");
+  }
+  const boost::json::value* messages_value = message.if_contains("messages");
+  if (messages_value == nullptr || !messages_value->is_array()) {
+    return common::Result<PiWebHistoryReadResult>::Failure(
+        "messages must be an array");
+  }
+  for (const boost::json::value& item : messages_value->get_array()) {
+    if (!item.is_object()) {
+      return common::Result<PiWebHistoryReadResult>::Failure(
+          "history message must be an object");
+    }
+    const boost::json::object& object = item.as_object();
+    PiWebHistoryMessage message_item;
+    auto message_id =
+        GetBoundedStringField(object, "message_id", 256, true);
+    if (!message_id.ok()) {
+      return common::Result<PiWebHistoryReadResult>::Failure(
+          message_id.error());
+    }
+    message_item.message_id = std::move(message_id).TakeValue();
+    auto role = GetStringField(object, "role");
+    if (!role.ok() || role.value().empty() || role.value().size() > 64) {
+      return common::Result<PiWebHistoryReadResult>::Failure(
+          "invalid history message role");
+    }
+    message_item.role = std::move(role).TakeValue();
+    auto text = GetBoundedStringField(object, "text",
+                                      kMaxPiWebHistoryTextBytes, true);
+    if (!text.ok()) {
+      return common::Result<PiWebHistoryReadResult>::Failure(text.error());
+    }
+    message_item.text = std::move(text).TakeValue();
+    auto thinking = GetBoundedStringField(
+        object, "thinking", kMaxPiWebHistoryThinkingBytes, true);
+    if (!thinking.ok()) {
+      return common::Result<PiWebHistoryReadResult>::Failure(
+          thinking.error());
+    }
+    message_item.thinking = std::move(thinking).TakeValue();
+    auto tool_name =
+        GetBoundedStringField(object, "tool_name", 256, true);
+    if (!tool_name.ok()) {
+      return common::Result<PiWebHistoryReadResult>::Failure(
+          tool_name.error());
+    }
+    message_item.tool_name = std::move(tool_name).TakeValue();
+    auto tool_call_id =
+        GetBoundedStringField(object, "tool_call_id", 256, true);
+    if (!tool_call_id.ok()) {
+      return common::Result<PiWebHistoryReadResult>::Failure(
+          tool_call_id.error());
+    }
+    message_item.tool_call_id = std::move(tool_call_id).TakeValue();
+    if (!GetOptionalBool(object, "is_error", &message_item.is_error) ||
+        !GetOptionalBool(object, "truncated", &message_item.truncated)) {
+      return common::Result<PiWebHistoryReadResult>::Failure(
+          "history message flags must be booleans");
+    }
+    if (!GetOptionalInt64(object, "timestamp_ms",
+                          &message_item.timestamp_ms) ||
+        message_item.timestamp_ms < 0) {
+      return common::Result<PiWebHistoryReadResult>::Failure(
+          "invalid history message timestamp");
+    }
+    result.messages.push_back(std::move(message_item));
+  }
+  if (result.messages.size() >
+      static_cast<std::size_t>(kMaxPiWebHistoryMessageLimit)) {
+    return common::Result<PiWebHistoryReadResult>::Failure(
+        "history message page exceeds limit");
+  }
+  return common::Result<PiWebHistoryReadResult>::Success(
+      std::move(result));
+}
+
 std::string BuildManagedSessionNotification(std::string_view session_id) {
   boost::json::object object;
   object["type"] = message_type::kManagedSessionNotification;

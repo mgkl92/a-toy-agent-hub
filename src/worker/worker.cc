@@ -43,6 +43,7 @@
 #include "protocol/checkpoint.h"
 #include "protocol/messages.h"
 #include "worker/managed_session_manager.h"
+#include "worker/pi_web_history.h"
 #include "worker/process_executor.h"
 #include "worker/task_runner.h"
 #include "worker/workspace_manager.h"
@@ -1577,6 +1578,40 @@ class Connection : public ConnectionControl,
                 result, reply_corr));
           },
           asio::detached);
+      return;
+    }
+    if (type == protocol::message_type::kPiWebHistoryList) {
+      auto request = protocol::ParsePiWebHistoryList(object);
+      if (!request.ok()) {
+        QueueFrame(protocol::BuildError("invalid_request", request.error(),
+                                        correlation_id));
+        return;
+      }
+      if (config_ == nullptr) {
+        QueueFrame(protocol::BuildError("worker_offline",
+                                        "worker configuration is unavailable",
+                                        correlation_id));
+        return;
+      }
+      QueueFrame(protocol::BuildPiWebHistoryListed(
+          ListPiWebHistory(*config_, request.value()), correlation_id));
+      return;
+    }
+    if (type == protocol::message_type::kPiWebHistoryRead) {
+      auto request = protocol::ParsePiWebHistoryRead(object);
+      if (!request.ok()) {
+        QueueFrame(protocol::BuildError("invalid_request", request.error(),
+                                        correlation_id));
+        return;
+      }
+      if (config_ == nullptr) {
+        QueueFrame(protocol::BuildError("worker_offline",
+                                        "worker configuration is unavailable",
+                                        correlation_id));
+        return;
+      }
+      QueueFrame(protocol::BuildPiWebHistoryReadResult(
+          ReadPiWebHistory(*config_, request.value()), correlation_id));
       return;
     }
     LOG(WARNING) << "worker received unsupported hub message type: " << type;

@@ -519,6 +519,12 @@ bool ParseWorkerArgs(int argc, char** argv, WorkerConfig* config, bool* help,
       }
       pending_runtime_args[std::string(name)].emplace_back(
           value.substr(equals + 1));
+    } else if (argument == "--pi-web-dir") {
+      if (value.empty()) {
+        *error = "--pi-web-dir must not be empty";
+        return false;
+      }
+      config->pi_web_dir = std::string(value);
     } else if (argument == "--git-command") {
       if (value.empty()) {
         *error = "--git-command must not be empty";

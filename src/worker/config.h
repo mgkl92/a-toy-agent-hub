@@ -65,6 +65,9 @@ inline constexpr char kWorkerUsage[] =
     "  --acp-runtime-arg NAME=VALUE\n"
     "                           Argument appended when launching ACP runtime "
     "NAME; repeatable\n"
+    "  --pi-web-dir PATH        Pi Web agent directory containing\n"
+    "                           pi-web-session-index.json and sessions/; enables\n"
+    "                           read-only lazy Pi Web history browsing\n"
     "  --git-command PATH       Git executable (default: git)\n"
     "  --task-poll-ms N         Idle task poll interval (default: 500)\n"
     "  --lease-ttl-ms N         Lease TTL requested for task scopes "
@@ -124,6 +127,7 @@ struct WorkerConfig {
   std::string worktree_root = "agent_worker_worktrees";
   std::map<std::string, std::string> repos;
   std::map<std::string, AcpRuntimeConfig> acp_runtimes;
+  std::string pi_web_dir;
   std::string git_command = "git";
   std::string push_remote;
   std::string git_ssh_command;

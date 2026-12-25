@@ -60,7 +60,8 @@ execute_process(
   TIMEOUT 20
 )
 if(NOT worker_result EQUAL 0 OR
-   NOT worker_help MATCHES "Usage: agent_worker")
+   NOT worker_help MATCHES "Usage: agent_worker" OR
+   NOT worker_help MATCHES "--pi-web-dir")
   message(FATAL_ERROR
     "installed worker failed --help (${worker_result}):\n"
     "${worker_help}\n${worker_error}")

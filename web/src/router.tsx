@@ -89,6 +89,7 @@ export function AppLink({ to, className, title, children, onClick }: AppLinkProp
 
 export type ConsoleRoute =
   | { page: "sessions"; sessionId: string | null }
+  | { page: "history"; sessionId: string | null }
   | { page: "machines" }
   | { page: "tasks"; taskId: string | null }
   | { page: "approvals" }
@@ -101,6 +102,17 @@ export type ConsoleRoute =
 
 export function sessionPath(sessionId: string): string {
   return `/console/sessions/${encodeURIComponent(sessionId)}`;
+}
+
+export function historyPath(sessionId: string | null, machineId?: string): string {
+  const base =
+    sessionId === null
+      ? "/console/history"
+      : `/console/history/${encodeURIComponent(sessionId)}`;
+  if (!machineId) {
+    return base;
+  }
+  return `${base}?${new URLSearchParams({ machine_id: machineId }).toString()}`;
 }
 
 export function parseConsoleRoute(pathname: string): ConsoleRoute {
@@ -124,6 +136,21 @@ export function parseConsoleRoute(pathname: string): ConsoleRoute {
   }
   if (clean === "/console/machines") {
     return { page: "machines" };
+  }
+  if (clean === "/console/history") {
+    return { page: "history", sessionId: null };
+  }
+  if (clean.startsWith("/console/history/")) {
+    const raw = clean.slice("/console/history/".length);
+    if (raw.length > 0 && !raw.includes("/")) {
+      let sessionId = raw;
+      try {
+        sessionId = decodeURIComponent(raw);
+      } catch {
+        // Keep the raw segment when percent-decoding fails.
+      }
+      return { page: "history", sessionId };
+    }
   }
   if (clean === "/console/tasks") {
     return { page: "tasks", taskId: null };

@@ -95,6 +95,50 @@ export interface ObservedSession {
   acked_seq: number;
 }
 
+export interface PiWebHistorySession {
+  session_id: string;
+  title: string;
+  preview: string;
+  working_dir: string;
+  message_count: number;
+  created_at_ms: number;
+  modified_at_ms: number;
+}
+
+export interface PiWebHistorySessionList {
+  ok: boolean;
+  machine_id: string;
+  offset: number;
+  limit: number;
+  total: number;
+  has_more: boolean;
+  sessions: PiWebHistorySession[];
+}
+
+export interface PiWebHistoryMessage {
+  message_id: string;
+  role: string;
+  text: string;
+  thinking: string;
+  tool_name: string;
+  tool_call_id: string;
+  is_error: boolean;
+  truncated: boolean;
+  timestamp_ms: number;
+}
+
+export interface PiWebHistoryReadResult {
+  ok: boolean;
+  machine_id: string;
+  session_id: string;
+  title: string;
+  working_dir: string;
+  message_count: number;
+  next_before_offset: number;
+  has_more: boolean;
+  messages: PiWebHistoryMessage[];
+}
+
 export interface SessionItem {
   session_id: string;
   item_id: string;

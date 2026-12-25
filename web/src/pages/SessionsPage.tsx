@@ -810,6 +810,10 @@ export function SessionsPage({
             <AppLink to="/console/activity" className="text-indigo-300 hover:text-indigo-200">
               Activity
             </AppLink>
+            {" "}or browse full Pi Web transcripts in{" "}
+            <AppLink to="/console/history" className="text-indigo-300 hover:text-indigo-200">
+              Pi Web history
+            </AppLink>
             .
           </div>
         ) : null}

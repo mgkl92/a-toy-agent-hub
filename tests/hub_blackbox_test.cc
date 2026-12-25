@@ -3660,6 +3660,16 @@ TEST_F(HubBlackBoxTest, WorkerRejectsNonLoopbackIngestBind) {
   EXPECT_EQ(exit_code, 2);
 }
 
+TEST_F(HubBlackBoxTest, WorkerRejectsEmptyPiWebDir) {
+  ASSERT_TRUE(StartWorker("run", {"--pi-web-dir="}));
+  int exit_code = -1;
+  ASSERT_TRUE(worker_process_.WaitForExit(std::chrono::seconds(5), &exit_code))
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_EQ(exit_code, 2);
+  EXPECT_NE(ReadFileOrEmpty(worker_log_path_).find("--pi-web-dir"),
+            std::string::npos);
+}
+
 TEST_F(HubBlackBoxTest, WindowsServiceCliValidatesAndRequiresScm) {
 #ifndef _WIN32
   GTEST_SKIP() << "native Windows SCM service is Windows-only";
@@ -10303,6 +10313,284 @@ TEST_F(HubBlackBoxTest, ManagedTaskRuntimeOutcomeAndCloseLinkage) {
                                  std::chrono::seconds(5), &detail));
     EXPECT_EQ(StringField(detail, "state"), "cancelled");
   }
+}
+
+TEST_F(HubBlackBoxTest, PiWebHistoryListsAndReadsLazily) {
+  const std::string piweb_dir = temp_dir_ + "/piweb";
+  const std::string sessions_dir = piweb_dir + "/sessions/proj-a";
+  std::error_code ec;
+  std::filesystem::create_directories(sessions_dir, ec);
+  ASSERT_FALSE(ec) << ec.message();
+  const std::string id_one = "01a00000-0000-7000-8000-000000000001";
+  const std::string id_two = "01a00000-0000-7000-8000-000000000002";
+  const std::string id_outside = "01a00000-0000-7000-8000-000000000003";
+  const std::string file_one =
+      sessions_dir + "/2026-12-01T00-00-00-000Z_" + id_one + ".jsonl";
+  const std::string file_two =
+      sessions_dir + "/2026-11-01T00-00-00-000Z_" + id_two + ".jsonl";
+  const std::string outside_file = temp_dir_ + "/outside.jsonl";
+  const std::string file_one_content = R"JSON({"type":"session","version":3,"id":"01a00000-0000-7000-8000-000000000001","timestamp":"2026-12-01T00:00:00.000Z","cwd":"C:\\work\\proj-a"}
+{"type":"model_change","id":"m1","parentId":null,"timestamp":"2026-12-01T00:00:00.100Z","provider":"p","modelId":"m"}
+{"type":"message","id":"e1","parentId":"m1","timestamp":"2026-12-01T00:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"hello one"}]}}
+{"type":"message","id":"e2","parentId":"e1","timestamp":"2026-12-01T00:00:02.000Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"think one"},{"type":"text","text":"answer one"},{"type":"toolCall","id":"call-1","name":"read","arguments":{"path":"a.txt"}}]}}
+{"type":"message","id":"e3","parentId":"e2","timestamp":"2026-12-01T00:00:03.000Z","message":{"role":"toolResult","toolCallId":"call-1","toolName":"read","content":[{"type":"text","text":"file body"}],"isError":false}}
+{"type":"message","id":"e4","parentId":"e3","timestamp":"2026-12-01T00:00:04.000Z","message":{"role":"user","content":[{"type":"text","text":"hello two"}]}}
+)JSON";
+  auto write_file = [](const std::string& path, const std::string& content) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out.good()) {
+      ADD_FAILURE() << "failed to open " << path;
+      return false;
+    }
+    out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    return out.good();
+  };
+  ASSERT_TRUE(write_file(file_one, file_one_content));
+  ASSERT_TRUE(write_file(outside_file, file_one_content));
+  const std::string large_text(20000, 'x');
+  const std::string multibyte_char = "\xE6\xB1\x89";
+  std::string multibyte_preview;
+  for (int i = 0; i < 200; ++i) {
+    multibyte_preview += multibyte_char;
+  }
+  boost::json::object two_session;
+  two_session["type"] = "session";
+  two_session["version"] = 3;
+  two_session["id"] = id_two;
+  two_session["timestamp"] = "2026-11-01T00:00:00.000Z";
+  two_session["cwd"] = "/home/u/proj-b";
+  boost::json::object two_user;
+  two_user["type"] = "message";
+  two_user["id"] = "f1";
+  two_user["timestamp"] = "2026-11-01T00:00:01.000Z";
+  boost::json::object two_user_message;
+  two_user_message["role"] = "user";
+  boost::json::array two_user_content;
+  boost::json::object two_user_text;
+  two_user_text["type"] = "text";
+  two_user_text["text"] = "other one";
+  two_user_content.push_back(std::move(two_user_text));
+  two_user_message["content"] = std::move(two_user_content);
+  two_user["message"] = std::move(two_user_message);
+  boost::json::object two_assistant;
+  two_assistant["type"] = "message";
+  two_assistant["id"] = "f2";
+  two_assistant["timestamp"] = "2026-11-01T00:00:02.000Z";
+  boost::json::object two_assistant_message;
+  two_assistant_message["role"] = "assistant";
+  boost::json::array two_assistant_content;
+  boost::json::object two_assistant_text;
+  two_assistant_text["type"] = "text";
+  two_assistant_text["text"] = large_text;
+  two_assistant_content.push_back(std::move(two_assistant_text));
+  two_assistant_message["content"] = std::move(two_assistant_content);
+  two_assistant["message"] = std::move(two_assistant_message);
+  const std::string file_two_content =
+      protocol::SerializeJson(two_session) + "\n" +
+      protocol::SerializeJson(two_user) + "\n" +
+      protocol::SerializeJson(two_assistant) + "\n";
+  ASSERT_TRUE(write_file(file_two, file_two_content));
+
+  boost::json::object entries;
+  auto add_entry = [&](const std::string& file_path, const std::string& id,
+                       const std::string& cwd, const std::string& first,
+                       int count, const std::string& created,
+                       const std::string& modified, const std::string& name) {
+    boost::json::object info;
+    info["path"] = file_path;
+    info["id"] = id;
+    info["cwd"] = cwd;
+    info["firstMessage"] = first;
+    info["messageCount"] = count;
+    info["created"] = created;
+    info["modified"] = modified;
+    if (!name.empty()) {
+      info["name"] = name;
+    }
+    boost::json::object entry;
+    boost::json::object fp;
+    fp["size"] = 1;
+    fp["mtimeMs"] = 1;
+    entry["fp"] = std::move(fp);
+    entry["info"] = std::move(info);
+    entry["resume"] = boost::json::object{};
+    entries[file_path] = std::move(entry);
+  };
+  add_entry(file_one, id_one, "C:/work/proj-a", "hello one\npreview line",
+            4, "2026-12-01T00:00:00.000Z", "2026-12-02T00:00:00.000Z",
+            "Fix bug");
+  add_entry(file_two, id_two, "/home/u/proj-b", multibyte_preview, 2,
+            "2026-11-01T00:00:00.000Z", "2026-11-02T00:00:00.000Z", "");
+  add_entry(outside_file, id_outside, "/outside", "escaped", 1,
+            "2026-11-01T00:00:00.000Z", "2026-12-03T00:00:00.000Z",
+            "Outside");
+  boost::json::object index;
+  index["version"] = 1;
+  index["entries"] = std::move(entries);
+  ASSERT_TRUE(write_file(piweb_dir + "/pi-web-session-index.json",
+                         protocol::SerializeJson(index)));
+
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartWorker("run", {"--pi-web-dir", piweb_dir}));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(5)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+
+  HttpResponse response;
+  ASSERT_TRUE(GetApi(
+      cookie,
+      "/api/history/sessions?machine_id=machine-a&offset=0&limit=1",
+      &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const boost::json::object first_page = ParseObject(response.body);
+  EXPECT_TRUE(BoolField(first_page, "ok"));
+  EXPECT_EQ(StringField(first_page, "machine_id"), "machine-a");
+  EXPECT_EQ(IntField(first_page, "offset"), 0);
+  EXPECT_EQ(IntField(first_page, "limit"), 1);
+  EXPECT_EQ(IntField(first_page, "total"), 2);
+  EXPECT_TRUE(BoolField(first_page, "has_more"));
+  const boost::json::array first_sessions = ArrayField(first_page, "sessions");
+  ASSERT_EQ(first_sessions.size(), 1u);
+  const boost::json::object first_session = first_sessions[0].as_object();
+  EXPECT_EQ(StringField(first_session, "session_id"), id_one);
+  EXPECT_EQ(StringField(first_session, "title"), "Fix bug");
+  EXPECT_EQ(StringField(first_session, "preview"), "hello one preview line");
+  EXPECT_EQ(StringField(first_session, "working_dir"), "C:/work/proj-a");
+  EXPECT_EQ(IntField(first_session, "message_count"), 4);
+  EXPECT_GT(IntField(first_session, "created_at_ms"), 0);
+  EXPECT_GT(IntField(first_session, "modified_at_ms"),
+            IntField(first_session, "created_at_ms"));
+  EXPECT_EQ(response.body.find(temp_dir_), std::string::npos);
+
+  ASSERT_TRUE(GetApi(
+      cookie,
+      "/api/history/sessions?machine_id=machine-a&offset=1&limit=1",
+      &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const boost::json::object second_page = ParseObject(response.body);
+  EXPECT_EQ(IntField(second_page, "total"), 2);
+  EXPECT_FALSE(BoolField(second_page, "has_more"));
+  const boost::json::array second_sessions =
+      ArrayField(second_page, "sessions");
+  ASSERT_EQ(second_sessions.size(), 1u);
+  const boost::json::object second_session = second_sessions[0].as_object();
+  EXPECT_EQ(StringField(second_session, "session_id"), id_two);
+  EXPECT_EQ(StringField(second_session, "title"),
+            multibyte_preview.substr(0, 159));
+  EXPECT_EQ(StringField(second_session, "preview"),
+            multibyte_preview.substr(0, 510));
+  EXPECT_EQ(response.body.find("\xEF\xBF\xBD"), std::string::npos);
+
+  ASSERT_TRUE(GetApi(
+      cookie,
+      "/api/history/sessions/" + id_one +
+          "/messages?machine_id=machine-a&limit=2",
+      &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const boost::json::object latest = ParseObject(response.body);
+  EXPECT_TRUE(BoolField(latest, "ok"));
+  EXPECT_EQ(StringField(latest, "session_id"), id_one);
+  EXPECT_EQ(StringField(latest, "title"), "Fix bug");
+  EXPECT_EQ(IntField(latest, "message_count"), 4);
+  EXPECT_TRUE(BoolField(latest, "has_more"));
+  const std::int64_t next_offset = IntField(latest, "next_before_offset");
+  EXPECT_GT(next_offset, 0);
+  const boost::json::array latest_messages = ArrayField(latest, "messages");
+  ASSERT_EQ(latest_messages.size(), 2u);
+  const boost::json::object latest_tool = latest_messages[0].as_object();
+  const boost::json::object latest_user = latest_messages[1].as_object();
+  EXPECT_EQ(StringField(latest_tool, "role"), "tool");
+  EXPECT_EQ(StringField(latest_tool, "tool_name"), "read");
+  EXPECT_EQ(StringField(latest_tool, "tool_call_id"), "call-1");
+  EXPECT_EQ(StringField(latest_tool, "text"), "file body");
+  EXPECT_EQ(StringField(latest_user, "role"), "user");
+  EXPECT_EQ(StringField(latest_user, "text"), "hello two");
+  EXPECT_GT(IntField(latest_user, "timestamp_ms"), 0);
+
+  ASSERT_TRUE(GetApi(
+      cookie,
+      "/api/history/sessions/" + id_one +
+          "/messages?machine_id=machine-a&limit=2&before_offset=" +
+          std::to_string(next_offset),
+      &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const boost::json::object older = ParseObject(response.body);
+  EXPECT_FALSE(BoolField(older, "has_more"));
+  EXPECT_EQ(IntField(older, "next_before_offset"), 0);
+  const boost::json::array older_messages = ArrayField(older, "messages");
+  ASSERT_EQ(older_messages.size(), 2u);
+  const boost::json::object older_user = older_messages[0].as_object();
+  const boost::json::object older_assistant = older_messages[1].as_object();
+  EXPECT_EQ(StringField(older_user, "role"), "user");
+  EXPECT_EQ(StringField(older_user, "text"), "hello one");
+  EXPECT_EQ(StringField(older_assistant, "role"), "assistant");
+  EXPECT_EQ(StringField(older_assistant, "thinking"), "think one");
+  const std::string assistant_text =
+      StringField(older_assistant, "text");
+  EXPECT_NE(assistant_text.find("answer one"), std::string::npos);
+  EXPECT_NE(assistant_text.find("[tool_call] read"), std::string::npos);
+  EXPECT_NE(assistant_text.find("call-1"), std::string::npos);
+
+  ASSERT_TRUE(GetApi(
+      cookie,
+      "/api/history/sessions/" + id_two +
+          "/messages?machine_id=machine-a&limit=10",
+      &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const boost::json::object large_result = ParseObject(response.body);
+  EXPECT_FALSE(BoolField(large_result, "has_more"));
+  const boost::json::array large_messages =
+      ArrayField(large_result, "messages");
+  ASSERT_EQ(large_messages.size(), 2u);
+  const boost::json::object large_assistant =
+      large_messages[1].as_object();
+  EXPECT_TRUE(BoolField(large_assistant, "truncated"));
+  const std::string bounded_text =
+      StringField(large_assistant, "text");
+  EXPECT_LE(bounded_text.size(), protocol::kMaxPiWebHistoryTextBytes);
+  EXPECT_NE(bounded_text.find("[truncated]"), std::string::npos);
+
+  ASSERT_TRUE(GetApi(cookie,
+                     "/api/history/sessions?machine_id=machine-a&limit=201",
+                     &response));
+  EXPECT_EQ(response.status, 400u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_query");
+  ASSERT_TRUE(GetApi(cookie, "/api/history/sessions", &response));
+  EXPECT_EQ(response.status, 400u);
+  ASSERT_TRUE(GetApi(cookie,
+                     "/api/history/sessions/" + id_one +
+                         "/messages?machine_id=machine-a&before_offset=-1",
+                     &response));
+  EXPECT_EQ(response.status, 400u);
+  ASSERT_TRUE(GetApi(
+      cookie,
+      "/api/history/sessions/01a00000-0000-7000-8000-000000000099/"
+      "messages?machine_id=machine-a",
+      &response));
+  EXPECT_EQ(response.status, 404u);
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "history_not_found");
+}
+
+TEST_F(HubBlackBoxTest, PiWebHistoryUnavailableWithoutConfig) {
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartWorker("run"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(worker_ingest_port_,
+                                       std::chrono::seconds(5)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+  HttpResponse response;
+  ASSERT_TRUE(GetApi(
+      cookie, "/api/history/sessions?machine_id=machine-a", &response));
+  EXPECT_EQ(response.status, 503u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "history_unavailable");
 }
 
 }  // namespace

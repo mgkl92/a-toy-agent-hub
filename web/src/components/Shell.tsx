@@ -7,6 +7,7 @@ import {
   AlertsIcon,
   ApprovalsIcon,
   CheckpointsIcon,
+  HistoryIcon,
   LeasesIcon,
   MachinesIcon,
   MessagesIcon,
@@ -27,6 +28,12 @@ const NAV_ITEMS: NavItem[] = [
     label: "Sessions",
     icon: SessionsIcon,
     active: (route) => route.page === "sessions",
+  },
+  {
+    to: "/console/history",
+    label: "Pi Web history",
+    icon: HistoryIcon,
+    active: (route) => route.page === "history",
   },
   {
     to: "/console/tasks",

@@ -6,6 +6,7 @@ import { Spinner } from "./components/Spinner";
 import { ActivityPage } from "./pages/ActivityPage";
 import { AlertsPage } from "./pages/AlertsPage";
 import { CheckpointsPage } from "./pages/CheckpointsPage";
+import { HistoryPage } from "./pages/HistoryPage";
 import { LeasesPage } from "./pages/LeasesPage";
 import { MachinesPage } from "./pages/MachinesPage";
 import { MessagesPage } from "./pages/MessagesPage";
@@ -157,6 +158,13 @@ function ConsoleApp() {
           sessionId={route.sessionId}
           machines={machines}
           subscribeNotifications={subscribeNotifications}
+          reconnectTick={reconnectTick}
+          onUnauthorized={handleUnauthorized}
+        />
+      ) : route.page === "history" ? (
+        <HistoryPage
+          sessionId={route.sessionId}
+          machines={machines}
           reconnectTick={reconnectTick}
           onUnauthorized={handleUnauthorized}
         />

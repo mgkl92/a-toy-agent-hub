@@ -15,6 +15,8 @@ import type {
   Machine,
   ManagedSession,
   ObservedSession,
+  PiWebHistoryReadResult,
+  PiWebHistorySessionList,
   RevokeLeaseResponse,
   RevokeMachineResponse,
   RotateAttachCodeResponse,
@@ -116,6 +118,41 @@ export function listManagedSessions(signal?: AbortSignal): Promise<ManagedSessio
 
 export function listObservedSessions(signal?: AbortSignal): Promise<ObservedSession[]> {
   return apiRequest<ObservedSession[]>("/api/sessions", { signal });
+}
+
+export function listPiWebHistorySessions(
+  machineId: string,
+  offset = 0,
+  limit = 50,
+  signal?: AbortSignal,
+): Promise<PiWebHistorySessionList> {
+  const query = new URLSearchParams({
+    machine_id: machineId,
+    offset: String(offset),
+    limit: String(limit),
+  });
+  return apiRequest<PiWebHistorySessionList>(
+    `/api/history/sessions?${query.toString()}`,
+    { signal },
+  );
+}
+
+export function readPiWebHistoryMessages(
+  machineId: string,
+  sessionId: string,
+  beforeOffset = 0,
+  limit = 30,
+  signal?: AbortSignal,
+): Promise<PiWebHistoryReadResult> {
+  const query = new URLSearchParams({
+    machine_id: machineId,
+    before_offset: String(beforeOffset),
+    limit: String(limit),
+  });
+  return apiRequest<PiWebHistoryReadResult>(
+    `/api/history/sessions/${encodeURIComponent(sessionId)}/messages?${query.toString()}`,
+    { signal },
+  );
 }
 
 export function getManagedSession(
