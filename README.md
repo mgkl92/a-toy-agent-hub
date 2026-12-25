@@ -16,7 +16,9 @@ Agent Hub is runtime-agnostic and supports three first-class integration
 paths: ACP managed sessions, CLI launch tasks and external/attach integrations.
 See
 [`.scratch/agent-hub/integration-architecture.md`](.scratch/agent-hub/integration-architecture.md)
-for their boundaries and shared contracts.
+for their boundaries and shared contracts. The adapter and capability
+contract is described in
+[`.scratch/agent-hub/runtime-adapter-capabilities.md`](.scratch/agent-hub/runtime-adapter-capabilities.md).
 
 ## Current status
 

@@ -125,5 +125,7 @@ New runtimes and IDE/plugin integrations should be added as worker-side
 adapters or extension hooks that advertise their capabilities through
 compatible optional protocol fields and reuse the shared ledger, tasks, leases,
 gates, messages and loopback ingest boundaries. Hub routing and console actions
-should be driven by advertised session/adapter capabilities rather than
-assuming only ACP sessions are controllable.
+are driven by advertised session/adapter capabilities rather than assuming
+only ACP sessions are controllable; see
+[`runtime-adapter-capabilities.md`](runtime-adapter-capabilities.md) for the
+adapter ids, session/task capability fields and compatibility rules.
