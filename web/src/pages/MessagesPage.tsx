@@ -3,10 +3,10 @@ import {
   describeError,
   isUnauthorized,
   listAgentMessages,
-  listManagedSessions,
   listObservedSessions,
   sendOperatorMessage,
 } from "../api";
+import { resolveSessionCapabilities } from "../capabilities";
 import { AlertIcon, MessagesIcon, RefreshIcon } from "../components/Icons";
 import { Spinner } from "../components/Spinner";
 import { StateBadge } from "../components/StateBadge";
@@ -89,7 +89,6 @@ export function MessagesPage({
   const [sendError, setSendError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [observed, setObserved] = useState<ObservedSession[]>([]);
-  const [managedSessionIds, setManagedSessionIds] = useState<string[]>([]);
   const [filters, setFilters] = useState<MessageFilters>({
     state: "",
     machine: "",
@@ -118,16 +117,12 @@ export function MessagesPage({
 
   useEffect(() => {
     const controller = new AbortController();
-    Promise.all([
-      listObservedSessions(controller.signal),
-      listManagedSessions(controller.signal),
-    ])
-      .then(([observedList, managedList]) => {
+    listObservedSessions(controller.signal)
+      .then((observedList) => {
         if (controller.signal.aborted) {
           return;
         }
         setObserved(observedList);
-        setManagedSessionIds(managedList.map((session) => session.session_id));
       })
       .catch((loadError: unknown) => {
         if (controller.signal.aborted) {
@@ -162,11 +157,12 @@ export function MessagesPage({
   const sessionOptions = useMemo(() => {
     const values = new Map<string, string>();
     for (const session of observed) {
-      values.set(session.session_id, session.machine_id);
-    }
-    for (const sessionId of managedSessionIds) {
-      if (!values.has(sessionId)) {
-        values.set(sessionId, "managed session");
+      const capabilities = resolveSessionCapabilities(
+        session.adapter,
+        session.capabilities,
+      );
+      if (capabilities.inbox_messages) {
+        values.set(session.session_id, session.machine_id);
       }
     }
     for (const message of items) {
@@ -178,7 +174,7 @@ export function MessagesPage({
       }
     }
     return [...values.entries()];
-  }, [observed, managedSessionIds, items]);
+  }, [observed, items]);
 
   const states = useMemo(() => {
     const values = new Set(["queued", "delivered", "consumed"]);
@@ -416,11 +412,18 @@ export function MessagesPage({
             </div>
             <ul className="mt-2 space-y-3">
               {filtered.map((message) => {
-                const targetObserved = observed.some(
+                const targetObserved = observed.find(
                   (session) =>
                     session.machine_id === message.to_machine_id &&
                     session.session_id === message.to_session_id,
                 );
+                const targetCapabilities =
+                  targetObserved !== undefined
+                    ? resolveSessionCapabilities(
+                        targetObserved.adapter,
+                        targetObserved.capabilities,
+                      )
+                    : null;
                 return (
                   <li
                     key={message.id}
@@ -480,7 +483,7 @@ export function MessagesPage({
                     <p className="mt-2 whitespace-pre-wrap break-words rounded-lg border border-slate-800 bg-slate-950/60 p-2.5 text-xs leading-relaxed text-slate-200">
                       {message.body}
                     </p>
-                    {targetObserved ? (
+                    {targetCapabilities?.view_events === true ? (
                       <div className="mt-2">
                         <AppLink
                           to={`/console/activity?${new URLSearchParams({

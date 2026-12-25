@@ -10,6 +10,7 @@ import {
   shortId,
   workspaceLabel,
 } from "../format";
+import { adapterLabel, resolveSessionCapabilities } from "../capabilities";
 import { AlertIcon } from "./Icons";
 import { Spinner } from "./Spinner";
 import type { SessionDetail } from "../types";
@@ -37,13 +38,17 @@ export function WorkspaceTab({
   const [removeError, setRemoveError] = useState<string | null>(null);
   const [removeMessage, setRemoveMessage] = useState<string | null>(null);
 
+  const capabilities = resolveSessionCapabilities(detail.adapter, detail.capabilities);
   const activeSession = ACTIVE_SESSION_STATES.has(detail.state);
-  const refusalReason = activeSession
-    ? "Close the active session before removing its workspace."
-    : workspace.state !== "ready"
-      ? `Workspace is ${workspace.state}; removal is unavailable.`
-      : null;
-  const canRemove = refusalReason === null && !removing;
+  const refusalReason = !capabilities.workspace_remove
+    ? "This session adapter does not support workspace removal."
+    : activeSession
+      ? "Close the active session before removing its workspace."
+      : workspace.state !== "ready"
+        ? `Workspace is ${workspace.state}; removal is unavailable.`
+        : null;
+  const canRemove =
+    capabilities.workspace_remove && refusalReason === null && !removing;
 
   const handleRemove = async () => {
     if (!canRemove) {
@@ -84,6 +89,7 @@ export function WorkspaceTab({
           <InfoRow label="State" value={detail.state} />
           <InfoRow label="Machine" value={detail.machine_id} mono />
           <InfoRow label="Runtime" value={`${detail.runtime} · protocol v${detail.runtime_protocol_version}`} />
+          <InfoRow label="Adapter" value={adapterLabel(detail.adapter)} />
           <InfoRow
             label="Agent"
             value={
@@ -142,6 +148,7 @@ export function WorkspaceTab({
           </p>
         )}
 
+        {capabilities.workspace_remove ? (
         <div className="mt-4 rounded-xl border border-rose-500/25 bg-rose-500/5 p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -181,6 +188,11 @@ export function WorkspaceTab({
             </p>
           ) : null}
         </div>
+        ) : (
+          <p className="mt-4 rounded-lg border border-slate-800 bg-slate-950/50 px-3 py-2 text-[11px] text-slate-500">
+            Workspace removal is not supported by this session adapter.
+          </p>
+        )}
       </section>
 
       <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">

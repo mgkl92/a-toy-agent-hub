@@ -10,6 +10,10 @@ import type {
   Machine,
   ManagedSession,
 } from "../types";
+import {
+  adapterLabel,
+  describeSessionCapabilities,
+} from "../capabilities";
 import { AlertIcon, CloseIcon } from "./Icons";
 import { Spinner } from "./Spinner";
 
@@ -147,7 +151,8 @@ export function CreateSessionModal({
               New managed session
             </h2>
             <p className="mt-1 text-xs text-slate-400">
-              The hub provisions an isolated ACP runtime process on the selected worker.
+              The hub provisions an isolated runtime session on the selected worker using the
+              adapter capabilities advertised in its hello frame.
             </p>
           </div>
           <button
@@ -197,7 +202,7 @@ export function CreateSessionModal({
 
             <div>
               <label htmlFor="session-runtime" className="mb-1.5 block text-xs font-medium text-slate-300">
-                ACP runtime
+                Runtime
               </label>
               {availableRuntimes.length > 0 ? (
                 <>
@@ -210,15 +215,36 @@ export function CreateSessionModal({
                   >
                     {availableRuntimes.map((runtime) => (
                       <option key={runtime.name} value={runtime.name}>
-                        {runtime.name}
+                        {runtime.name} · {adapterLabel(runtime.adapter)}
                         {runtime.agent_name ? ` · ${runtime.agent_name}` : ""}
                         {runtime.agent_version ? ` ${runtime.agent_version}` : ""}
                       </option>
                     ))}
                   </select>
                   <p className="mt-1.5 text-[11px] text-slate-500">
-                    Protocol v{availableRuntimes.find((runtime) => runtime.name === runtimeName)?.protocol_version ?? 1} · runs locally on the worker.
+                    Protocol v{availableRuntimes.find((runtime) => runtime.name === runtimeName)?.protocol_version ?? 1} ·{" "}
+                    {adapterLabel(availableRuntimes.find((runtime) => runtime.name === runtimeName)?.adapter)} · runs locally on the worker.
                   </p>
+                  {(() => {
+                    const selectedRuntime = availableRuntimes.find((runtime) => runtime.name === runtimeName);
+                    if (!selectedRuntime) return null;
+                    const labels = describeSessionCapabilities(
+                      selectedRuntime.adapter,
+                      selectedRuntime.capabilities,
+                    );
+                    return (
+                      <div className="mt-2 flex flex-wrap gap-1.5">
+                        {labels.map((label) => (
+                          <span
+                            key={label}
+                            className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-400"
+                          >
+                            {label}
+                          </span>
+                        ))}
+                      </div>
+                    );
+                  })()}
                 </>
               ) : (
                 <div className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-400">

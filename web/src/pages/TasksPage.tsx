@@ -5,6 +5,7 @@ import { AlertIcon, PlusIcon, RefreshIcon, TasksIcon } from "../components/Icons
 import { Spinner } from "../components/Spinner";
 import { StateBadge } from "../components/StateBadge";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
+import { taskAdapterLabel } from "../capabilities";
 import { formatRelativeTime, shortId } from "../format";
 import { useRouter } from "../router";
 import type { HubNotification, Machine, Task } from "../types";
@@ -26,16 +27,6 @@ const BOARD_COLUMNS = [
   { state: "failed", label: "Failed" },
   { state: "cancelled", label: "Cancelled" },
 ];
-
-function executionBadge(mode: string): string {
-  if (mode === "managed") {
-    return "Managed";
-  }
-  if (mode === "attach") {
-    return "Attach";
-  }
-  return "Launch";
-}
 
 export function TasksPage({
   taskId,
@@ -279,7 +270,7 @@ export function TasksPage({
                                 {task.title}
                               </span>
                               <span className="shrink-0 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-400">
-                                {executionBadge(task.execution_mode)}
+                                {taskAdapterLabel(task)}
                               </span>
                             </div>
                             <div className="mt-1.5 truncate font-mono text-[11px] text-slate-500">

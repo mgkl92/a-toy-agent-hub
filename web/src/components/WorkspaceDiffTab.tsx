@@ -5,6 +5,7 @@ import {
   getWorkspaceGitStatus,
   isUnauthorized,
 } from "../api";
+import { resolveSessionCapabilities } from "../capabilities";
 import { AlertIcon, RefreshIcon } from "./Icons";
 import { Spinner } from "./Spinner";
 import type { SessionDetail, WorkspaceGitDiff, WorkspaceGitStatus } from "../types";
@@ -41,6 +42,8 @@ export function WorkspaceDiffTab({ detail, onUnauthorized }: WorkspaceDiffTabPro
   const workspace = detail.workspace;
   const isGit = workspace.kind === "git";
   const workspaceReady = workspace.state === "ready";
+  const capabilities = resolveSessionCapabilities(detail.adapter, detail.capabilities);
+  const supported = capabilities.workspace_git;
 
   useEffect(() => {
     setStatus(null);
@@ -49,7 +52,7 @@ export function WorkspaceDiffTab({ detail, onUnauthorized }: WorkspaceDiffTabPro
   }, [detail.session_id, workspace.state]);
 
   useEffect(() => {
-    if (!isGit || !workspaceReady) {
+    if (!supported || !isGit || !workspaceReady) {
       setStatus(null);
       setDiff(null);
       setLoading(false);
@@ -90,7 +93,21 @@ export function WorkspaceDiffTab({ detail, onUnauthorized }: WorkspaceDiffTabPro
       cancelled = true;
       controller.abort();
     };
-  }, [detail.session_id, isGit, workspaceReady, reload, onUnauthorized]);
+  }, [detail.session_id, isGit, supported, workspaceReady, reload, onUnauthorized]);
+
+  if (!supported) {
+    return (
+      <div className="flex h-full items-center justify-center rounded-xl border border-dashed border-slate-800 p-6 text-center">
+        <div>
+          <AlertIcon className="mx-auto h-6 w-6 text-slate-600" />
+          <p className="mt-2 text-sm font-medium text-slate-300">Workspace diff</p>
+          <p className="mt-1 max-w-sm text-xs leading-relaxed text-slate-500">
+            Workspace git status and diff are not supported by this session adapter.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="mx-auto flex h-full min-h-0 max-w-5xl flex-col">
@@ -103,7 +120,7 @@ export function WorkspaceDiffTab({ detail, onUnauthorized }: WorkspaceDiffTabPro
         </div>
         <button
           type="button"
-          disabled={!isGit || !workspaceReady || loading}
+          disabled={!supported || !isGit || !workspaceReady || loading}
           onClick={() => setReload((value) => value + 1)}
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-300 transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
         >

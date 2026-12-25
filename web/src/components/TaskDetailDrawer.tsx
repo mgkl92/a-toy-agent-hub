@@ -9,6 +9,12 @@ import {
   refreshPullRequest,
   rotateAttachCode,
 } from "../api";
+import {
+  adapterLabel,
+  resolveSessionCapabilities,
+  resolveTaskDetailCapabilities,
+  taskAdapterLabel,
+} from "../capabilities";
 import { AppLink, sessionPath } from "../router";
 import {
   formatRelativeTime,
@@ -35,8 +41,6 @@ interface TaskDetailDrawerProps {
   onChanged: () => void;
   onUnauthorized: () => void;
 }
-
-const TERMINAL_TASK_STATES = new Set(["done", "failed", "cancelled"]);
 
 function InfoRow({ label, value, mono = false }: { label: string; value: string; mono?: boolean }) {
   return (
@@ -218,8 +222,12 @@ export function TaskDetailDrawer({
 
   const pendingGates = detail?.gates.filter((gate) => gate.state === "pending") ?? [];
   const decidedGates = detail?.gates.filter((gate) => gate.state !== "pending") ?? [];
-  const isTerminal = detail !== null && TERMINAL_TASK_STATES.has(detail.state);
+  const capabilities = detail !== null ? resolveTaskDetailCapabilities(detail) : null;
   const session = detail?.session ?? null;
+  const sessionCapabilities =
+    session !== null
+      ? resolveSessionCapabilities(session.adapter, session.capabilities)
+      : null;
 
   return (
     <div
@@ -289,6 +297,9 @@ export function TaskDetailDrawer({
                 <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300">
                   {executionModeLabel(detail.execution_mode)}
                 </span>
+                <span className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-400">
+                  {taskAdapterLabel(detail)}
+                </span>
                 {detail.pull_request ? (
                   <a
                     href={detail.pull_request.url}
@@ -300,7 +311,7 @@ export function TaskDetailDrawer({
                     <ExternalIcon className="h-3 w-3" />
                   </a>
                 ) : null}
-                {!isTerminal ? (
+                {capabilities?.can_cancel === true ? (
                   <div className="ml-auto flex items-center gap-2">
                     {confirmCancel ? (
                       <>
@@ -352,7 +363,7 @@ export function TaskDetailDrawer({
                   Task actions
                 </h3>
                 <div className="mt-3 flex flex-wrap items-center gap-2">
-                  {detail.execution_mode === "attach" && detail.state === "pending" ? (
+                  {capabilities?.attach_code === true ? (
                     <button
                       type="button"
                       disabled={busyAction !== null}
@@ -363,7 +374,7 @@ export function TaskDetailDrawer({
                       New attach code
                     </button>
                   ) : null}
-                  {detail.pull_request ? (
+                  {capabilities?.can_refresh_pr === true ? (
                     <button
                       type="button"
                       disabled={busyAction !== null}
@@ -373,7 +384,7 @@ export function TaskDetailDrawer({
                       {busyAction === "pr" ? <Spinner className="h-3.5 w-3.5" /> : null}
                       Refresh PR
                     </button>
-                  ) : detail.branch ? (
+                  ) : capabilities?.can_create_pr === true ? (
                     <button
                       type="button"
                       disabled={busyAction !== null}
@@ -384,7 +395,7 @@ export function TaskDetailDrawer({
                       Create PR
                     </button>
                   ) : null}
-                  {detail.owner_session ? (
+                  {capabilities?.can_export_checkpoint === true ? (
                     <div className="flex w-full flex-wrap items-center gap-2">
                       <input
                         type="text"
@@ -446,7 +457,7 @@ export function TaskDetailDrawer({
                       {session.agent_name
                         ? `${session.agent_name}${session.agent_version ? ` ${session.agent_version}` : ""}`
                         : session.runtime}{" "}
-                      · {session.machine_id}
+                      · {session.machine_id} · {adapterLabel(session.adapter)}
                     </p>
                     {session.workspace ? (
                       <div className="mt-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs text-slate-300">
@@ -466,30 +477,40 @@ export function TaskDetailDrawer({
                       >
                         Open session
                       </AppLink>
-                      <AppLink
-                        to={`${sessionPath(session.session_id)}?tab=workspace`}
-                        className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 transition hover:bg-slate-800"
-                      >
-                        Workspace
-                      </AppLink>
-                      <AppLink
-                        to={`${sessionPath(session.session_id)}?tab=files`}
-                        className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 transition hover:bg-slate-800"
-                      >
-                        Files
-                      </AppLink>
-                      <AppLink
-                        to={`${sessionPath(session.session_id)}?tab=diff`}
-                        className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 transition hover:bg-slate-800"
-                      >
-                        Diff
-                      </AppLink>
-                      <AppLink
-                        to={`${sessionPath(session.session_id)}?tab=conversation`}
-                        className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 transition hover:bg-slate-800"
-                      >
-                        Conversation
-                      </AppLink>
+                      {capabilities?.workspace_files === true ||
+                      capabilities?.workspace_git === true ||
+                      capabilities?.workspace_remove === true ? (
+                        <AppLink
+                          to={`${sessionPath(session.session_id)}?tab=workspace`}
+                          className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 transition hover:bg-slate-800"
+                        >
+                          Workspace
+                        </AppLink>
+                      ) : null}
+                      {capabilities?.workspace_files === true ? (
+                        <AppLink
+                          to={`${sessionPath(session.session_id)}?tab=files`}
+                          className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 transition hover:bg-slate-800"
+                        >
+                          Files
+                        </AppLink>
+                      ) : null}
+                      {capabilities?.workspace_git === true ? (
+                        <AppLink
+                          to={`${sessionPath(session.session_id)}?tab=diff`}
+                          className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 transition hover:bg-slate-800"
+                        >
+                          Diff
+                        </AppLink>
+                      ) : null}
+                      {sessionCapabilities?.streaming_items === true ? (
+                        <AppLink
+                          to={`${sessionPath(session.session_id)}?tab=conversation`}
+                          className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200 transition hover:bg-slate-800"
+                        >
+                          Conversation
+                        </AppLink>
+                      ) : null}
                     </div>
                   </>
                 ) : (
@@ -508,6 +529,7 @@ export function TaskDetailDrawer({
                 <dl className="mt-3 grid gap-x-4 gap-y-3 text-xs sm:grid-cols-2">
                   <InfoRow label="Task ID" value={String(detail.id)} mono />
                   <InfoRow label="Execution mode" value={detail.execution_mode} mono />
+                  <InfoRow label="Adapter" value={taskAdapterLabel(detail)} mono />
                   <InfoRow label="Repository" value={detail.repo || "—"} mono />
                   <InfoRow label="Base ref" value={detail.base_ref || "—"} mono />
                   <InfoRow label="Branch" value={detail.branch || "—"} mono />

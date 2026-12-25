@@ -33,6 +33,10 @@ import {
   StopIcon,
 } from "../components/Icons";
 import { Spinner } from "../components/Spinner";
+import {
+  adapterLabel,
+  resolveSessionCapabilities,
+} from "../capabilities";
 import { StateBadge } from "../components/StateBadge";
 import { WorkspaceDiffTab } from "../components/WorkspaceDiffTab";
 import { WorkspaceFilesTab } from "../components/WorkspaceFilesTab";
@@ -82,6 +86,14 @@ function sessionTabFromLocation(): SessionTab {
 
 function itemTextEncoderBytes(value: string): number {
   return new TextEncoder().encode(value).length;
+}
+
+function UnsupportedCapabilityNotice({ message }: { message: string }) {
+  return (
+    <div className="mx-auto mt-6 max-w-sm rounded-xl border border-slate-800 bg-slate-900/40 p-5 text-center text-xs leading-relaxed text-slate-500">
+      {message}
+    </div>
+  );
 }
 
 function normalizeIncomingItem(
@@ -376,26 +388,28 @@ export function SessionsPage({
     setActiveTab(sessionTabFromLocation());
     stickToBottomRef.current = true;
 
-    const loadDetailAndGates = async () => {
+    const loadDetailAndGates = async (): Promise<ManagedSession | null> => {
       try {
         const [nextDetail, nextGates] = await Promise.all([
           getManagedSession(sessionId, controller.signal),
           listGates(controller.signal),
         ]);
         if (cancelled) {
-          return;
+          return null;
         }
         setDetail(nextDetail);
         setGates(nextGates);
+        return nextDetail;
       } catch (error) {
         if (cancelled || (error instanceof DOMException && error.name === "AbortError")) {
-          return;
+          return null;
         }
         if (isUnauthorized(error)) {
           onUnauthorized();
-          return;
+          return null;
         }
         setDetailError(describeError(error));
+        return null;
       } finally {
         if (!cancelled) {
           setDetailLoading(false);
@@ -442,7 +456,21 @@ export function SessionsPage({
       }
     };
 
-    void Promise.all([loadDetailAndGates(), loadInitialItems()]);
+    void (async () => {
+      const loadedDetail = await loadDetailAndGates();
+      if (cancelled) {
+        return;
+      }
+      const capabilities =
+        loadedDetail !== null
+          ? resolveSessionCapabilities(loadedDetail.adapter, loadedDetail.capabilities)
+          : null;
+      if (capabilities?.streaming_items === true) {
+        await loadInitialItems();
+      } else if (!cancelled) {
+        setItemsLoading(false);
+      }
+    })();
     return () => {
       cancelled = true;
       controller.abort();
@@ -580,6 +608,14 @@ export function SessionsPage({
     [sessions],
   );
 
+  const detailCapabilities = useMemo(
+    () =>
+      detail !== null
+        ? resolveSessionCapabilities(detail.adapter, detail.capabilities)
+        : null,
+    [detail],
+  );
+
   const pendingSessionGates = useMemo(
     () =>
       gates.filter(
@@ -591,6 +627,27 @@ export function SessionsPage({
       ),
     [gates, sessionId],
   );
+
+  const availableTabs = useMemo(() => {
+    const tabs: { id: SessionTab; label: string }[] = [
+      { id: "conversation", label: "Conversation" },
+    ];
+    if (
+      detailCapabilities !== null &&
+      (detailCapabilities.workspace_files ||
+        detailCapabilities.workspace_git ||
+        detailCapabilities.workspace_remove)
+    ) {
+      tabs.push({ id: "workspace", label: "Workspace" });
+    }
+    if (detailCapabilities?.workspace_files === true) {
+      tabs.push({ id: "files", label: "Files" });
+    }
+    if (detailCapabilities?.workspace_git === true) {
+      tabs.push({ id: "diff", label: "Diff" });
+    }
+    return tabs;
+  }, [detailCapabilities]);
 
   const openSession = (id: string) => {
     navigate(sessionPath(id));
@@ -617,7 +674,12 @@ export function SessionsPage({
   };
 
   const loadMoreItems = async () => {
-    if (sessionId === null || itemsLoadingMore || !itemsHasMore) {
+    if (
+      sessionId === null ||
+      detailCapabilities?.streaming_items !== true ||
+      itemsLoadingMore ||
+      !itemsHasMore
+    ) {
       return;
     }
     const id = sessionId;
@@ -643,7 +705,12 @@ export function SessionsPage({
   };
 
   const handleSendPrompt = async () => {
-    if (sessionId === null || detail === null || detail.state !== "idle") {
+    if (
+      sessionId === null ||
+      detail === null ||
+      detail.state !== "idle" ||
+      detailCapabilities?.can_prompt !== true
+    ) {
       return;
     }
     const prompt = composerText.trim();
@@ -718,23 +785,34 @@ export function SessionsPage({
   const idle = detail?.state === "idle";
   const promptTooLarge = promptBytes > MAX_PROMPT_BYTES;
   const canSend =
-    idle && composerText.trim().length > 0 && !promptTooLarge && !sendingPrompt;
+    detailCapabilities?.can_prompt === true &&
+    idle &&
+    composerText.trim().length > 0 &&
+    !promptTooLarge &&
+    !sendingPrompt;
   const canCancel =
-    detail !== null && (detail.state === "running" || detail.state === "waiting_gate");
+    detailCapabilities?.can_cancel === true &&
+    detail !== null &&
+    (detail.state === "running" || detail.state === "waiting_gate");
   const canClose =
-    detail !== null && detail.state !== "closed" && detail.state !== "provisioning";
+    detailCapabilities?.can_close === true &&
+    detail !== null &&
+    detail.state !== "closed" &&
+    detail.state !== "provisioning";
 
   const composerPlaceholder = !detail
     ? "Loading session…"
-    : detail.state === "idle"
-      ? "Message the agent… (Enter to send, Shift+Enter for newline)"
-      : detail.state === "running"
-        ? "Agent is running… cancel the turn to interrupt."
-        : detail.state === "waiting_gate"
-          ? "Waiting for permission approval above…"
-          : detail.state === "provisioning"
-            ? "Session is provisioning…"
-            : `Session is ${detail.state}; prompts are disabled.`;
+    : detailCapabilities?.can_prompt !== true
+      ? "This adapter does not accept prompts from the hub."
+      : detail.state === "idle"
+        ? "Message the agent… (Enter to send, Shift+Enter for newline)"
+        : detail.state === "running"
+          ? "Agent is running… cancel the turn to interrupt."
+          : detail.state === "waiting_gate"
+            ? "Waiting for permission approval above…"
+            : detail.state === "provisioning"
+              ? "Session is provisioning…"
+              : `Session is ${detail.state}; prompts are disabled.`;
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -880,7 +958,8 @@ export function SessionsPage({
                         <StateBadge state={session.state} />
                       </div>
                       <div className="mt-1.5 truncate text-xs text-slate-400">
-                        {session.machine_id} · {session.runtime}
+                        {session.machine_id} · {session.runtime} ·{" "}
+                        {adapterLabel(session.adapter)}
                       </div>
                       <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-slate-500">
                         <span className="truncate">{sessionWorkspaceSummary(session)}</span>
@@ -930,6 +1009,10 @@ export function SessionsPage({
                     target_machine_id: session.machine_id,
                     target_session_id: session.session_id,
                   }).toString()}`;
+                  const capabilities = resolveSessionCapabilities(
+                    session.adapter,
+                    session.capabilities,
+                  );
                   return (
                     <div
                       key={`${session.machine_id}:${session.session_id}`}
@@ -948,7 +1031,8 @@ export function SessionsPage({
                         </span>
                       </div>
                       <div className="mt-1.5 truncate text-xs text-slate-400">
-                        {session.machine_id} · {session.runtime || "unknown"}
+                        {session.machine_id} · {session.runtime || "unknown"} ·{" "}
+                        {adapterLabel(session.adapter)}
                         {session.label ? ` · ${session.label}` : ""}
                       </div>
                       <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-slate-500">
@@ -959,20 +1043,26 @@ export function SessionsPage({
                             : "no events"}
                         </span>
                       </div>
-                      <div className="mt-2 flex items-center gap-3 text-[11px]">
-                        <AppLink
-                          to={activityTarget}
-                          className="text-indigo-300 transition hover:text-indigo-200"
-                        >
-                          View events
-                        </AppLink>
-                        <AppLink
-                          to={messageTarget}
-                          className="text-slate-400 transition hover:text-slate-200"
-                        >
-                          Message
-                        </AppLink>
-                      </div>
+                      {capabilities.view_events || capabilities.inbox_messages ? (
+                        <div className="mt-2 flex items-center gap-3 text-[11px]">
+                          {capabilities.view_events ? (
+                            <AppLink
+                              to={activityTarget}
+                              className="text-indigo-300 transition hover:text-indigo-200"
+                            >
+                              View events
+                            </AppLink>
+                          ) : null}
+                          {capabilities.inbox_messages ? (
+                            <AppLink
+                              to={messageTarget}
+                              className="text-slate-400 transition hover:text-slate-200"
+                            >
+                              Message
+                            </AppLink>
+                          ) : null}
+                        </div>
+                      ) : null}
                     </div>
                   );
                 })}
@@ -1072,7 +1162,7 @@ export function SessionsPage({
                   </h1>
                   <StateBadge state={detail.state} />
                   <span className="hidden rounded-full border border-slate-700 bg-slate-800/70 px-2 py-0.5 text-[10px] font-medium text-slate-400 sm:inline">
-                    Managed
+                    {adapterLabel(detail.adapter)}
                   </span>
                 </div>
                 <div className="mt-0.5 truncate text-[11px] text-slate-500">
@@ -1130,14 +1220,7 @@ export function SessionsPage({
             </header>
 
             <div className="flex shrink-0 items-center gap-1 border-b border-slate-800/80 px-3">
-              {(
-                [
-                  { id: "conversation", label: "Conversation" },
-                  { id: "workspace", label: "Workspace" },
-                  { id: "files", label: "Files" },
-                  { id: "diff", label: "Diff" },
-                ] as { id: SessionTab; label: string }[]
-              ).map((tab) => (
+              {availableTabs.map((tab) => (
                 <button
                   key={tab.id}
                   type="button"
@@ -1198,7 +1281,9 @@ export function SessionsPage({
                       {itemsError}
                     </div>
                   ) : null}
-                  {itemsLoading && items.length === 0 ? (
+                  {detailCapabilities?.streaming_items !== true ? (
+                    <UnsupportedCapabilityNotice message="This adapter does not expose streaming conversation items." />
+                  ) : itemsLoading && items.length === 0 ? (
                     <div className="flex items-center justify-center gap-2 py-12 text-xs text-slate-500">
                       <Spinner className="h-4 w-4" />
                       Loading conversation…
@@ -1231,7 +1316,7 @@ export function SessionsPage({
                   )}
                 </div>
 
-                {pendingSessionGates.length > 0 ? (
+                {detailCapabilities?.permission_gates === true && pendingSessionGates.length > 0 ? (
                   <div className="border-t border-slate-800/80 bg-slate-950/70 px-4 py-3">
                     <div className="console-scrollbar mx-auto max-h-72 max-w-3xl space-y-2 overflow-y-auto">
                       {pendingSessionGates.map((gate) => (
@@ -1250,8 +1335,9 @@ export function SessionsPage({
                   </div>
                 ) : null}
 
-                <div className="shrink-0 border-t border-slate-800/80 bg-slate-950/80 px-4 py-3">
-                  <div className="mx-auto max-w-3xl">
+                {detailCapabilities?.can_prompt === true ? (
+                  <div className="shrink-0 border-t border-slate-800/80 bg-slate-950/80 px-4 py-3">
+                    <div className="mx-auto max-w-3xl">
                     <div className="flex items-end gap-2 rounded-xl border border-slate-700/80 bg-slate-900 p-2 focus-within:border-indigo-400/70">
                       <textarea
                         value={composerText}
@@ -1291,26 +1377,48 @@ export function SessionsPage({
                       </span>
                     </div>
                   </div>
-                </div>
+                  </div>
+                ) : (
+                  <div className="shrink-0 border-t border-slate-800/80 bg-slate-950/80 px-4 py-3">
+                    <div className="mx-auto max-w-3xl rounded-xl border border-slate-800 bg-slate-900/40 px-3 py-2 text-xs text-slate-500">
+                      This adapter does not accept prompts from the hub. Session content is read-only in this view.
+                    </div>
+                  </div>
+                )}
               </div>
             ) : activeTab === "workspace" ? (
               <div className="console-scrollbar min-h-0 flex-1 overflow-y-auto p-4">
-                <WorkspaceTab
-                  detail={detail}
-                  onUnauthorized={onUnauthorized}
-                  onWorkspaceRemoved={() => {
-                    scheduleSelectedRefresh();
-                    scheduleSessionsRefresh();
-                  }}
-                />
+                {detailCapabilities !== null &&
+                (detailCapabilities.workspace_files ||
+                  detailCapabilities.workspace_git ||
+                  detailCapabilities.workspace_remove) ? (
+                  <WorkspaceTab
+                    detail={detail}
+                    onUnauthorized={onUnauthorized}
+                    onWorkspaceRemoved={() => {
+                      scheduleSelectedRefresh();
+                      scheduleSessionsRefresh();
+                    }}
+                  />
+                ) : (
+                  <UnsupportedCapabilityNotice message="Workspace inspection is not supported by this session adapter." />
+                )}
               </div>
             ) : activeTab === "files" ? (
               <div className="min-h-0 flex-1 overflow-hidden p-4">
-                <WorkspaceFilesTab detail={detail} onUnauthorized={onUnauthorized} />
+                {detailCapabilities?.workspace_files === true ? (
+                  <WorkspaceFilesTab detail={detail} onUnauthorized={onUnauthorized} />
+                ) : (
+                  <UnsupportedCapabilityNotice message="Workspace files are not supported by this session adapter." />
+                )}
               </div>
             ) : (
               <div className="console-scrollbar min-h-0 flex-1 overflow-y-auto p-4">
-                <WorkspaceDiffTab detail={detail} onUnauthorized={onUnauthorized} />
+                {detailCapabilities?.workspace_git === true ? (
+                  <WorkspaceDiffTab detail={detail} onUnauthorized={onUnauthorized} />
+                ) : (
+                  <UnsupportedCapabilityNotice message="Workspace git diff is not supported by this session adapter." />
+                )}
               </div>
             )}
           </>

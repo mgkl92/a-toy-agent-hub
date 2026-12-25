@@ -12,12 +12,41 @@ export interface RepositoryDescriptor {
   default_base_ref: string;
 }
 
+export interface SessionCapabilities {
+  view_events: boolean;
+  can_prompt: boolean;
+  can_cancel: boolean;
+  can_close: boolean;
+  streaming_items: boolean;
+  permission_gates: boolean;
+  workspace_files: boolean;
+  workspace_git: boolean;
+  workspace_remove: boolean;
+  inbox_messages: boolean;
+}
+
+export interface TaskCapabilities {
+  can_cancel: boolean;
+  can_prompt: boolean;
+  attach_code: boolean;
+  can_create_pr: boolean;
+  can_refresh_pr: boolean;
+  can_export_checkpoint: boolean;
+  can_open_session: boolean;
+  workspace_files: boolean;
+  workspace_git: boolean;
+  workspace_remove: boolean;
+  inbox_messages: boolean;
+}
+
 export interface RuntimeDescriptor {
   name: string;
   protocol_version: number;
   available: boolean;
   agent_name?: string;
   agent_version?: string;
+  adapter?: string;
+  capabilities?: Partial<SessionCapabilities>;
 }
 
 export interface Machine {
@@ -67,6 +96,8 @@ export interface ManagedSession {
   workspace: Workspace;
   runtime: string;
   runtime_protocol_version: number;
+  adapter?: string;
+  capabilities?: Partial<SessionCapabilities>;
   agent_name: string;
   agent_version: string;
   state: ManagedSessionState;
@@ -93,6 +124,8 @@ export interface ObservedSession {
   state: string;
   last_event_ms: number | null;
   acked_seq: number;
+  adapter?: string;
+  capabilities?: Partial<SessionCapabilities>;
 }
 
 export interface PiWebHistorySession {
@@ -280,6 +313,7 @@ export interface Task {
   created_at_ms: number;
   updated_at_ms: number;
   pull_request: PullRequest | null;
+  capabilities?: Partial<TaskCapabilities>;
   session_state?: string;
   workspace_state?: string;
 }

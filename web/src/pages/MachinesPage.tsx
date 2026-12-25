@@ -1,5 +1,9 @@
 import { useState } from "react";
 import { describeError, isUnauthorized, revokeMachine } from "../api";
+import {
+  adapterLabel,
+  describeSessionCapabilities,
+} from "../capabilities";
 import { AlertIcon, RefreshIcon } from "../components/Icons";
 import { Spinner } from "../components/Spinner";
 import { formatRelativeTime, formatTimestamp } from "../format";
@@ -130,7 +134,7 @@ function MachineCard({
         </div>
         <div>
           <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-            ACP runtimes
+            Runtimes
           </h3>
           {machine.runtimes.length === 0 ? (
             <p className="mt-2 text-xs text-slate-600">None configured</p>
@@ -154,9 +158,21 @@ function MachineCard({
                     </span>
                   </div>
                   <div className="mt-0.5 text-[10px] text-slate-500">
-                    protocol v{runtime.protocol_version}
+                    {adapterLabel(runtime.adapter)} · protocol v{runtime.protocol_version}
                     {runtime.agent_name ? ` · ${runtime.agent_name}` : ""}
                     {runtime.agent_version ? ` ${runtime.agent_version}` : ""}
+                  </div>
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {describeSessionCapabilities(runtime.adapter, runtime.capabilities).map(
+                      (label) => (
+                        <span
+                          key={label}
+                          className="rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-500"
+                        >
+                          {label}
+                        </span>
+                      ),
+                    )}
                   </div>
                 </li>
               ))}
@@ -240,8 +256,8 @@ export function MachinesPage({
           <div>
             <h1 className="text-lg font-semibold text-slate-100">Machines</h1>
             <p className="mt-1 text-xs text-slate-500">
-              Workers advertise repositories and ACP runtimes on each hello. Descriptors refresh
-              when a worker reconnects.
+              Workers advertise repositories and runtime adapters on each hello. Descriptors and
+              capabilities refresh when a worker reconnects.
             </p>
           </div>
           <button

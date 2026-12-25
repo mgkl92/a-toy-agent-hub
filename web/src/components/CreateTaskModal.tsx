@@ -5,6 +5,10 @@ import {
   describeError,
   isUnauthorized,
 } from "../api";
+import {
+  adapterLabel,
+  describeSessionCapabilities,
+} from "../capabilities";
 import type { CreateTaskRequest, Machine } from "../types";
 import { AlertIcon, CloseIcon } from "./Icons";
 import { Spinner } from "./Spinner";
@@ -126,7 +130,7 @@ export function CreateTaskModal({
       if (submitError instanceof ApiError && submitError.code === "machine_offline") {
         setError("The selected machine is offline. Start its worker and try again.");
       } else if (submitError instanceof ApiError && submitError.code === "runtime_unavailable") {
-        setError("The selected ACP runtime is not available on this worker.");
+        setError("The selected runtime is not available on this worker.");
       } else if (submitError instanceof ApiError && submitError.code === "repository_unavailable") {
         setError("The selected repository is not advertised by this worker.");
       } else {
@@ -291,7 +295,7 @@ export function CreateTaskModal({
 
               <div>
                 <label htmlFor="task-runtime" className="mb-1.5 block text-xs font-medium text-slate-300">
-                  ACP runtime
+                  Runtime
                 </label>
                 {availableRuntimes.length > 0 ? (
                   <select
@@ -303,7 +307,7 @@ export function CreateTaskModal({
                   >
                     {availableRuntimes.map((runtime) => (
                       <option key={runtime.name} value={runtime.name}>
-                        {runtime.name}
+                        {runtime.name} · {adapterLabel(runtime.adapter)}
                         {runtime.agent_name ? ` · ${runtime.agent_name}` : ""}
                       </option>
                     ))}
@@ -312,9 +316,33 @@ export function CreateTaskModal({
                   <div className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-400">
                     {selectedMachine === null
                       ? "Select a machine."
-                      : "No available ACP runtime is advertised by this worker."}
+                      : "No available runtime is advertised by this worker."}
                   </div>
                 )}
+                {availableRuntimes.length > 0
+                  ? (() => {
+                      const selectedRuntime = availableRuntimes.find(
+                        (runtime) => runtime.name === runtimeName,
+                      );
+                      if (!selectedRuntime) return null;
+                      const labels = describeSessionCapabilities(
+                        selectedRuntime.adapter,
+                        selectedRuntime.capabilities,
+                      );
+                      return (
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {labels.map((label) => (
+                            <span
+                              key={label}
+                              className="rounded-full border border-slate-700 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-400"
+                            >
+                              {label}
+                            </span>
+                          ))}
+                        </div>
+                      );
+                    })()
+                  : null}
               </div>
 
               <div className="grid gap-3 sm:grid-cols-2">

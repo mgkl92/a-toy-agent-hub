@@ -6,6 +6,7 @@ import {
   listWorkspaceFiles,
   readWorkspaceFile,
 } from "../api";
+import { resolveSessionCapabilities } from "../capabilities";
 import { AlertIcon, RefreshIcon } from "./Icons";
 import { Spinner } from "./Spinner";
 import type { SessionDetail, WorkspaceEntry, WorkspaceFileContent } from "../types";
@@ -82,6 +83,8 @@ export function WorkspaceFilesTab({ detail, onUnauthorized }: WorkspaceFilesTabP
   const [fileReload, setFileReload] = useState(0);
 
   const workspaceReady = detail.workspace.state === "ready";
+  const capabilities = resolveSessionCapabilities(detail.adapter, detail.capabilities);
+  const supported = capabilities.workspace_files;
 
   useEffect(() => {
     setDirectoryPath("");
@@ -95,7 +98,7 @@ export function WorkspaceFilesTab({ detail, onUnauthorized }: WorkspaceFilesTabP
   }, [detail.session_id, detail.workspace.state]);
 
   useEffect(() => {
-    if (!workspaceReady) {
+    if (!supported || !workspaceReady) {
       setEntries([]);
       setListLoading(false);
       setListError(null);
@@ -137,10 +140,10 @@ export function WorkspaceFilesTab({ detail, onUnauthorized }: WorkspaceFilesTabP
       cancelled = true;
       controller.abort();
     };
-  }, [detail.session_id, workspaceReady, directoryPath, listReload, onUnauthorized]);
+  }, [detail.session_id, supported, workspaceReady, directoryPath, listReload, onUnauthorized]);
 
   useEffect(() => {
-    if (selectedPath === null || !workspaceReady) {
+    if (selectedPath === null || !supported || !workspaceReady) {
       setFile(null);
       setFileLoading(false);
       setFileError(null);
@@ -184,9 +187,23 @@ export function WorkspaceFilesTab({ detail, onUnauthorized }: WorkspaceFilesTabP
       cancelled = true;
       controller.abort();
     };
-  }, [detail.session_id, workspaceReady, selectedPath, fileReload, onUnauthorized]);
+  }, [detail.session_id, supported, workspaceReady, selectedPath, fileReload, onUnauthorized]);
 
   const pathSegments = directoryPath.length > 0 ? directoryPath.split("/") : [];
+
+  if (!supported) {
+    return (
+      <div className="flex h-full items-center justify-center rounded-xl border border-dashed border-slate-800 p-6 text-center">
+        <div>
+          <AlertIcon className="mx-auto h-6 w-6 text-slate-600" />
+          <p className="mt-2 text-sm font-medium text-slate-300">Workspace files</p>
+          <p className="mt-1 max-w-sm text-xs leading-relaxed text-slate-500">
+            Workspace file browsing is not supported by this session adapter.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -199,7 +216,7 @@ export function WorkspaceFilesTab({ detail, onUnauthorized }: WorkspaceFilesTabP
         </div>
         <button
           type="button"
-          disabled={!workspaceReady || listLoading}
+          disabled={!supported || !workspaceReady || listLoading}
           onClick={() => setListReload((value) => value + 1)}
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-300 transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
         >
