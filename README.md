@@ -17,9 +17,9 @@ with the M0 proof notes in
 Implemented and exercised by the black-box test suite:
 
 - Hub HTTP API on Boost.Asio/Beast: `GET /healthz`, embedded v2 console
-  (`/` and `/console`, `/console/assets/app.js`, `/console/assets/app.css`
-  with browser-history fallback for `/console/...` routes; the legacy v1
-  page and `/app.js`/`/app.css` routes are retired and return 404), cookie login
+  (`/` and `/console`, `/console/assets/*` with browser-history fallback for
+  `/console/...` routes; the legacy v1 page and `/app.js`/`/app.css` routes are
+  retired and return 404), cookie login
   `POST /api/login`, and JSON snapshots for machines, sessions, events,
   tasks, leases, gates, checkpoints, alerts and agent messages
   (`GET /api/messages`). Event
@@ -111,9 +111,11 @@ Implemented and exercised by the black-box test suite:
   `launch` and `attach` task creation remains the default when no mode or
   managed fields are supplied, and the worker `--runtime-command` path is
   unchanged.
-- Web console (M1b/M2/M3/M4): `web/` is a typed React 19 + Vite + Tailwind CSS
-  app built by CMake (`npm ci` and `npm run build`) with production assets
-  embedded into the hub. Served at `/console`, it provides token login, a
+- Web console (M1b/M2/M3/M4): `web/` is a typed Preact-compatible React
+  runtime + Vite + Tailwind CSS app built by CMake (`npm ci` and `npm run build`)
+  with production assets embedded into the hub. The bundle is split into
+  parallel module chunks and CSS is inlined into the shell to reduce
+  high-latency load time. Served at `/console`, it provides token login, a
   persistent navigation shell (primary Sessions, Tasks, Machines, Approvals and
   secondary Operations entries for Activity/Audit, Alerts, Leases, Messages and
   Checkpoints; no v1 link), a separate read-only Observed sessions list for
@@ -575,10 +577,11 @@ Pi Web history pages. Pi Web history is lazy/read-only: the worker reads its
 local `pi-web-session-index.json` and `sessions/**.jsonl` on demand when
 started with `--pi-web-dir`; the hub stores nothing and proxies bounded list
 and reverse-paginated message reads (`GET /api/history/sessions` and `GET
-/api/history/sessions/{id}/messages`). Console JS/CSS assets and JSON API
-responses are gzip-compressed when `Accept-Encoding: gzip` is sent; static
-assets carry ETags and answer conditional requests with 304 Not Modified.
-Activity accepts free-text search and
+/api/history/sessions/{id}/messages`). The console serves its CSS inline and
+splits JavaScript into parallel module chunks; JS/CSS and JSON API responses
+are gzip-compressed when `Accept-Encoding: gzip` is sent. Versioned static URLs
+are cached immutably, while unversioned assets carry ETags and answer
+conditional requests with 304 Not Modified. Activity accepts free-text search and
 machine/session/task filters backed by the hub's FTS index and a live event
 tail; Alerts support state, type, machine/session keyword filters with
 `View session` / `View task` navigation; Messages supports operator sends
@@ -961,9 +964,9 @@ forwards arbitrary transcript events.
   store, forge pull-request client, managed git hooks/audit ingestion and the
   embedded v2 console assets (`web_assets.cc` embeds `web/`; `src/hub/web/`
   retains the retired v1 sources for reference only and is not built).
-- `web/` – React + Vite + Tailwind TypeScript console source, built into the
-  hub as the `/` and `/console` WebUI (`package.json`, `package-lock.json` and
-  `src/`).
+- `web/` – Preact (React-compatible) + Vite + Tailwind TypeScript console
+  source, built into the hub as the `/` and `/console` WebUI (`package.json`,
+  `package-lock.json` and `src/`).
 - `src/worker/` – worker executable, outbound WebSocket client, heartbeat and
   reconnect manager, durable event spool, loopback ingestion endpoint, task
   execution loop, process executor, git worktree manager, gate policy and the

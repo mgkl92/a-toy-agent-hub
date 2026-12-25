@@ -42,6 +42,11 @@ add_custom_command(
     "${HUB_WEBAPP_DIR}/index.html"
     "${HUB_WEBAPP_DIR}/assets/app.js"
     "${HUB_WEBAPP_DIR}/assets/app.css"
+    "${HUB_WEBAPP_DIR}/assets/vendor.js"
+    "${HUB_WEBAPP_DIR}/assets/shared.js"
+    "${HUB_WEBAPP_DIR}/assets/pages-sessions.js"
+    "${HUB_WEBAPP_DIR}/assets/pages-ops.js"
+    "${HUB_WEBAPP_DIR}/assets/pages-views.js"
   COMMAND "${CMAKE_COMMAND}" -E env
     "AGENT_HUB_FRONTEND_OUTDIR=${HUB_WEBAPP_DIR}"
     "${AGENT_HUB_NPM_EXECUTABLE}" run build
@@ -72,6 +77,11 @@ set(HUB_WEB_ASSET_INCS
   "${HUB_GEN_DIR}/console_index_html_data.inc"
   "${HUB_GEN_DIR}/console_app_js_data.inc"
   "${HUB_GEN_DIR}/console_app_css_data.inc"
+  "${HUB_GEN_DIR}/console_vendor_js_data.inc"
+  "${HUB_GEN_DIR}/console_shared_js_data.inc"
+  "${HUB_GEN_DIR}/console_pages_sessions_js_data.inc"
+  "${HUB_GEN_DIR}/console_pages_ops_js_data.inc"
+  "${HUB_GEN_DIR}/console_pages_views_js_data.inc"
 )
 
 agent_hub_embed_asset(
@@ -83,6 +93,21 @@ agent_hub_embed_asset(
 agent_hub_embed_asset(
   "${HUB_WEBAPP_DIR}/assets/app.css" kConsoleAppCss
   "${HUB_GEN_DIR}/console_app_css_data.inc")
+agent_hub_embed_asset(
+  "${HUB_WEBAPP_DIR}/assets/vendor.js" kConsoleVendorJs
+  "${HUB_GEN_DIR}/console_vendor_js_data.inc")
+agent_hub_embed_asset(
+  "${HUB_WEBAPP_DIR}/assets/shared.js" kConsoleSharedJs
+  "${HUB_GEN_DIR}/console_shared_js_data.inc")
+agent_hub_embed_asset(
+  "${HUB_WEBAPP_DIR}/assets/pages-sessions.js" kConsolePagesSessionsJs
+  "${HUB_GEN_DIR}/console_pages_sessions_js_data.inc")
+agent_hub_embed_asset(
+  "${HUB_WEBAPP_DIR}/assets/pages-ops.js" kConsolePagesOpsJs
+  "${HUB_GEN_DIR}/console_pages_ops_js_data.inc")
+agent_hub_embed_asset(
+  "${HUB_WEBAPP_DIR}/assets/pages-views.js" kConsolePagesViewsJs
+  "${HUB_GEN_DIR}/console_pages_views_js_data.inc")
 
 add_custom_target(agent_hub_web_assets
   DEPENDS

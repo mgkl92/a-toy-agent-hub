@@ -201,13 +201,13 @@ bool ClientAcceptsGzip(const http::request<http::string_body>& request) {
   return gzip_seen ? gzip_allowed : wildcard_allowed;
 }
 
-std::optional<std::string> GzipCompress(std::string_view input) {
+std::optional<std::string> GzipCompress(std::string_view input, int level) {
   if (input.size() > std::numeric_limits<uInt>::max()) {
     return std::nullopt;
   }
   z_stream stream{};
-  if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED,
-                   MAX_WBITS + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+  if (deflateInit2(&stream, level, Z_DEFLATED, MAX_WBITS + 16, 8,
+                   Z_DEFAULT_STRATEGY) != Z_OK) {
     return std::nullopt;
   }
   stream.next_in = reinterpret_cast<Bytef*>(
@@ -238,7 +238,7 @@ http::response<http::string_body> MakeJsonResponse(
   response.set(http::field::vary, "Accept-Encoding");
   if (response.body().size() >= kMinCompressBytes &&
       ClientAcceptsGzip(request)) {
-    auto compressed = GzipCompress(response.body());
+    auto compressed = GzipCompress(response.body(), Z_DEFAULT_COMPRESSION);
     if (compressed.has_value() && compressed->size() < response.body().size()) {
       response.body() = std::move(*compressed);
       response.set(http::field::content_encoding, "gzip");
@@ -259,13 +259,15 @@ struct CachedAsset {
   std::string gzip_body;
   std::string etag_identity;
   std::string etag_gzip;
+  std::string version;
 };
 
-CachedAsset BuildCachedAsset(std::string_view body) {
+CachedAsset BuildCachedAsset(std::string_view body, std::string_view version) {
   CachedAsset asset;
   const std::string hash = common::Sha256Digest::Compute(body).ToHex();
   asset.etag_identity = "\"" + hash + "\"";
-  auto compressed = GzipCompress(body);
+  asset.version = std::string(version);
+  auto compressed = GzipCompress(body, Z_BEST_COMPRESSION);
   if (compressed.has_value() && compressed->size() < body.size()) {
     asset.gzip_body = std::move(*compressed);
     asset.etag_gzip = "\"" + hash + "-gzip\"";
@@ -273,14 +275,133 @@ CachedAsset BuildCachedAsset(std::string_view body) {
   return asset;
 }
 
-const CachedAsset& ConsoleAppJsAsset() {
-  static const CachedAsset asset = BuildCachedAsset(kConsoleAppJs);
-  return asset;
+void ReplaceAll(std::string* text, std::string_view from,
+                std::string_view to) {
+  std::size_t pos = 0;
+  while ((pos = text->find(from, pos)) != std::string::npos) {
+    text->replace(pos, from.size(), to);
+    pos += to.size();
+  }
 }
 
-const CachedAsset& ConsoleAppCssAsset() {
-  static const CachedAsset asset = BuildCachedAsset(kConsoleAppCss);
-  return asset;
+std::string RewriteJsImports(
+    std::string_view body,
+    const std::map<std::string, std::string>& versions_by_filename) {
+  std::string output(body);
+  for (const auto& [filename, version] : versions_by_filename) {
+    ReplaceAll(&output, "\"./" + filename + "\"",
+               "\"./" + filename + "?v=" + version + "\"");
+  }
+  return output;
+}
+
+std::map<std::string, CachedAsset> BuildCachedConsoleAssets() {
+  std::map<std::string, std::string> versions_by_path;
+  std::map<std::string, std::string> versions_by_filename;
+  for (const ConsoleAsset& asset : ConsoleAssets()) {
+    const std::string hash =
+        common::Sha256Digest::Compute(asset.body).ToHex();
+    const std::string version = hash.substr(0, 16);
+    versions_by_path.emplace(std::string(asset.path), version);
+    const std::size_t slash = asset.path.rfind('/');
+    const std::string_view filename =
+        slash == std::string_view::npos ? asset.path
+                                        : asset.path.substr(slash + 1);
+    versions_by_filename.emplace(std::string(filename), version);
+  }
+  std::map<std::string, CachedAsset> cache;
+  for (const ConsoleAsset& asset : ConsoleAssets()) {
+    std::string body(asset.body);
+    if (asset.path.ends_with(".js")) {
+      body = RewriteJsImports(body, versions_by_filename);
+    }
+    cache.emplace(asset.path,
+                   BuildCachedAsset(body, versions_by_path[std::string(asset.path)]));
+  }
+  return cache;
+}
+
+const std::map<std::string, CachedAsset>& CachedConsoleAssets() {
+  static const std::map<std::string, CachedAsset> cache =
+      BuildCachedConsoleAssets();
+  return cache;
+}
+
+const CachedAsset* FindCachedConsoleAsset(std::string_view path) {
+  const auto& cache = CachedConsoleAssets();
+  const auto it = cache.find(std::string(path));
+  return it == cache.end() ? nullptr : &it->second;
+}
+
+struct ConsoleIndexData {
+  std::string html;
+  CachedAsset cached;
+};
+
+ConsoleIndexData BuildConsoleIndexData() {
+  ConsoleIndexData data;
+  data.html = std::string(ConsoleIndexHtml());
+  const std::size_t stylesheet = data.html.find("<link rel=\"stylesheet\"");
+  if (stylesheet != std::string::npos) {
+    const std::size_t end = data.html.find('>', stylesheet);
+    if (end != std::string::npos &&
+        std::string_view(data.html)
+                .substr(stylesheet, end - stylesheet + 1)
+                .find("/console/assets/app.css") != std::string_view::npos) {
+      data.html.erase(stylesheet, end - stylesheet + 1);
+    }
+  }
+  for (const ConsoleAsset& asset : ConsoleAssets()) {
+    if (asset.path == "/console/assets/app.css") {
+      continue;
+    }
+    const CachedAsset* cached = FindCachedConsoleAsset(asset.path);
+    if (cached == nullptr) {
+      continue;
+    }
+    ReplaceAll(&data.html, asset.path,
+               std::string(asset.path) + "?v=" + cached->version);
+  }
+  const ConsoleAsset* css = FindConsoleAsset("/console/assets/app.css");
+  if (css != nullptr) {
+    const std::string style_tag =
+        "<style>" + std::string(css->body) + "</style>";
+    const std::size_t head_end = data.html.find("</head>");
+    if (head_end == std::string::npos) {
+      data.html += style_tag;
+    } else {
+      data.html.insert(head_end, style_tag);
+    }
+  }
+  data.cached = BuildCachedAsset(
+      data.html, common::Sha256Digest::Compute(data.html).ToHex().substr(0, 16));
+  return data;
+}
+
+const ConsoleIndexData& ConsoleIndex() {
+  static const ConsoleIndexData data = BuildConsoleIndexData();
+  return data;
+}
+
+bool AssetVersionMatches(std::string_view target, std::string_view version) {
+  const std::size_t query_start = target.find('?');
+  if (query_start == std::string_view::npos) {
+    return false;
+  }
+  std::string_view query = target.substr(query_start + 1);
+  while (!query.empty()) {
+    const std::size_t amp = query.find('&');
+    const std::string_view part =
+        query.substr(0, amp == std::string_view::npos ? query.size() : amp);
+    if (part.starts_with("v=") && part.substr(2) == version) {
+      return true;
+    }
+    if (amp == std::string_view::npos) {
+      break;
+    }
+    query.remove_prefix(amp + 1);
+  }
+  return false;
 }
 
 bool IfNoneMatchMatches(std::string_view header, std::string_view etag) {
@@ -310,6 +431,13 @@ http::response<http::string_body> MakeAssetResponse(
     const http::request<http::string_body>& request) {
   const bool use_gzip = cache != nullptr && !cache->gzip_body.empty() &&
                         ClientAcceptsGzip(request);
+  const bool versioned =
+      cache != nullptr && !cache->version.empty() &&
+      AssetVersionMatches(request.target(), cache->version);
+  const std::string_view cache_control =
+      cache == nullptr
+          ? "no-store"
+          : (versioned ? "public, max-age=31536000, immutable" : "no-cache");
   if (cache != nullptr) {
     const std::string& etag =
         use_gzip ? cache->etag_gzip : cache->etag_identity;
@@ -318,7 +446,7 @@ http::response<http::string_body> MakeAssetResponse(
       http::response<http::string_body> response{
           http::status::not_modified, request.version()};
       response.set(http::field::server, kServerName);
-      response.set(http::field::cache_control, "no-cache");
+      response.set(http::field::cache_control, cache_control);
       response.set(http::field::etag, etag);
       response.set(http::field::vary, "Accept-Encoding");
       response.keep_alive(request.keep_alive());
@@ -330,8 +458,7 @@ http::response<http::string_body> MakeAssetResponse(
                                              request.version()};
   response.set(http::field::server, kServerName);
   response.set(http::field::content_type, content_type);
-  response.set(http::field::cache_control,
-               cache == nullptr ? "no-store" : "no-cache");
+  response.set(http::field::cache_control, cache_control);
   if (cache != nullptr) {
     response.set(http::field::etag,
                  use_gzip ? cache->etag_gzip : cache->etag_identity);
@@ -5639,9 +5766,9 @@ HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
                                   "method_not_allowed", "GET required",
                                   request);
     }
-    co_return MakeAssetResponse(kConsoleIndexHtml,
-                                "text/html; charset=utf-8", nullptr,
-                                request);
+    co_return MakeAssetResponse(ConsoleIndex().html,
+                                "text/html; charset=utf-8",
+                                &ConsoleIndex().cached, request);
   }
 
   if (path == "/console" || path.starts_with("/console/")) {
@@ -5650,22 +5777,18 @@ HttpServer::Impl::RouteHttp(const http::request<http::string_body>& request) {
                                   "method_not_allowed", "GET required",
                                   request);
     }
-    if (path == "/console/assets/app.js") {
-      co_return MakeAssetResponse(kConsoleAppJs,
-                                  "text/javascript; charset=utf-8",
-                                  &ConsoleAppJsAsset(), request);
-    }
-    if (path == "/console/assets/app.css") {
-      co_return MakeAssetResponse(kConsoleAppCss, "text/css; charset=utf-8",
-                                  &ConsoleAppCssAsset(), request);
+    if (const ConsoleAsset* asset = FindConsoleAsset(path)) {
+      co_return MakeAssetResponse(
+          asset->body, asset->content_type,
+          FindCachedConsoleAsset(asset->path), request);
     }
     if (path.starts_with("/console/assets")) {
       co_return MakeErrorResponse(http::status::not_found, "not_found",
                                   "asset not found", request);
     }
-    co_return MakeAssetResponse(kConsoleIndexHtml,
-                                "text/html; charset=utf-8", nullptr,
-                                request);
+    co_return MakeAssetResponse(ConsoleIndex().html,
+                                "text/html; charset=utf-8",
+                                &ConsoleIndex().cached, request);
   }
 
   if (is_post && path == "/api/login") {

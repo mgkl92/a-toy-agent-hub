@@ -1790,8 +1790,11 @@ TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
   EXPECT_EQ(response.status, 200u);
   EXPECT_EQ(response.content_type, "text/html; charset=utf-8");
   EXPECT_NE(response.body.find("Agent Hub Console"), std::string::npos);
-  EXPECT_NE(response.body.find("/console/assets/app.js"), std::string::npos);
-  EXPECT_NE(response.body.find("/console/assets/app.css"), std::string::npos);
+  EXPECT_NE(response.body.find("/console/assets/app.js?v="),
+            std::string::npos);
+  EXPECT_NE(response.body.find("<style>"), std::string::npos);
+  EXPECT_NE(response.body.find("bg-slate-950"), std::string::npos);
+  EXPECT_EQ(response.body.find("rel=\"stylesheet\""), std::string::npos);
   EXPECT_NE(response.body.find("<div id=\"root\">"), std::string::npos);
   EXPECT_EQ(response.body.find("alerts-list"), std::string::npos);
   EXPECT_EQ(response.body.find("message-send-form"), std::string::npos);
@@ -1807,8 +1810,11 @@ TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
   EXPECT_EQ(response.status, 200u);
   EXPECT_EQ(response.content_type, "text/html; charset=utf-8");
   EXPECT_NE(response.body.find("Agent Hub Console"), std::string::npos);
-  EXPECT_NE(response.body.find("/console/assets/app.js"), std::string::npos);
-  EXPECT_NE(response.body.find("/console/assets/app.css"), std::string::npos);
+  EXPECT_NE(response.body.find("/console/assets/app.js?v="),
+            std::string::npos);
+  EXPECT_NE(response.body.find("<style>"), std::string::npos);
+  EXPECT_NE(response.body.find("bg-slate-950"), std::string::npos);
+  EXPECT_EQ(response.body.find("rel=\"stylesheet\""), std::string::npos);
   EXPECT_NE(response.body.find("<div id=\"root\">"), std::string::npos);
 
   ASSERT_TRUE(HttpRequest(port_, "GET", "/console/sessions", "", {},
@@ -1821,32 +1827,42 @@ TEST_F(HubBlackBoxTest, HealthAndStaticAssets) {
   EXPECT_EQ(response.status, 200u);
   EXPECT_NE(response.body.find("Agent Hub Console"), std::string::npos);
 
-  ASSERT_TRUE(HttpRequest(port_, "GET", "/console/assets/app.js", "", {},
-                          &response));
-  EXPECT_EQ(response.status, 200u);
-  EXPECT_EQ(response.content_type, "text/javascript; charset=utf-8");
-  EXPECT_NE(response.body.find("Managed sessions"), std::string::npos);
-  EXPECT_NE(response.body.find("Observed sessions"), std::string::npos);
-  EXPECT_NE(response.body.find("New session"), std::string::npos);
-  EXPECT_NE(response.body.find("No session selected"), std::string::npos);
-  EXPECT_NE(response.body.find("Permission required"), std::string::npos);
-  EXPECT_NE(response.body.find("/api/managed-sessions"), std::string::npos);
-  EXPECT_NE(response.body.find("session_delta"), std::string::npos);
-  EXPECT_NE(response.body.find("Waiting approval"), std::string::npos);
-  EXPECT_NE(response.body.find("Load more items"), std::string::npos);
+  std::string bundle;
+  for (const char* asset_path : {"/console/assets/app.js",
+                                "/console/assets/vendor.js",
+                                "/console/assets/shared.js",
+                                "/console/assets/pages-sessions.js",
+                                "/console/assets/pages-ops.js",
+                                "/console/assets/pages-views.js"}) {
+    ASSERT_TRUE(HttpRequest(port_, "GET", asset_path, "", {}, &response));
+    EXPECT_EQ(response.status, 200u);
+    EXPECT_EQ(response.content_type, "text/javascript; charset=utf-8");
+    EXPECT_FALSE(response.body.empty());
+    bundle += response.body;
+    bundle += "\n";
+  }
+  EXPECT_NE(bundle.find("Managed sessions"), std::string::npos);
+  EXPECT_NE(bundle.find("Observed sessions"), std::string::npos);
+  EXPECT_NE(bundle.find("New session"), std::string::npos);
+  EXPECT_NE(bundle.find("No session selected"), std::string::npos);
+  EXPECT_NE(bundle.find("Permission required"), std::string::npos);
+  EXPECT_NE(bundle.find("/api/managed-sessions"), std::string::npos);
+  EXPECT_NE(bundle.find("session_delta"), std::string::npos);
+  EXPECT_NE(bundle.find("Waiting approval"), std::string::npos);
+  EXPECT_NE(bundle.find("Load more items"), std::string::npos);
 
-  EXPECT_NE(response.body.find("Task actions"), std::string::npos);
-  EXPECT_NE(response.body.find("Activity"), std::string::npos);
-  EXPECT_NE(response.body.find("No alerts match the current filters."),
+  EXPECT_NE(bundle.find("Task actions"), std::string::npos);
+  EXPECT_NE(bundle.find("Activity"), std::string::npos);
+  EXPECT_NE(bundle.find("No alerts match the current filters."),
             std::string::npos);
-  EXPECT_NE(response.body.find("No agent messages match the current filters."),
+  EXPECT_NE(bundle.find("No agent messages match the current filters."),
             std::string::npos);
-  EXPECT_NE(response.body.find("No leases yet."), std::string::npos);
-  EXPECT_NE(response.body.find("No checkpoints yet."), std::string::npos);
-  EXPECT_NE(response.body.find("Revoke token"), std::string::npos);
-  EXPECT_NE(response.body.find("Export checkpoint"), std::string::npos);
-  EXPECT_NE(response.body.find("/api/events"), std::string::npos);
-  EXPECT_NE(response.body.find("/api/checkpoints"), std::string::npos);
+  EXPECT_NE(bundle.find("No leases yet."), std::string::npos);
+  EXPECT_NE(bundle.find("No checkpoints yet."), std::string::npos);
+  EXPECT_NE(bundle.find("Revoke token"), std::string::npos);
+  EXPECT_NE(bundle.find("Export checkpoint"), std::string::npos);
+  EXPECT_NE(bundle.find("/api/events"), std::string::npos);
+  EXPECT_NE(bundle.find("/api/checkpoints"), std::string::npos);
 
   ASSERT_TRUE(HttpRequest(port_, "GET", "/console/activity", "", {},
                           &response));
@@ -1950,6 +1966,55 @@ TEST_F(HubBlackBoxTest, ConsoleAssetsSupportGzipAndConditionalGet) {
   EXPECT_EQ(css.status, 200u);
   EXPECT_EQ(css.content_encoding, "gzip");
   EXPECT_EQ(css.content_type, "text/css; charset=utf-8");
+
+  HttpResponse index;
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/console/history", "", {}, &index));
+  EXPECT_EQ(index.status, 200u);
+  EXPECT_EQ(index.content_type, "text/html; charset=utf-8");
+  EXPECT_EQ(index.cache_control, "no-cache");
+  EXPECT_FALSE(index.etag.empty());
+  const std::string app_marker = "/console/assets/app.js?v=";
+  const std::size_t app_pos = index.body.find(app_marker);
+  ASSERT_NE(app_pos, std::string::npos);
+  const std::size_t app_end = index.body.find('"', app_pos);
+  ASSERT_NE(app_end, std::string::npos);
+  const std::string versioned_app =
+      index.body.substr(app_pos, app_end - app_pos);
+  EXPECT_NE(index.body.find("/console/assets/vendor.js?v="),
+            std::string::npos);
+  EXPECT_NE(index.body.find("/console/assets/shared.js?v="),
+            std::string::npos);
+  EXPECT_NE(index.body.find("<style>"), std::string::npos);
+
+  HttpResponse immutable;
+  ASSERT_TRUE(HttpRequest(port_, "GET", versioned_app, "",
+                          {{"Accept-Encoding", "gzip"}}, &immutable));
+  EXPECT_EQ(immutable.status, 200u);
+  EXPECT_EQ(immutable.content_encoding, "gzip");
+  EXPECT_EQ(immutable.cache_control,
+            "public, max-age=31536000, immutable");
+  EXPECT_EQ(immutable.vary, "Accept-Encoding");
+  EXPECT_LT(immutable.body.size(), identity.body.size());
+  ASSERT_GE(immutable.body.size(), 2u);
+  EXPECT_EQ(static_cast<unsigned char>(immutable.body[0]), 0x1fu);
+  EXPECT_EQ(static_cast<unsigned char>(immutable.body[1]), 0x8bu);
+
+  HttpResponse immutable_not_modified;
+  ASSERT_TRUE(HttpRequest(
+      port_, "GET", versioned_app, "",
+      {{"Accept-Encoding", "gzip"}, {"If-None-Match", immutable.etag}},
+      &immutable_not_modified));
+  EXPECT_EQ(immutable_not_modified.status, 304u);
+  EXPECT_EQ(immutable_not_modified.cache_control,
+            "public, max-age=31536000, immutable");
+
+  HttpResponse compressed_index;
+  ASSERT_TRUE(HttpRequest(port_, "GET", "/", "",
+                          {{"Accept-Encoding", "gzip"}}, &compressed_index));
+  EXPECT_EQ(compressed_index.status, 200u);
+  EXPECT_EQ(compressed_index.content_encoding, "gzip");
+  EXPECT_EQ(compressed_index.cache_control, "no-cache");
+  EXPECT_LT(compressed_index.body.size(), index.body.size());
 }
 
 TEST_F(HubBlackBoxTest, LoginIssuesHttpOnlyCookie) {
