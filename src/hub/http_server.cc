@@ -2922,6 +2922,28 @@ asio::awaitable<void> HttpServer::Impl::MaintenanceLoop() {
       LOG(INFO) << "pruned resolved alerts: count="
                 << pruned_alerts.value();
     }
+    const std::int64_t session_item_retention_ms =
+        config_.session_item_retention_ms;
+    auto pruned_items = co_await RunAsync<int>(
+        executor,
+        [this, session_item_retention_ms](
+            Store::ResultCompletion<int> complete) {
+          store_->PruneSessionItemsAsync(common::NowMillis(),
+                                         session_item_retention_ms,
+                                         std::move(complete));
+        });
+    if (stopping_.load()) {
+      co_return;
+    }
+    if (!pruned_items.ok()) {
+      if (pruned_items.error_code().empty()) {
+        LOG(WARNING) << "session item retention sweep failed: "
+                     << pruned_items.error();
+      }
+    } else if (pruned_items.value() > 0) {
+      LOG(INFO) << "pruned terminal session items: count="
+                << pruned_items.value();
+    }
     auto alerts = co_await RunAsync<std::vector<AlertRecord>>(
         executor,
         [this](Store::ResultCompletion<std::vector<AlertRecord>> complete) {

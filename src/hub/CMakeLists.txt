@@ -1,4 +1,3 @@
-set(HUB_WEB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/web")
 set(HUB_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(HUB_FRONTEND_DIR "${PROJECT_SOURCE_DIR}/web")
 set(HUB_WEBAPP_DIR "${CMAKE_CURRENT_BINARY_DIR}/webapp")
@@ -69,23 +68,11 @@ function(agent_hub_embed_asset input_file symbol output_header)
 endfunction()
 
 set(HUB_WEB_ASSET_INCS
-  "${HUB_GEN_DIR}/index_html_data.inc"
-  "${HUB_GEN_DIR}/app_js_data.inc"
-  "${HUB_GEN_DIR}/app_css_data.inc"
   "${HUB_GEN_DIR}/console_index_html_data.inc"
   "${HUB_GEN_DIR}/console_app_js_data.inc"
   "${HUB_GEN_DIR}/console_app_css_data.inc"
 )
 
-agent_hub_embed_asset(
-  "${HUB_WEB_DIR}/index.html" kIndexHtml
-  "${HUB_GEN_DIR}/index_html_data.inc")
-agent_hub_embed_asset(
-  "${HUB_WEB_DIR}/app.js" kAppJs
-  "${HUB_GEN_DIR}/app_js_data.inc")
-agent_hub_embed_asset(
-  "${HUB_WEB_DIR}/app.css" kAppCss
-  "${HUB_GEN_DIR}/app_css_data.inc")
 agent_hub_embed_asset(
   "${HUB_WEBAPP_DIR}/index.html" kConsoleIndexHtml
   "${HUB_GEN_DIR}/console_index_html_data.inc")

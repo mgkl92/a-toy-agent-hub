@@ -135,6 +135,14 @@ Implemented and exercised by the black-box test suite:
   `/app.js` and `/app.css` routes return 404, and the v1 sources under
   `src/hub/web/` remain untouched for reference. CTest includes a
   `frontend_assets` check for the built bundle.
+- Hardening and delivery (M5): session item retention
+  (`--session-item-retention-ms`, default 30 days, `0` disables) prunes only
+  terminal-session items; black-box coverage verifies protocol v1 hello
+  rejection with `unsupported_version`, terminal-only item pruning with active
+  sessions preserved, disabled pruning, and durable worker item-outbox replay
+  after a hub restart; retired v1 assets are no longer embedded into the hub;
+  deployment notes cover worker OS account/threat model, Pi profile duplicate
+  ingestion, crash/restart semantics and v1 retirement.
 - Worker WebSocket `/ws/worker`: bearer-token auth (with persisted revocation),
   `hello` → `welcome`, heartbeat, sequenced `events` batches deduped by the
   per-session `acked_seq` high-water cursor (retries/replays at or below it
@@ -169,14 +177,19 @@ Implemented and exercised by the black-box test suite:
   io_context, and all database handlers complete asynchronously. A steady
   timer runs the lease/gate expiry sweep, prunes events older than
   `--event-retention-ms`, deletes consumed agent messages whose consumption
-  time is older than `--message-retention-ms`, and deletes resolved alerts whose
-  resolution time is older than `--alert-retention-ms` asynchronously;
+  time is older than `--message-retention-ms`, deletes resolved alerts whose
+  resolution time is older than `--alert-retention-ms`, and deletes session
+  items older than `--session-item-retention-ms` asynchronously;
   event pruning removes full-text index entries while preserving session
   cursor/state/usage, alerts, tasks and checkpoints, and replayed events at or
   below the preserved session cursor stay acknowledged and ignored. Queued
   and delivered agent messages are never pruned regardless of age. Active
   alerts are never pruned regardless of age, and alert pruning emits no WebUI
   notification; later `/api/alerts` snapshots simply omit removed rows.
+  Session item pruning is limited to terminal managed sessions (`closed`,
+  `lost`, `failed`) and never removes items from active (`provisioning`,
+  `idle`, `running`, `waiting_gate`) sessions; `0` disables item pruning and
+  the default retention is 30 days, independent of audit event retention.
 - The hub refuses to bind anywhere except loopback or Tailscale addresses,
   and handles termination signals by cancelling timers/sockets, closing live
   connections, draining queued database work and exiting cleanly; a second
@@ -527,7 +540,10 @@ agent messages whose consumption time is older than N milliseconds, default
 604800000 (7 days), range 0..31536000000, 0 disables), `--alert-retention-ms N`
 (delete resolved alerts whose resolution time is older than N milliseconds,
 default 604800000 (7 days), range 0..31536000000, 0 disables; active alerts
-are never pruned), `--git-repo NAME=PATH` (bare
+are never pruned), `--session-item-retention-ms N` (delete items of terminal
+managed sessions older than N milliseconds, default 2592000000 (30 days),
+range 0..31536000000, 0 disables; live sessions are never pruned),
+`--git-repo NAME=PATH` (bare
 repository whose managed `pre-receive` hook enforces push policy; repeatable),
 `--protected-branch NAME` (repeatable, defaults to `main` and `master`),
 `--forge-url URL`, `--forge-token TOKEN` and repeatable `--forge-repo
@@ -535,34 +551,13 @@ NAME=OWNER/REPO` (forge pull requests; all three required together, omitting
 all disables the feature), `-h` / `--help`. With both TLS options the same listener serves HTTPS and
 WSS; without them it serves plain HTTP/WS for local development.
 
-The WebUI Activity panel accepts free-text search and machine/session/task
-filters backed by the hub's FTS index and lists alerts from `GET /api/alerts`
-(active first, then resolved history) with type, target, message, trigger
-count and details. Alerts with a machine/session target offer `View session`
-(selecting the session and scrolling the detail panel into view) and alerts
-with a task offer `View task` (highlighting and scrolling to the task card).
-Session detail and task cards show related alerts, each with a button that
-highlights and scrolls to the alert in the alerts list. Alerts can be filtered
-client-side by state, type, machine/session substring and keyword (matching
-id, type, machine/session/task id, branch, message and details JSON); filters
-persist across snapshot refreshes and live `alert` notifications, and the list
-shows `No alerts match the current filters.` when alerts exist but are all
-filtered out. Agent messages from
-`GET /api/messages` show sender/target sessions, state and timestamps and can
-be filtered client-side by state, machine/session (matching sender or target)
-and keyword; filters persist across snapshot refreshes and live
-`agent_message` deltas. The Agent messages form sends operator messages
-through `POST /api/messages`, and selecting a session offers a Message button
-that prefills the target machine/session fields. Live alert and message
-changes arrive over `/ws/ui` as `alert` and `agent_message` notifications. The Machines panel can revoke a
-worker token; the Tasks panel can create and cancel tasks, open and refresh
-pull requests (showing PR number, state, URL link and merge time), and export
-checkpoints; the Leases panel can revoke active leases; the Gates panel shows
-the proposed operation JSON
-with approve/deny controls. `GET /api/events` accepts `limit`, `machine_id`,
-`session_id`, `task_id` and `q`. Revocation persists across restarts and
-blocks reconnection with the same token; re-provisioning the machine with a
-different `--worker-token` clears the revoked flag.
+The v2 console at `/` (or `/console`) provides authenticated Sessions, Tasks,
+Machines, Approvals, Activity/Audit, Alerts, Leases, Messages and Checkpoints
+pages. Activity accepts free-text search and machine/session/task filters
+backed by the hub's FTS index and a live event tail; Alerts support state,
+type, machine/session keyword filters with `View session` / `View task`
+navigation; Messages supports operator sends plus filters and delivery
+timestamps; Checkpoints supports task export and destination-machine import.
 
 Open `http://127.0.0.1:8787/`, sign in with the operator token, and watch
 connected machines and live events arrive.
@@ -713,6 +708,38 @@ and delivered unconsumed messages are never pruned. The Kilocode VS Code
 adapter uses these same loopback endpoints: `Agent Hub: Send Message` posts
 to `/messages`, and `Agent Hub: Inbox` copies a selected message body to the
 clipboard before acknowledging it through `/inbox/ack`.
+
+## Managed runtime deployment notes
+
+- ACP runtime commands are configured as explicit executable paths plus argv
+  arrays on the worker (`--acp-runtime NAME=COMMAND` and repeatable
+  `--acp-runtime-arg NAME=VALUE`); they are never executed through a shell and
+  provider credentials stay in the worker environment or runtime configuration.
+  The hub stores only opaque repository/runtime descriptors and never receives
+  executable paths, argv or credentials.
+- Managed agents run under the same OS account as the worker. Per-session Git
+  worktrees and workspace-relative path checks isolate concurrent work and
+  reject path escapes, but they are **not a sandbox**: run the worker under a
+  dedicated OS account and apply host-level filesystem, network or container
+  isolation appropriate to the threat model.
+- Managed ACP runtimes inherit the machine's Pi profile. To avoid duplicate
+  observation ingestion, disable the legacy Agent Hub Pi extension in the
+  profile used by managed runtimes (or do not export `AGENT_HUB_INGEST_URL` /
+  `AGENT_HUB_INGEST_TOKEN` into that environment) and do not assume a clean
+  default profile. Configure quiet startup where the adapter supports it so
+  startup prelude text does not pollute conversation items.
+- A stopped or crashed worker connection marks its live managed sessions
+  `lost` and active tasks `failed`; the worker cancels/stops its ACP child
+  process tree on graceful shutdown, writes final turn items to its durable
+  item outbox (next to the event spool) and replays unacknowledged item upserts
+  after reconnect. A hub restart similarly marks live sessions lost; the
+  worker reconnects and replays pending items against the existing session
+  records. Prune terminal-session items with `--session-item-retention-ms`
+  (default 30 days, `0` disables); active sessions are never pruned.
+- The v2 console is served at `/` and `/console`; the legacy v1 page and its
+  `/app.js` and `/app.css` routes are retired and return 404. Existing JSON
+  operator APIs, worker ingestion endpoints and Pi/Kilocode loopback
+  integrations are unchanged by the console migration.
 
 ## Pi extension
 
@@ -872,8 +899,8 @@ forwards arbitrary transcript events.
   frame builders.
 - `src/hub/` – hub executable, HTTP/WebSocket server, SQLite wrapper, ledger
   store, forge pull-request client, managed git hooks/audit ingestion and the
-  embedded UI assets (`src/hub/web/` retains the retired v1 sources;
-  `web_assets.cc` embeds both trees).
+  embedded v2 console assets (`web_assets.cc` embeds `web/`; `src/hub/web/`
+  retains the retired v1 sources for reference only and is not built).
 - `web/` – React + Vite + Tailwind TypeScript console source, built into the
   hub as the `/` and `/console` WebUI (`package.json`, `package-lock.json` and
   `src/`).

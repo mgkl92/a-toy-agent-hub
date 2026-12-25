@@ -65,6 +65,8 @@ constexpr char kUsage[] =
     "(default: 604800000, 0 disables, max: 31536000000)\n"
     "  --alert-retention-ms N   Delete resolved alerts older than N ms "
     "(default: 604800000, 0 disables, max: 31536000000)\n"
+    "  --session-item-retention-ms N Delete terminal-session items older "
+    "than N ms (default: 2592000000, 0 disables, max: 31536000000)\n"
     "  --git-repo NAME=PATH     Bare git repository hosted by the hub; "
     "repeatable\n"
     "  --protected-branch NAME  Branch protected from pushes; repeatable "
@@ -238,6 +240,15 @@ bool ParseArgs(int argc, char** argv, HubConfig* config, bool* help,
         return false;
       }
       config->alert_retention_ms = retention_ms;
+    } else if (argument == "--session-item-retention-ms") {
+      std::int64_t retention_ms = 0;
+      if (!ParseInt64InRange(value, 0, kMaxSessionItemRetentionMs,
+                             &retention_ms)) {
+        *error = "invalid session-item-retention-ms: " +
+                 std::string(value);
+        return false;
+      }
+      config->session_item_retention_ms = retention_ms;
     } else if (argument == "--git-repo") {
       const std::size_t equals = value.find('=');
       if (equals == std::string_view::npos || equals == 0 ||

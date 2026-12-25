@@ -2097,6 +2097,16 @@ TEST_F(HubBlackBoxTest, HelloValidationAndVersionRefusal) {
   EXPECT_EQ(StringField(version_error, "code"), "unsupported_version");
   EXPECT_FALSE(version_worker.Recv(&frame));
 
+  // A full protocol v1 hello is refused with a clear version error.
+  WsClient legacy_worker;
+  ASSERT_TRUE(ConnectWorker(&legacy_worker, kWorkerTokenA));
+  ASSERT_TRUE(legacy_worker.Send(MakeHello("machine-a", 1)));
+  ASSERT_TRUE(legacy_worker.Recv(&frame));
+  const boost::json::object legacy_error = ParseObject(frame);
+  EXPECT_EQ(StringField(legacy_error, "type"), "error");
+  EXPECT_EQ(StringField(legacy_error, "code"), "unsupported_version");
+  EXPECT_FALSE(legacy_worker.Recv(&frame));
+
   // machine_id in hello must match the bearer token's machine.
   WsClient mismatch_worker;
   ASSERT_TRUE(ConnectWorker(&mismatch_worker, kWorkerTokenA));
@@ -2752,6 +2762,158 @@ TEST_F(HubBlackBoxTest, MessageRetentionZeroDisablesPruning) {
   ASSERT_TRUE(WaitForMessageState(cookie, message_id, "consumed",
                                   std::chrono::seconds(1), &retained));
   EXPECT_EQ(StringField(retained, "body"), "do not prune");
+}
+
+TEST_F(HubBlackBoxTest, SessionItemRetentionPrunesTerminalSessionsOnly) {
+  if (agent_hub::tests::g_node_bin.empty() ||
+      agent_hub::tests::g_fake_acp_agent.empty()) {
+    GTEST_SKIP() << "node and fake ACP agent are required";
+  }
+  process_.Stop(false);
+  ResetHubStorage();
+  port_ = PickFreePort();
+  ASSERT_NE(port_, 0);
+  std::string error;
+  ASSERT_TRUE(StartHub(port_, &error, kWorkerTokenA,
+                       {"--session-item-retention-ms", "1000"}))
+      << error;
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartManagedWorker("success"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(
+      worker_ingest_port_, std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr));
+
+  auto item_count = [&](const std::string& session_id,
+                        std::size_t* count) {
+    boost::json::object page;
+    if (!GetSessionItems(cookie, session_id, 0, 200, &page)) {
+      return false;
+    }
+    const boost::json::value* items = page.if_contains("items");
+    if (items == nullptr || !items->is_array()) {
+      return false;
+    }
+    *count = items->get_array().size();
+    return true;
+  };
+
+  HttpResponse response;
+  std::string active_session;
+  ASSERT_TRUE(CreateScratchManagedSession(cookie, &active_session));
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + active_session + "/prompt",
+                      R"({"prompt":"stay active"})", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  ASSERT_TRUE(WaitForSessionIdleAndItems(cookie, active_session, 1,
+                                         std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(log_path_) << "\n"
+      << ReadFileOrEmpty(worker_log_path_);
+  std::size_t active_count = 0;
+  ASSERT_TRUE(item_count(active_session, &active_count));
+  ASSERT_GT(active_count, 0u);
+
+  std::string closed_session;
+  ASSERT_TRUE(CreateScratchManagedSession(cookie, &closed_session));
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + closed_session + "/prompt",
+                      R"({"prompt":"close me"})", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  ASSERT_TRUE(WaitForSessionIdleAndItems(cookie, closed_session, 1,
+                                         std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(log_path_) << "\n"
+      << ReadFileOrEmpty(worker_log_path_);
+  std::size_t closed_count = 0;
+  ASSERT_TRUE(item_count(closed_session, &closed_count));
+  ASSERT_GT(closed_count, 0u);
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + closed_session + "/close",
+                      "{}", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  ASSERT_TRUE(WaitForManagedSessionState(cookie, closed_session, "closed",
+                                         std::chrono::seconds(5)));
+
+  bool closed_pruned = false;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(6);
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::size_t count = 0;
+    if (item_count(closed_session, &count) && count == 0) {
+      closed_pruned = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  }
+  ASSERT_TRUE(closed_pruned) << ReadFileOrEmpty(log_path_);
+
+  std::size_t active_after = 0;
+  ASSERT_TRUE(item_count(active_session, &active_after));
+  EXPECT_EQ(active_after, active_count);
+  EXPECT_TRUE(WaitForManagedSessionState(cookie, active_session, "idle",
+                                         std::chrono::seconds(1)));
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + active_session + "/close",
+                      "{}", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  ASSERT_TRUE(WaitForManagedSessionState(cookie, active_session, "closed",
+                                         std::chrono::seconds(5)));
+  bool active_pruned = false;
+  const auto active_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(6);
+  while (std::chrono::steady_clock::now() < active_deadline) {
+    std::size_t count = 0;
+    if (item_count(active_session, &count) && count == 0) {
+      active_pruned = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  }
+  EXPECT_TRUE(active_pruned) << ReadFileOrEmpty(log_path_);
+}
+
+TEST_F(HubBlackBoxTest, SessionItemRetentionZeroDisablesPruning) {
+  if (agent_hub::tests::g_node_bin.empty() ||
+      agent_hub::tests::g_fake_acp_agent.empty()) {
+    GTEST_SKIP() << "node and fake ACP agent are required";
+  }
+  process_.Stop(false);
+  ResetHubStorage();
+  port_ = PickFreePort();
+  ASSERT_NE(port_, 0);
+  std::string error;
+  ASSERT_TRUE(StartHub(port_, &error, kWorkerTokenA,
+                       {"--session-item-retention-ms", "0"}))
+      << error;
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartManagedWorker("success"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(
+      worker_ingest_port_, std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr));
+  std::string session_id;
+  ASSERT_TRUE(CreateScratchManagedSession(cookie, &session_id));
+  HttpResponse response;
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/prompt",
+                      R"({"prompt":"keep items"})", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  ASSERT_TRUE(WaitForSessionIdleAndItems(cookie, session_id, 1,
+                                         std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(log_path_) << "\n"
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/close",
+                      "{}", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  ASSERT_TRUE(WaitForManagedSessionState(cookie, session_id, "closed",
+                                         std::chrono::seconds(5)));
+  std::this_thread::sleep_for(std::chrono::milliseconds(2200));
+  boost::json::object page;
+  ASSERT_TRUE(GetSessionItems(cookie, session_id, 0, 200, &page));
+  EXPECT_GT(page.at("items").as_array().size(), 0u);
 }
 
 TEST_F(HubBlackBoxTest, AlertRetentionPrunesResolvedAlertsOnly) {
@@ -5748,6 +5910,7 @@ TEST(HubProcessTest, RejectsInvalidLimitsAndShowsHelp) {
     EXPECT_NE(help.find("--event-retention-ms"), std::string::npos);
     EXPECT_NE(help.find("--message-retention-ms"), std::string::npos);
     EXPECT_NE(help.find("--alert-retention-ms"), std::string::npos);
+    EXPECT_NE(help.find("--session-item-retention-ms"), std::string::npos);
     EXPECT_NE(help.find("--forge-url"), std::string::npos);
     EXPECT_NE(help.find("--forge-token"), std::string::npos);
     EXPECT_NE(help.find("--forge-repo"), std::string::npos);
@@ -5777,6 +5940,10 @@ TEST(HubProcessTest, RejectsInvalidLimitsAndShowsHelp) {
       {"--alert-retention-ms", "31536000001"},
       {"--alert-retention-ms", "abc"},
       {"--alert-retention-ms", "1.5"},
+      {"--session-item-retention-ms", "-1"},
+      {"--session-item-retention-ms", "31536000001"},
+      {"--session-item-retention-ms", "abc"},
+      {"--session-item-retention-ms", "1.5"},
   };
   for (const Case& test_case : cases) {
     const std::string log_path = temp_dir + "/invalid.log";
@@ -5818,6 +5985,7 @@ TEST(HubProcessTest, RejectsInvalidLimitsAndShowsHelp) {
          std::string("machine-a=") + kWorkerTokenA, "--event-retention-ms",
          valid_retention_values[i], "--message-retention-ms",
          valid_retention_values[i], "--alert-retention-ms",
+         valid_retention_values[i], "--session-item-retention-ms",
          valid_retention_values[i]},
         log_path));
     const bool healthy = WaitForHealth(port, std::chrono::seconds(5));
@@ -8770,6 +8938,100 @@ TEST_F(HubBlackBoxTest, ManagedSessionWorkerDisconnectMarksLost) {
   EXPECT_EQ(StringField(ObjectField(ParseObject(response.body), "session"),
                         "state"),
             "closed");
+}
+
+TEST_F(HubBlackBoxTest, ManagedSessionItemOutboxReplaysAfterHubRestart) {
+  if (agent_hub::tests::g_node_bin.empty() ||
+      agent_hub::tests::g_fake_acp_agent.empty()) {
+    GTEST_SKIP() << "node and fake ACP agent are required";
+  }
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartManagedWorker("slow"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(
+      worker_ingest_port_, std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr));
+  std::string session_id;
+  ASSERT_TRUE(CreateScratchManagedSession(cookie, &session_id));
+
+  HttpResponse response;
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/prompt",
+                      R"({"prompt":"hold"})", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const auto items_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  bool saw_items = false;
+  while (std::chrono::steady_clock::now() < items_deadline) {
+    boost::json::object page;
+    if (GetSessionItems(cookie, session_id, 0, 200, &page) &&
+        page.at("items").as_array().size() >= 2) {
+      saw_items = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  ASSERT_TRUE(saw_items)
+      << ReadFileOrEmpty(log_path_) << "\n"
+      << ReadFileOrEmpty(worker_log_path_);
+
+  // Stop the hub while the worker owns an active turn. The worker detects the
+  // disconnect, finalizes the local turn into its durable item outbox, and
+  // retries until the hub restarts on the same database.
+  process_.Stop(false);
+  std::this_thread::sleep_for(std::chrono::milliseconds(600));
+  std::string error_text;
+  ASSERT_TRUE(StartHub(port_, &error_text)) << error_text;
+  const std::string restarted_cookie = LoginCookie();
+  ASSERT_FALSE(restarted_cookie.empty());
+  ASSERT_TRUE(WaitForOnlineMachine(restarted_cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_TRUE(WaitForManagedSessionState(restarted_cookie, session_id, "lost",
+                                         std::chrono::seconds(5)));
+
+  bool saw_error_item = false;
+  bool saw_turn_end = false;
+  const auto replay_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (std::chrono::steady_clock::now() < replay_deadline) {
+    boost::json::object page;
+    if (GetSessionItems(restarted_cookie, session_id, 0, 200, &page)) {
+      saw_error_item = false;
+      saw_turn_end = false;
+      for (const boost::json::value& item_value :
+           page.at("items").as_array()) {
+        const boost::json::object& item = item_value.as_object();
+        const std::string kind = StringField(item, "kind");
+        if (kind == "error") {
+          EXPECT_EQ(StringField(ObjectField(item, "payload"), "code"),
+                    "runtime_lost");
+          saw_error_item = true;
+        } else if (kind == "turn_end") {
+          EXPECT_EQ(StringField(ObjectField(item, "payload"), "stop_reason"),
+                    "runtime_lost");
+          saw_turn_end = true;
+        }
+      }
+      if (saw_error_item && saw_turn_end) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  }
+  EXPECT_TRUE(saw_error_item) << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_TRUE(saw_turn_end) << ReadFileOrEmpty(worker_log_path_);
+
+  // The reconnected worker can still serve new managed sessions.
+  std::string next_session;
+  ASSERT_TRUE(CreateScratchManagedSession(restarted_cookie, &next_session));
+  ASSERT_TRUE(PostApi(restarted_cookie,
+                      "/api/managed-sessions/" + next_session + "/close",
+                      "{}", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  EXPECT_TRUE(WaitForManagedSessionState(restarted_cookie, next_session,
+                                         "closed", std::chrono::seconds(5)));
 }
 
 TEST_F(HubBlackBoxTest, ManagedSessionGitWorkspaceAndWorktree) {

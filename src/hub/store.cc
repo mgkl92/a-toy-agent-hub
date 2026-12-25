@@ -7233,6 +7233,62 @@ void Store::PruneAlertsAsync(std::int64_t now_ms,
       std::move(complete));
 }
 
+void Store::PruneSessionItemsAsync(std::int64_t now_ms,
+                                   std::int64_t retention_ms,
+                                   ResultCompletion<int> complete) {
+  SubmitDb<int>(
+      [now_ms, retention_ms](sqlite3* db) -> common::Result<int> {
+        if (retention_ms <= 0 || now_ms <= retention_ms) {
+          return common::Result<int>::Success(0);
+        }
+        const std::int64_t cutoff_ms = now_ms - retention_ms;
+        ErrorCode ec;
+        {
+          SqliteStatement exists_stmt = PrepareOn(
+              db,
+              "SELECT EXISTS(SELECT 1 FROM session_items si "
+              "JOIN managed_sessions ms ON ms.session_id = si.session_id "
+              "WHERE ms.state IN ('closed', 'lost', 'failed') "
+              "AND si.updated_at_ms < ?);",
+              &ec);
+          if (!exists_stmt) {
+            return common::Result<int>::Failure(ec.message());
+          }
+          exists_stmt.BindInt64(1, cutoff_ms);
+          const int rc = exists_stmt.Step();
+          if (rc != SQLITE_ROW) {
+            return common::Result<int>::Failure(SqlError(rc).message());
+          }
+          if (exists_stmt.ColumnInt64(0) == 0) {
+            return common::Result<int>::Success(0);
+          }
+        }
+        if (!BeginTransaction(db, &ec)) {
+          return common::Result<int>::Failure(ec.message());
+        }
+        SqliteStatement delete_stmt = PrepareOn(
+            db,
+            "DELETE FROM session_items WHERE updated_at_ms < ? "
+            "AND session_id IN (SELECT session_id FROM managed_sessions "
+            "WHERE state IN ('closed', 'lost', 'failed'));",
+            &ec);
+        if (!delete_stmt) {
+          return RollbackDbFailure<int>(db, ec.message());
+        }
+        delete_stmt.BindInt64(1, cutoff_ms);
+        const int rc = delete_stmt.Step();
+        if (rc != SQLITE_DONE) {
+          return RollbackDbFailure<int>(db, SqlError(rc).message());
+        }
+        const int removed = sqlite3_changes(db);
+        if (!CommitTransaction(db, &ec)) {
+          return RollbackDbFailure<int>(db, ec.message());
+        }
+        return common::Result<int>::Success(removed);
+      },
+      std::move(complete));
+}
+
 void Store::IsMachineRevokedAsync(std::string machine_id,
                                   common::Sha256Digest token_hash,
                                   BoolCompletion complete) {

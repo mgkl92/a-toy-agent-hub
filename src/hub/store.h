@@ -477,6 +477,11 @@ class Store {
   // Returns the number removed.
   void PruneAlertsAsync(std::int64_t now_ms, std::int64_t retention_ms,
                         ResultCompletion<int> complete);
+  // Deletes session items older than retention_ms only for terminal
+  // managed sessions (closed, lost or failed). Live sessions are never
+  // pruned. retention_ms <= 0 disables pruning. Returns the number removed.
+  void PruneSessionItemsAsync(std::int64_t now_ms, std::int64_t retention_ms,
+                              ResultCompletion<int> complete);
 
   // Loads a task's owning session events for a worker-side handoff export.
   void PrepareCheckpointExportAsync(
