@@ -741,6 +741,33 @@ clipboard before acknowledging it through `/inbox/ack`.
   operator APIs, worker ingestion endpoints and Pi/Kilocode loopback
   integrations are unchanged by the console migration.
 
+## Real Pi ACP compatibility smoke
+
+`scripts/real_pi_acp_smoke.mjs` is an explicit, non-CI compatibility check for
+the pinned `pi-acp` adapter and a configured local Pi profile. It drives ACP v1
+over stdio JSON-RPC through `initialize`, `session/new`, a streamed prompt,
+`session/cancel` and `session/close`, and reports negotiated agent info, stream
+counts, stop reasons and clean exit. It never prints credentials, strips
+`AGENT_HUB_INGEST_URL` / `AGENT_HUB_INGEST_TOKEN` / `AGENT_HUB_SESSION_ID` from
+the adapter environment to avoid duplicate observation ingestion, and uses a
+temporary workspace unless `--workspace PATH` is supplied.
+
+```bash
+# Install the pinned adapter in a temporary directory, then run the smoke.
+adapter_dir="${TMPDIR:-/tmp}/pi-acp-smoke"
+npm --prefix "$adapter_dir" install --no-save pi-acp@0.0.36
+node scripts/real_pi_acp_smoke.mjs   --adapter-entry "$adapter_dir/node_modules/pi-acp/dist/index.js"   --require-cancel
+```
+
+The script exits non-zero on handshake/protocol errors, request timeouts,
+missing streamed text, a non-`cancelled` cancel result when
+`--require-cancel` is set, or a non-zero adapter exit after `session/close`.
+Use `--verbose` to print truncated streamed text samples and
+`--keep-workspace` to inspect the temporary workspace. The real Pi run needs a
+local Pi profile and model access, so it is intentionally not a CI gate; the
+`real_pi_smoke_script` CTest case only exercises the smoke script itself
+against `tests/fake_acp_agent.mjs` when Node is available.
+
 ## Pi extension
 
 Install `integrations/pi/` as a local pi package from the repository root:
@@ -884,7 +911,8 @@ forwards arbitrary transcript events.
 - `.githooks/` - pre-commit hook copied and made executable by the setup
   script.
 - `packaging/` - OS service installers for systemd, launchd and Windows SCM.
-- `scripts/` - repository hygiene checker and setup script.
+- `scripts/` - repository hygiene checker, setup script and the explicit
+  real Pi ACP compatibility smoke (`real_pi_acp_smoke.mjs`).
 - `integrations/pi/` – pi package with the extension that forwards session
   lifecycle, tool and usage events to the worker loopback endpoint, consumes
   the session's agent message inbox, and provides the `/agent-hub` terminal

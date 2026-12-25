@@ -120,4 +120,14 @@ if(AGENT_HUB_NODE_EXECUTABLE)
             "$<TARGET_FILE:agent_hub_worker>"
   )
   set_tests_properties(kilocode_extension PROPERTIES TIMEOUT 45)
+
+  add_test(
+    NAME real_pi_smoke_script
+    COMMAND "${AGENT_HUB_NODE_EXECUTABLE}"
+            "${PROJECT_SOURCE_DIR}/scripts/real_pi_acp_smoke.mjs"
+            "--adapter-entry=${CMAKE_CURRENT_SOURCE_DIR}/fake_acp_agent.mjs"
+            "--adapter-arg=--mode=success"
+            "--no-cancel"
+  )
+  set_tests_properties(real_pi_smoke_script PROPERTIES TIMEOUT 30)
 endif()

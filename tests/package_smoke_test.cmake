@@ -41,7 +41,9 @@ execute_process(
   ERROR_VARIABLE hub_error
   TIMEOUT 20
 )
-if(NOT hub_result EQUAL 0 OR NOT hub_help MATCHES "Usage: agent_hubd")
+if(NOT hub_result EQUAL 0 OR
+   NOT hub_help MATCHES "Usage: agent_hubd" OR
+   NOT hub_help MATCHES "--session-item-retention-ms")
   message(FATAL_ERROR
     "installed hub failed --help (${hub_result}):\n${hub_help}\n${hub_error}")
 endif()
