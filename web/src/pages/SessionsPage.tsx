@@ -922,7 +922,7 @@ export function SessionsPage({
                 <SessionsIcon className="mx-auto h-6 w-6 text-slate-600" />
                 <p className="mt-2 text-sm font-medium text-slate-300">No managed sessions yet</p>
                 <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                  Create a session on an online worker to start an ACP conversation from the hub.
+                  Create a session on an online worker to start a runtime conversation from the hub.
                 </p>
                 <button
                   type="button"
@@ -1084,7 +1084,7 @@ export function SessionsPage({
               </div>
               <h2 className="mt-3 text-sm font-semibold text-slate-200">No session selected</h2>
               <p className="mt-1.5 text-xs leading-relaxed text-slate-500">
-                Choose a managed session from the list, or create a new one to start an ACP
+                Choose a managed session from the list, or create a new one to start a runtime
                 conversation on a worker.
               </p>
               <button
@@ -1292,7 +1292,9 @@ export function SessionsPage({
                     <div className="mx-auto flex h-full max-w-sm flex-col items-center justify-center text-center">
                       <SessionsIcon className="h-6 w-6 text-slate-700" />
                       <p className="mt-2 text-xs text-slate-500">
-                        No conversation items yet. Send a prompt when the session is idle.
+                        {detailCapabilities?.can_prompt === true
+                          ? "No conversation items yet. Send a prompt when the session is idle."
+                          : "No conversation items yet."}
                       </p>
                     </div>
                   ) : (

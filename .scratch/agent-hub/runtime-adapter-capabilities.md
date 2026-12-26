@@ -177,12 +177,20 @@ old snapshots or cached payloads still render:
   tabs and gate prompts are shown only when their capabilities are present.
   Observed session cards show the adapter and expose View events / Message
   actions only when `view_events` / `inbox_messages` are present.
-- Task drawer: cancel task, attach code, create/refresh PR, export checkpoint,
-  managed session links and attach inbox links are driven by task/session
-  capabilities. Details include the adapter id.
+- Task drawer and subscriptions: cancel task, attach code, create/refresh PR,
+  export checkpoint, linked session links and attach inbox links are driven by
+  task/session capabilities. Details include the adapter id; session-scoped
+  gates use adapter-neutral labels.
+- Activity and Approvals: observed session detail shows the adapter and
+  capability labels, and Message links require `inbox_messages`. Session-scoped
+  approval entries are labeled generically instead of assuming a single
+  runtime kind.
 - Machines and creation dialogs: runtime descriptors show adapter labels and
-  supported capability badges; legacy descriptors without metadata display
-  as `acp-managed`.
+  supported capability badges; descriptors without metadata display as
+  `acp-managed`. Managed task creation only offers runtimes whose effective
+  capabilities allow prompts. The task dialog also offers CLI launch and
+  external attach modes, and external attach displays the one-time attach code
+  once.
 - Workspace tabs: Workspace, Files and Diff views refuse to render data
   controls when their capability is absent and show an explicit unsupported
   notice instead of issuing rejected requests.

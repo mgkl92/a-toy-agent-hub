@@ -60,7 +60,10 @@ function executionModeLabel(mode: string): string {
   if (mode === "attach") {
     return "External attach";
   }
-  return "CLI launch";
+  if (!mode || mode === "launch") {
+    return "CLI launch";
+  }
+  return mode;
 }
 
 function GateRow({ gate }: { gate: Gate }) {
@@ -70,7 +73,7 @@ function GateRow({ gate }: { gate: Gate }) {
         <span className="text-slate-300">Gate #{gate.id}</span>
         <StateBadge state={gate.state} />
         <span className="text-[11px] text-slate-500">
-          {gate.task_id > 0 ? `Task #${gate.task_id}` : "Managed session"}
+          {gate.task_id > 0 ? `Task #${gate.task_id}` : "Session gate"}
         </span>
         {gate.decided_by ? (
           <span className="text-[11px] text-slate-500">decided by {gate.decided_by}</span>
@@ -447,7 +450,7 @@ export function TaskDetailDrawer({
               <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                    Managed session
+                    Linked session
                   </h3>
                   {session !== null ? <StateBadge state={session.state} /> : null}
                 </div>

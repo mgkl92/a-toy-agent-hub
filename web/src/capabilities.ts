@@ -159,15 +159,16 @@ export function resolveTaskDetailCapabilities(detail: TaskDetail): TaskCapabilit
   const explicit = detail.capabilities ?? task.capabilities;
   const capabilities = resolveTaskCapabilities(task, explicit);
   if (explicit === undefined && detail.session !== null) {
+    const sessionAdapter = detail.session.adapter || adapterForTask(task);
     const sessionCapabilities = resolveSessionCapabilities(
-      detail.session.adapter,
+      sessionAdapter,
       detail.session.capabilities,
     );
     capabilities.can_prompt = capabilities.can_prompt && sessionCapabilities.can_prompt;
     capabilities.workspace_files = capabilities.workspace_files && sessionCapabilities.workspace_files;
     capabilities.workspace_git = capabilities.workspace_git && sessionCapabilities.workspace_git;
     capabilities.workspace_remove = capabilities.workspace_remove && sessionCapabilities.workspace_remove;
-    capabilities.inbox_messages = sessionCapabilities.inbox_messages;
+    capabilities.inbox_messages = capabilities.inbox_messages && sessionCapabilities.inbox_messages;
   }
   return capabilities;
 }

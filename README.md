@@ -145,8 +145,9 @@ Implemented and exercised by the black-box test suite:
   explicit remove-workspace action and refusal reasons, a Machines descriptor
   view with explicit token revocation, a Tasks board with lifecycle columns
   (Pending, Claimed, Running, Waiting gate, Done, Failed, Cancelled), a task
-  creation modal that defaults to managed-session execution with a CLI launch
-  fallback, and a task detail drawer linking the managed session,
+  creation modal with managed-session, CLI launch and external attach modes
+  (attach mode displays the one-time attach code), and a task detail drawer
+  linking the managed session,
   workspace Files/Diff tabs, approvals, alerts, pull request, attach-code
   rotation and checkpoint export. A lazy Pi Web history browser
   (`/console/history`, deep-linkable per session) lists historical sessions
@@ -189,7 +190,7 @@ Implemented and exercised by the black-box test suite:
   `managed_session`, `session_item` and `session_delta` notifications, bounded
   per-client queue that disconnects slow consumers.
 - Console operations (M4): create and cancel tasks, inspect and revoke leases,
-  rotate pending attach codes, create/refresh pull requests, and inspect the
+  create attach tasks and rotate pending attach codes, create/refresh pull requests, and inspect the
   exact proposed operation JSON before approving or denying a gate. Activity
   supports full-text/keyword, machine, session and task filters with a live
   event tail and a selected-session detail that links to messaging and alerts.
@@ -199,13 +200,14 @@ Implemented and exercised by the black-box test suite:
   show sender/target sessions with queued/delivered/consumed state and
   delivery/consumption timestamps, support client-side state/machine/session
   and keyword filters, and the operator form sends a message directly through
-  `POST /api/messages` with observed/managed target suggestions (an observed
-  session's Message link prefills the target fields). Checkpoints can be
+  `POST /api/messages` with inbox-capable observed session target suggestions
+  (an observed session's Message link prefills the target fields when its
+  adapter declares `inbox_messages`). Checkpoints can be
   exported from a task with an optional system prompt, inspected as neutral
   payloads, and imported onto a chosen machine with a link to the created
   session.
 - SQLite (vendored 3.55.0 amalgamation) in WAL mode with the full schema
-  (user_version 8, including workspace, managed-session, turn and session-item
+  (user_version 9, including workspace, managed-session, turn and session-item
   tables), an FTS5 event index, one database worker thread behind a bounded queue,
   read-only snapshot connections and transactional startup migrations.
   Snapshot queries run on the database worker thread, never on the

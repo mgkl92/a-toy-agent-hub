@@ -217,8 +217,8 @@ export function TasksPage({
             <TasksIcon className="mx-auto h-7 w-7 text-slate-600" />
             <p className="mt-2 text-sm font-medium text-slate-300">No tasks yet.</p>
             <p className="mt-1 text-xs leading-relaxed text-slate-500">
-              Launch a task on an online worker. New tasks create a managed session and isolated
-              Git worktree by default.
+              Launch a task on an online worker. Choose a managed session, CLI launch task, or
+              external attach task.
             </p>
             <button
               type="button"

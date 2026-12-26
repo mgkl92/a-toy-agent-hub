@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { describeError, isUnauthorized, listEvents, listObservedSessions } from "../api";
+import {
+  adapterLabel,
+  describeSessionCapabilities,
+  resolveSessionCapabilities,
+} from "../capabilities";
 import { ActivityIcon, AlertIcon, RefreshIcon } from "../components/Icons";
 import { Spinner } from "../components/Spinner";
 import { formatRelativeTime, formatTimestamp, isRecord, payloadText, prettyJson, shortId } from "../format";
@@ -268,6 +273,10 @@ export function ActivityPage({
             session.session_id === filters.session_id,
         ) ?? null
       : null;
+  const selectedObservedCapabilities =
+    selectedObserved !== null
+      ? resolveSessionCapabilities(selectedObserved.adapter, selectedObserved.capabilities)
+      : null;
   const activeFilters = hasActiveFilters(filters);
 
   return (
@@ -367,15 +376,17 @@ export function ActivityPage({
               <div className="flex flex-wrap items-center gap-2">
                 {filters.machine_id && filters.session_id ? (
                   <>
-                    <AppLink
-                      to={`/console/messages?${new URLSearchParams({
-                        target_machine_id: filters.machine_id,
-                        target_session_id: filters.session_id,
-                      }).toString()}`}
-                      className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200 transition hover:bg-slate-800"
-                    >
-                      Message
-                    </AppLink>
+                    {selectedObservedCapabilities?.inbox_messages === true ? (
+                      <AppLink
+                        to={`/console/messages?${new URLSearchParams({
+                          target_machine_id: filters.machine_id,
+                          target_session_id: filters.session_id,
+                        }).toString()}`}
+                        className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200 transition hover:bg-slate-800"
+                      >
+                        Message
+                      </AppLink>
+                    ) : null}
                     <AppLink
                       to={`/console/alerts?${new URLSearchParams({
                         machine_id: filters.machine_id,
@@ -407,6 +418,12 @@ export function ActivityPage({
                   <dd className="mt-0.5 text-slate-300">{selectedObserved.runtime || "—"}</dd>
                 </div>
                 <div>
+                  <dt className="text-[11px] text-slate-500">Adapter</dt>
+                  <dd className="mt-0.5 text-slate-300">
+                    {adapterLabel(selectedObserved.adapter)}
+                  </dd>
+                </div>
+                <div>
                   <dt className="text-[11px] text-slate-500">Label</dt>
                   <dd className="mt-0.5 truncate text-slate-300">{selectedObserved.label || "—"}</dd>
                 </div>
@@ -421,19 +438,28 @@ export function ActivityPage({
                       : "—"}
                   </dd>
                 </div>
-                <div className="sm:col-span-2">
-                  <dt className="text-[11px] text-slate-500">Working dir</dt>
-                  <dd className="mt-0.5 break-all font-mono text-[11px] text-slate-300">
-                    {selectedObserved.working_dir || "—"}
-                  </dd>
-                </div>
                 <div>
                   <dt className="text-[11px] text-slate-500">Acked seq</dt>
                   <dd className="mt-0.5 font-mono text-slate-300">{selectedObserved.acked_seq}</dd>
                 </div>
                 <div>
+                  <dt className="text-[11px] text-slate-500">Capabilities</dt>
+                  <dd className="mt-0.5 text-slate-300">
+                    {describeSessionCapabilities(
+                      selectedObserved.adapter,
+                      selectedObserved.capabilities,
+                    ).join(", ") || "—"}
+                  </dd>
+                </div>
+                <div>
                   <dt className="text-[11px] text-slate-500">Control</dt>
                   <dd className="mt-0.5 text-slate-400">read-only telemetry</dd>
+                </div>
+                <div className="sm:col-span-2 lg:col-span-4">
+                  <dt className="text-[11px] text-slate-500">Working dir</dt>
+                  <dd className="mt-0.5 break-all font-mono text-[11px] text-slate-300">
+                    {selectedObserved.working_dir || "—"}
+                  </dd>
                 </div>
               </dl>
             ) : (

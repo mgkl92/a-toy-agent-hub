@@ -1901,7 +1901,8 @@ boost::json::object TaskDetailToJson(const TaskDetailRecord& detail) {
         capabilities.workspace_git && session_capabilities.workspace_git;
     capabilities.workspace_remove =
         capabilities.workspace_remove && session_capabilities.workspace_remove;
-    capabilities.inbox_messages = session_capabilities.inbox_messages;
+    capabilities.inbox_messages =
+        capabilities.inbox_messages && session_capabilities.inbox_messages;
   }
   boost::json::object capabilities_json =
       protocol::TaskCapabilitiesToJson(capabilities);

@@ -250,7 +250,7 @@ export function CreateSessionModal({
                 <div className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-400">
                   {selectedMachine === null
                     ? "Select a machine."
-                    : "No available ACP runtime is advertised by this worker."}
+                    : "No available runtime is advertised by this worker."}
                 </div>
               )}
             </div>

@@ -28,7 +28,7 @@ function GateContext({ gate }: { gate: Gate }) {
         </AppLink>
       ) : (
         <span className="rounded-full border border-amber-400/30 bg-amber-500/10 px-2 py-0.5 text-amber-200">
-          Managed session
+          Session gate
         </span>
       )}
       {gate.session_id ? (
@@ -214,8 +214,8 @@ export function ApprovalsPage({
           <div>
             <h1 className="text-lg font-semibold text-slate-100">Approvals inbox</h1>
             <p className="mt-1 text-xs leading-relaxed text-slate-400">
-              Unified permission requests from managed sessions and tasks. Pending gates block the
-              agent until approved, denied or expired.
+              Unified permission requests from gated runtime sessions and tasks. Pending gates
+              block the agent until approved, denied or expired.
             </p>
           </div>
           <button
@@ -254,8 +254,7 @@ export function ApprovalsPage({
                   <ApprovalsIcon className="mx-auto h-6 w-6 text-slate-600" />
                   <p className="mt-2 text-sm font-medium text-slate-300">No pending approvals</p>
                   <p className="mt-1 text-xs text-slate-500">
-                    No gates yet. Permission requests from managed sessions, CLI launch tasks and
-                    attached integrations appear here.
+                    No gates yet. Permission requests from runtime sessions and tasks appear here.
                   </p>
                 </div>
               ) : (

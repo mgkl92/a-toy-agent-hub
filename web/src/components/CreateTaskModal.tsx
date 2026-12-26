@@ -8,6 +8,7 @@ import {
 import {
   adapterLabel,
   describeSessionCapabilities,
+  resolveRuntimeCapabilities,
 } from "../capabilities";
 import type { CreateTaskRequest, Machine } from "../types";
 import { AlertIcon, CloseIcon } from "./Icons";
@@ -20,15 +21,22 @@ interface CreateTaskModalProps {
   onUnauthorized: () => void;
 }
 
-type TaskExecutionMode = "managed" | "launch";
+type TaskExecutionMode = "managed" | "launch" | "attach";
 
 function firstSelectableMachine(machines: Machine[]): Machine | null {
   const online = machines.find((machine) => machine.online && !machine.revoked);
   return online ?? machines[0] ?? null;
 }
 
-function firstAvailableRuntime(machine: Machine | null): string {
-  return machine?.runtimes.find((runtime) => runtime.available)?.name ?? "";
+function firstPromptRuntime(machine: Machine | null): string {
+  if (!machine) {
+    return "";
+  }
+  return (
+    machine.runtimes.find(
+      (runtime) => runtime.available && resolveRuntimeCapabilities(runtime).can_prompt,
+    )?.name ?? ""
+  );
 }
 
 function firstRepo(machine: Machine | null): { name: string; baseRef: string } {
@@ -50,24 +58,31 @@ export function CreateTaskModal({
   const [title, setTitle] = useState("");
   const [goal, setGoal] = useState("");
   const [machineId, setMachineId] = useState(initialMachine?.machine_id ?? "");
-  const [runtimeName, setRuntimeName] = useState(() => firstAvailableRuntime(initialMachine));
+  const [runtimeName, setRuntimeName] = useState(() => firstPromptRuntime(initialMachine));
   const [repoName, setRepoName] = useState(() => firstRepo(initialMachine).name);
   const [baseRef, setBaseRef] = useState(() => firstRepo(initialMachine).baseRef);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [createdAttach, setCreatedAttach] = useState<{
+    taskId: number;
+    attachCode: string;
+  } | null>(null);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !submitting) {
+      if (event.key === "Escape" && !submitting && createdAttach === null) {
         onClose();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose, submitting]);
+  }, [createdAttach, onClose, submitting]);
 
   const selectedMachine = machines.find((machine) => machine.machine_id === machineId) ?? null;
   const availableRuntimes = selectedMachine?.runtimes.filter((runtime) => runtime.available) ?? [];
+  const promptRuntimes = availableRuntimes.filter(
+    (runtime) => resolveRuntimeCapabilities(runtime).can_prompt,
+  );
   const repositories = selectedMachine?.repositories ?? [];
   const machineReady =
     selectedMachine !== null && selectedMachine.online && !selectedMachine.revoked;
@@ -75,7 +90,7 @@ export function CreateTaskModal({
   const handleMachineChange = (nextMachineId: string) => {
     const nextMachine = machines.find((machine) => machine.machine_id === nextMachineId) ?? null;
     setMachineId(nextMachineId);
-    setRuntimeName(firstAvailableRuntime(nextMachine));
+    setRuntimeName(firstPromptRuntime(nextMachine));
     const repo = firstRepo(nextMachine);
     setRepoName(repo.name);
     setBaseRef(repo.baseRef);
@@ -95,8 +110,8 @@ export function CreateTaskModal({
     goal.trim().length > 0 &&
     repoName.trim().length > 0 &&
     baseRef.trim().length > 0 &&
-    (mode === "launch" ||
-      (machineReady && runtimeName.length > 0)) &&
+    (mode !== "managed" || (machineReady && runtimeName.length > 0)) &&
+    createdAttach === null &&
     !submitting;
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
@@ -121,6 +136,13 @@ export function CreateTaskModal({
     setError(null);
     try {
       const response = await createTask(request);
+      if (mode === "attach" && response.attach_code) {
+        setCreatedAttach({
+          taskId: response.task.id,
+          attachCode: response.attach_code,
+        });
+        return;
+      }
       onCreated(response.task.id);
     } catch (submitError) {
       if (isUnauthorized(submitError)) {
@@ -133,6 +155,8 @@ export function CreateTaskModal({
         setError("The selected runtime is not available on this worker.");
       } else if (submitError instanceof ApiError && submitError.code === "repository_unavailable") {
         setError("The selected repository is not advertised by this worker.");
+      } else if (submitError instanceof ApiError && submitError.code === "capability_not_supported") {
+        setError("The selected runtime adapter does not support prompts from the hub.");
       } else {
         setError(describeError(submitError));
       }
@@ -145,7 +169,7 @@ export function CreateTaskModal({
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !submitting) {
+        if (event.target === event.currentTarget && !submitting && createdAttach === null) {
           onClose();
         }
       }}
@@ -162,7 +186,7 @@ export function CreateTaskModal({
               New task
             </h2>
             <p className="mt-1 text-xs text-slate-400">
-              Launch a task in a linked managed session and isolated Git worktree by default.
+              Choose a linked managed session, CLI launch, or external attach task.
             </p>
           </div>
           <button
@@ -176,10 +200,42 @@ export function CreateTaskModal({
           </button>
         </div>
 
+        {createdAttach !== null ? (
+          <div className="space-y-4">
+            <div className="rounded-xl border border-indigo-400/30 bg-indigo-500/10 p-4">
+              <h3 className="text-sm font-semibold text-slate-100">
+                Attach task #{createdAttach.taskId} created
+              </h3>
+              <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                Give this one-time attach code to the external runtime adapter. It is shown only
+                once; rotate it from the task drawer if needed.
+              </p>
+              <code className="mt-3 block break-all rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-indigo-100">
+                {createdAttach.attachCode}
+              </code>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 transition hover:bg-slate-800"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => onCreated(createdAttach.taskId)}
+                className="rounded-lg bg-indigo-500 px-3.5 py-2 text-xs font-medium text-white transition hover:bg-indigo-400"
+              >
+                Open task
+              </button>
+            </div>
+          </div>
+        ) : (
         <form onSubmit={handleSubmit} className="space-y-4">
           <fieldset>
             <legend className="mb-1.5 text-xs font-medium text-slate-300">Execution</legend>
-            <div className="grid gap-2 sm:grid-cols-2">
+            <div className="grid gap-2 sm:grid-cols-3">
               <label
                 className={`cursor-pointer rounded-lg border p-3 transition ${
                   mode === "managed"
@@ -221,6 +277,26 @@ export function CreateTaskModal({
                   managed session or conversation items.
                 </div>
               </label>
+              <label
+                className={`cursor-pointer rounded-lg border p-3 transition ${
+                  mode === "attach"
+                    ? "border-indigo-400/60 bg-indigo-500/10"
+                    : "border-slate-700 bg-slate-950 hover:border-slate-600"
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="task-execution-mode"
+                  className="sr-only"
+                  checked={mode === "attach"}
+                  onChange={() => setMode("attach")}
+                  disabled={submitting}
+                />
+                <div className="text-sm font-medium text-slate-100">External attach</div>
+                <div className="mt-1 text-[11px] leading-relaxed text-slate-400">
+                  Issues a one-time attach code for an existing external runtime session.
+                </div>
+              </label>
             </div>
           </fieldset>
 
@@ -252,7 +328,11 @@ export function CreateTaskModal({
               className="console-scrollbar w-full resize-y rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none placeholder:text-slate-600 focus:border-indigo-400"
             />
             <p className="mt-1 text-[11px] text-slate-500">
-              The goal is sent as the first prompt to the linked managed session.
+              {mode === "managed"
+                ? "The goal is sent as the first prompt to the linked managed session."
+                : mode === "launch"
+                  ? "The goal is passed to the worker when it runs the configured runtime command."
+                  : "The goal is stored on the task for the external runtime attach flow."}
             </p>
           </div>
 
@@ -297,7 +377,7 @@ export function CreateTaskModal({
                 <label htmlFor="task-runtime" className="mb-1.5 block text-xs font-medium text-slate-300">
                   Runtime
                 </label>
-                {availableRuntimes.length > 0 ? (
+                {promptRuntimes.length > 0 ? (
                   <select
                     id="task-runtime"
                     value={runtimeName}
@@ -305,7 +385,7 @@ export function CreateTaskModal({
                     disabled={submitting}
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-indigo-400"
                   >
-                    {availableRuntimes.map((runtime) => (
+                    {promptRuntimes.map((runtime) => (
                       <option key={runtime.name} value={runtime.name}>
                         {runtime.name} · {adapterLabel(runtime.adapter)}
                         {runtime.agent_name ? ` · ${runtime.agent_name}` : ""}
@@ -316,12 +396,14 @@ export function CreateTaskModal({
                   <div className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-400">
                     {selectedMachine === null
                       ? "Select a machine."
-                      : "No available runtime is advertised by this worker."}
+                      : availableRuntimes.length === 0
+                        ? "No available runtime is advertised by this worker."
+                        : "No prompt-capable runtime is advertised by this worker."}
                   </div>
                 )}
-                {availableRuntimes.length > 0
+                {promptRuntimes.length > 0
                   ? (() => {
-                      const selectedRuntime = availableRuntimes.find(
+                      const selectedRuntime = promptRuntimes.find(
                         (runtime) => runtime.name === runtimeName,
                       );
                       if (!selectedRuntime) return null;
@@ -393,11 +475,11 @@ export function CreateTaskModal({
           ) : (
             <div className="grid gap-3 sm:grid-cols-2">
               <div>
-                <label htmlFor="task-launch-repo" className="mb-1.5 block text-xs font-medium text-slate-300">
+                <label htmlFor="task-work-repo" className="mb-1.5 block text-xs font-medium text-slate-300">
                   Repository
                 </label>
                 <input
-                  id="task-launch-repo"
+                  id="task-work-repo"
                   value={repoName}
                   onChange={(event) => setRepoName(event.target.value)}
                   disabled={submitting}
@@ -406,11 +488,11 @@ export function CreateTaskModal({
                 />
               </div>
               <div>
-                <label htmlFor="task-launch-base-ref" className="mb-1.5 block text-xs font-medium text-slate-300">
+                <label htmlFor="task-work-base-ref" className="mb-1.5 block text-xs font-medium text-slate-300">
                   Base ref
                 </label>
                 <input
-                  id="task-launch-base-ref"
+                  id="task-work-base-ref"
                   value={baseRef}
                   onChange={(event) => setBaseRef(event.target.value)}
                   disabled={submitting}
@@ -419,9 +501,9 @@ export function CreateTaskModal({
                 />
               </div>
               <p className="text-[11px] leading-relaxed text-slate-500 sm:col-span-2">
-                CLI launch tasks are claimed by a compatible worker through the task queue and
-                runtime command path. They do not get a linked managed session. External/attach
-                integrations bind IDE sessions through an attach code instead.
+                {mode === "launch"
+                  ? "CLI launch tasks are claimed by a compatible worker through the task queue and runtime command path. They do not get a linked managed session."
+                  : "External attach tasks issue a one-time attach code at creation. An external runtime adapter binds its session to this task through the worker attach endpoint."}
               </p>
             </div>
           )}
@@ -454,10 +536,13 @@ export function CreateTaskModal({
                   : "Creating task…"
                 : mode === "managed"
                   ? "Launch task"
-                  : "Create CLI launch task"}
+                  : mode === "attach"
+                    ? "Create attach task"
+                    : "Create CLI launch task"}
             </button>
           </div>
         </form>
+        )}
       </div>
     </div>
   );

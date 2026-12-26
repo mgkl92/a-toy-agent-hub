@@ -10695,6 +10695,7 @@ TEST_F(HubBlackBoxTest, ManagedTaskLaunchLinksSessionWorkspaceAndDetail) {
   EXPECT_FALSE(BoolField(detail_capabilities, "can_cancel"));
   EXPECT_TRUE(BoolField(detail_capabilities, "can_prompt"));
   EXPECT_TRUE(BoolField(detail_capabilities, "workspace_git"));
+  EXPECT_FALSE(BoolField(detail_capabilities, "inbox_messages"));
   EXPECT_TRUE(BoolField(detail_capabilities, "can_export_checkpoint"));
   const boost::json::object detail_session = ObjectField(detail, "session");
   EXPECT_EQ(StringField(detail_session, "session_id"), session_id);
