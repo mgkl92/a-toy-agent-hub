@@ -15,6 +15,7 @@ target_link_libraries(agent_hub_blackbox_test
   PRIVATE
     agent_hub_common
     agent_hub_protocol
+    sqlite3
     GTest::gtest
     Boost::asio
     Boost::beast

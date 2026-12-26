@@ -28,6 +28,7 @@
 #include <boost/beast/http.hpp>
 #include <boost/json.hpp>
 #include <boost/system/error_code.hpp>
+#include <sqlite3.h>
 
 #include "common/crypto.h"
 #include "common/version.h"
@@ -516,6 +517,64 @@ bool RunProcessArgs(const std::vector<std::string>& args,
     return false;
   }
   return exit_code == 0;
+}
+
+bool ExecSqlite(const std::string& db_path, const std::string& sql,
+                std::string* error) {
+  sqlite3* db = nullptr;
+  if (sqlite3_open(db_path.c_str(), &db) != SQLITE_OK) {
+    if (error != nullptr) {
+      *error = db != nullptr ? sqlite3_errmsg(db) : "sqlite open failed";
+    }
+    if (db != nullptr) {
+      sqlite3_close(db);
+    }
+    return false;
+  }
+  char* message = nullptr;
+  const int rc =
+      sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &message);
+  if (rc != SQLITE_OK && error != nullptr) {
+    *error = message != nullptr ? message : sqlite3_errmsg(db);
+  }
+  if (message != nullptr) {
+    sqlite3_free(message);
+  }
+  sqlite3_close(db);
+  return rc == SQLITE_OK;
+}
+
+bool QuerySqliteInt64(const std::string& db_path, const std::string& sql,
+                      std::int64_t* value, std::string* error) {
+  sqlite3* db = nullptr;
+  if (sqlite3_open(db_path.c_str(), &db) != SQLITE_OK) {
+    if (error != nullptr) {
+      *error = db != nullptr ? sqlite3_errmsg(db) : "sqlite open failed";
+    }
+    if (db != nullptr) {
+      sqlite3_close(db);
+    }
+    return false;
+  }
+  sqlite3_stmt* stmt = nullptr;
+  bool ok = false;
+  if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+    if (error != nullptr) {
+      *error = sqlite3_errmsg(db);
+    }
+  } else if (sqlite3_step(stmt) == SQLITE_ROW) {
+    if (value != nullptr) {
+      *value = sqlite3_column_int64(stmt, 0);
+    }
+    ok = true;
+  } else if (error != nullptr) {
+    *error = sqlite3_errmsg(db);
+  }
+  if (stmt != nullptr) {
+    sqlite3_finalize(stmt);
+  }
+  sqlite3_close(db);
+  return ok;
 }
 
 bool HasStringField(const boost::json::object& object, std::string_view key,
@@ -2332,6 +2391,169 @@ TEST_F(HubBlackBoxTest, LedgerPersistsAcrossRestart) {
   const boost::json::array sessions = ParseArray(response.body);
   ASSERT_EQ(sessions.size(), 1u);
   EXPECT_EQ(IntField(sessions[0].as_object(), "acked_seq"), 1);
+}
+
+TEST_F(HubBlackBoxTest, ManagedSessionSchemaV8MigrationDefaults) {
+  // Create a current database with the real hub, then reshape it into the
+  // v8 schema and seed rows that predate adapter/capability metadata.
+  process_.Stop(false);
+  ResetHubStorage();
+  port_ = PickFreePort();
+  ASSERT_NE(port_, 0);
+  std::string error;
+  ASSERT_TRUE(StartHub(port_, &error)) << error;
+  process_.Stop(false);
+
+  const std::string legacy_sql = R"SQL(
+ALTER TABLE managed_sessions DROP COLUMN capabilities_json;
+ALTER TABLE managed_sessions DROP COLUMN adapter;
+PRAGMA user_version = 8;
+INSERT INTO machines (machine_id, display_name, first_seen_ms, last_seen_ms)
+VALUES ('legacy-machine', 'Legacy', 1000, 1000);
+INSERT INTO workspaces (id, machine_id, kind, repo, base_ref, branch,
+                        head_commit, state, created_at_ms, updated_at_ms)
+VALUES (10, 'legacy-machine', 'git', 'demo', 'main', 'agent/legacy-1',
+        '', 'ready', 1000, 1000);
+INSERT INTO managed_sessions (session_id, machine_id, connection_id,
+                              workspace_id, runtime,
+                              runtime_protocol_version, agent_name,
+                              agent_version, state, active_turn_id,
+                              created_at_ms, updated_at_ms, closed_at_ms,
+                              error_code, error_message)
+VALUES ('legacy-session', 'legacy-machine', '', 10, 'legacy-runtime', 1,
+        'old-agent', '0.1', 'closed', '', 1000, 2000, 3000, '', '');
+INSERT INTO sessions (machine_id, session_id, runtime, label, working_dir,
+                      state, last_event_ms, acked_seq, reported_tokens)
+VALUES ('legacy-machine', 'legacy-observed', 'pi', 'old attach', '',
+        'active', 1500, 1, 0);
+INSERT INTO tasks (id, title, goal, repo, base_ref, branch,
+                   required_capabilities_json, path_scope_json,
+                   execution_mode, attach_code_hash, state, owner_machine,
+                   owner_session, created_at_ms, updated_at_ms,
+                   pull_request_json)
+VALUES (1, 'Old managed task', 'goal', 'demo', 'main', 'agent/legacy-1',
+        '[]', '["src/**"]', 'managed', '', 'done', 'legacy-machine',
+        'legacy-session', 1000, 2000, '');
+INSERT INTO tasks (id, title, goal, repo, base_ref, branch,
+                   required_capabilities_json, path_scope_json,
+                   execution_mode, attach_code_hash, state, owner_machine,
+                   owner_session, created_at_ms, updated_at_ms,
+                   pull_request_json)
+VALUES (2, 'Old attach task', 'goal', 'demo', 'main', '',
+        '[]', '["src/**"]', 'attach', '', 'pending', '', '',
+        1000, 2000, '');
+)SQL";
+  ASSERT_TRUE(ExecSqlite(db_path_, legacy_sql, &error)) << error;
+  std::int64_t version = 0;
+  ASSERT_TRUE(QuerySqliteInt64(db_path_, "PRAGMA user_version;", &version,
+                               &error))
+      << error;
+  ASSERT_EQ(version, 8);
+
+  port_ = PickFreePort();
+  ASSERT_NE(port_, 0);
+  ASSERT_TRUE(StartHub(port_, &error))
+      << error << "\n" << ReadFileOrEmpty(log_path_);
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+
+  boost::json::value session_value;
+  ASSERT_TRUE(GetApiJson(cookie,
+                         "/api/managed-sessions/legacy-session",
+                         &session_value));
+  ASSERT_TRUE(session_value.is_object());
+  const boost::json::object& session = session_value.as_object();
+  EXPECT_EQ(StringField(session, "state"), "closed");
+  EXPECT_EQ(StringField(session, "adapter"), "acp-managed");
+  const boost::json::object session_caps =
+      ObjectField(session, "capabilities");
+  EXPECT_TRUE(BoolField(session_caps, "view_events"));
+  EXPECT_TRUE(BoolField(session_caps, "can_prompt"));
+  EXPECT_TRUE(BoolField(session_caps, "can_cancel"));
+  EXPECT_TRUE(BoolField(session_caps, "can_close"));
+  EXPECT_TRUE(BoolField(session_caps, "streaming_items"));
+  EXPECT_TRUE(BoolField(session_caps, "permission_gates"));
+  EXPECT_TRUE(BoolField(session_caps, "workspace_files"));
+  EXPECT_TRUE(BoolField(session_caps, "workspace_git"));
+  EXPECT_TRUE(BoolField(session_caps, "workspace_remove"));
+  EXPECT_FALSE(BoolField(session_caps, "inbox_messages"));
+
+  boost::json::value observed_value;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/sessions", &observed_value));
+  ASSERT_TRUE(observed_value.is_array());
+  const boost::json::object* observed = nullptr;
+  for (const boost::json::value& item : observed_value.get_array()) {
+    ASSERT_TRUE(item.is_object());
+    if (StringFieldOrEmpty(item.as_object(), "session_id") ==
+        "legacy-observed") {
+      observed = &item.as_object();
+      break;
+    }
+  }
+  ASSERT_NE(observed, nullptr);
+  EXPECT_EQ(StringField(*observed, "adapter"), "external-attach");
+  const boost::json::object observed_caps =
+      ObjectField(*observed, "capabilities");
+  EXPECT_TRUE(BoolField(observed_caps, "view_events"));
+  EXPECT_TRUE(BoolField(observed_caps, "inbox_messages"));
+  EXPECT_FALSE(BoolField(observed_caps, "can_prompt"));
+  EXPECT_FALSE(BoolField(observed_caps, "streaming_items"));
+  EXPECT_FALSE(BoolField(observed_caps, "workspace_files"));
+
+  boost::json::value tasks_value;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/tasks", &tasks_value));
+  ASSERT_TRUE(tasks_value.is_array());
+  ASSERT_EQ(tasks_value.get_array().size(), 2u);
+  const boost::json::object* managed_task = nullptr;
+  const boost::json::object* attach_task = nullptr;
+  for (const boost::json::value& item : tasks_value.get_array()) {
+    ASSERT_TRUE(item.is_object());
+    const boost::json::object& task = item.as_object();
+    if (IntField(task, "id") == 1) {
+      managed_task = &task;
+    } else if (IntField(task, "id") == 2) {
+      attach_task = &task;
+    }
+  }
+  ASSERT_NE(managed_task, nullptr);
+  ASSERT_NE(attach_task, nullptr);
+  const boost::json::object managed_caps =
+      ObjectField(*managed_task, "capabilities");
+  EXPECT_FALSE(BoolField(managed_caps, "can_cancel"));
+  EXPECT_TRUE(BoolField(managed_caps, "can_prompt"));
+  EXPECT_FALSE(BoolField(managed_caps, "attach_code"));
+  EXPECT_TRUE(BoolField(managed_caps, "can_create_pr"));
+  EXPECT_FALSE(BoolField(managed_caps, "can_refresh_pr"));
+  EXPECT_TRUE(BoolField(managed_caps, "can_export_checkpoint"));
+  EXPECT_TRUE(BoolField(managed_caps, "can_open_session"));
+  EXPECT_TRUE(BoolField(managed_caps, "workspace_files"));
+  EXPECT_TRUE(BoolField(managed_caps, "workspace_git"));
+  EXPECT_TRUE(BoolField(managed_caps, "workspace_remove"));
+  EXPECT_FALSE(BoolField(managed_caps, "inbox_messages"));
+  const boost::json::object attach_caps =
+      ObjectField(*attach_task, "capabilities");
+  EXPECT_TRUE(BoolField(attach_caps, "can_cancel"));
+  EXPECT_FALSE(BoolField(attach_caps, "can_prompt"));
+  EXPECT_TRUE(BoolField(attach_caps, "attach_code"));
+  EXPECT_FALSE(BoolField(attach_caps, "can_create_pr"));
+  EXPECT_FALSE(BoolField(attach_caps, "can_refresh_pr"));
+  EXPECT_FALSE(BoolField(attach_caps, "can_export_checkpoint"));
+  EXPECT_FALSE(BoolField(attach_caps, "can_open_session"));
+  EXPECT_FALSE(BoolField(attach_caps, "workspace_files"));
+  EXPECT_FALSE(BoolField(attach_caps, "workspace_git"));
+  EXPECT_FALSE(BoolField(attach_caps, "workspace_remove"));
+  EXPECT_TRUE(BoolField(attach_caps, "inbox_messages"));
+
+  boost::json::value detail_value;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/tasks/1", &detail_value));
+  ASSERT_TRUE(detail_value.is_object());
+  const boost::json::object& detail = detail_value.as_object();
+  EXPECT_TRUE(BoolField(ObjectField(detail, "capabilities"), "can_prompt"));
+  const boost::json::object linked_session =
+      ObjectField(detail, "session");
+  EXPECT_EQ(StringField(linked_session, "adapter"), "acp-managed");
+  EXPECT_TRUE(BoolField(ObjectField(linked_session, "capabilities"),
+                        "workspace_files"));
 }
 
 TEST_F(HubBlackBoxTest, CorrelationIdsAreEchoed) {
@@ -8703,6 +8925,12 @@ TEST_F(HubBlackBoxTest, ManagedSessionValidationAndDescriptorChecks) {
   ASSERT_EQ(runtimes_value->get_array().size(), 1u);
   EXPECT_EQ(StringField(runtimes_value->get_array()[0].as_object(), "name"),
             "fake");
+  EXPECT_EQ(
+      runtimes_value->get_array()[0].as_object().if_contains("adapter"),
+      nullptr);
+  EXPECT_EQ(
+      runtimes_value->get_array()[0].as_object().if_contains("capabilities"),
+      nullptr);
 
   auto expect_post_error = [&](const std::string& target,
                                const std::string& body, unsigned status,
@@ -10105,9 +10333,15 @@ TEST_F(HubBlackBoxTest, RuntimeAdapterCapabilitiesAndGates) {
   limited_capabilities["view_events"] = true;
   limited_capabilities["inbox_messages"] = true;
   limited_runtime["capabilities"] = std::move(limited_capabilities);
+  boost::json::object custom_runtime;
+  custom_runtime["name"] = "custom";
+  custom_runtime["protocol_version"] = 1;
+  custom_runtime["available"] = true;
+  custom_runtime["adapter"] = "custom-adapter";
   boost::json::array runtimes;
   runtimes.push_back(std::move(legacy_runtime));
   runtimes.push_back(std::move(limited_runtime));
+  runtimes.push_back(std::move(custom_runtime));
   hello["runtimes"] = std::move(runtimes);
   ASSERT_TRUE(fake_worker.Send(protocol::SerializeJson(hello)));
   std::string frame;
@@ -10122,11 +10356,12 @@ TEST_F(HubBlackBoxTest, RuntimeAdapterCapabilitiesAndGates) {
   const boost::json::value* runtimes_value = machine.if_contains("runtimes");
   ASSERT_NE(runtimes_value, nullptr);
   ASSERT_TRUE(runtimes_value->is_array());
-  ASSERT_EQ(runtimes_value->get_array().size(), 2u);
+  ASSERT_EQ(runtimes_value->get_array().size(), 3u);
   const boost::json::object legacy_descriptor =
       runtimes_value->get_array()[0].as_object();
   EXPECT_EQ(StringField(legacy_descriptor, "name"), "legacy");
   EXPECT_EQ(legacy_descriptor.if_contains("adapter"), nullptr);
+  EXPECT_EQ(legacy_descriptor.if_contains("capabilities"), nullptr);
   const boost::json::object limited_descriptor =
       runtimes_value->get_array()[1].as_object();
   EXPECT_EQ(StringField(limited_descriptor, "name"), "limited");
@@ -10135,6 +10370,11 @@ TEST_F(HubBlackBoxTest, RuntimeAdapterCapabilitiesAndGates) {
       ObjectField(limited_descriptor, "capabilities");
   EXPECT_TRUE(BoolField(limited_descriptor_caps, "inbox_messages"));
   EXPECT_FALSE(BoolField(limited_descriptor_caps, "can_prompt"));
+  const boost::json::object custom_descriptor =
+      runtimes_value->get_array()[2].as_object();
+  EXPECT_EQ(StringField(custom_descriptor, "name"), "custom");
+  EXPECT_EQ(StringField(custom_descriptor, "adapter"), "custom-adapter");
+  EXPECT_EQ(custom_descriptor.if_contains("capabilities"), nullptr);
 
   auto create_session = [&](const std::string& runtime) {
     boost::json::object result;
@@ -10212,45 +10452,73 @@ TEST_F(HubBlackBoxTest, RuntimeAdapterCapabilitiesAndGates) {
   EXPECT_TRUE(BoolField(legacy_caps, "workspace_remove"));
   EXPECT_FALSE(BoolField(legacy_caps, "inbox_messages"));
 
-  auto expect_capability_error = [&](const std::string& target) {
+  const boost::json::object custom_session = create_session("custom");
+  ASSERT_FALSE(custom_session.empty());
+  const std::string custom_id = StringField(custom_session, "session_id");
+  ASSERT_FALSE(custom_id.empty());
+  EXPECT_EQ(StringField(custom_session, "adapter"), "custom-adapter");
+  const boost::json::object custom_caps =
+      ObjectField(custom_session, "capabilities");
+  EXPECT_TRUE(BoolField(custom_caps, "view_events"));
+  EXPECT_FALSE(BoolField(custom_caps, "can_prompt"));
+  EXPECT_FALSE(BoolField(custom_caps, "can_cancel"));
+  EXPECT_FALSE(BoolField(custom_caps, "can_close"));
+  EXPECT_FALSE(BoolField(custom_caps, "streaming_items"));
+  EXPECT_FALSE(BoolField(custom_caps, "permission_gates"));
+  EXPECT_FALSE(BoolField(custom_caps, "workspace_files"));
+  EXPECT_FALSE(BoolField(custom_caps, "workspace_git"));
+  EXPECT_FALSE(BoolField(custom_caps, "workspace_remove"));
+  EXPECT_FALSE(BoolField(custom_caps, "inbox_messages"));
+
+  auto expect_capability_error = [&](const std::string& method,
+                                     const std::string& target,
+                                     const std::string& body = "{}") {
     HttpResponse response;
-    EXPECT_TRUE(GetApi(cookie, target, &response)) << target;
-    EXPECT_EQ(response.status, 409u) << target << ": " << response.body;
+    bool request_ok = false;
+    if (method == "GET") {
+      request_ok = GetApi(cookie, target, &response);
+    } else if (method == "DELETE") {
+      request_ok = DeleteApi(cookie, target, &response);
+    } else {
+      request_ok = PostApi(cookie, target, body, &response);
+    }
+    EXPECT_TRUE(request_ok) << method << " " << target;
+    EXPECT_EQ(response.status, 409u)
+        << method << " " << target << ": " << response.body;
     EXPECT_EQ(StringField(ParseObject(response.body), "error"),
               "capability_not_supported")
-        << target << ": " << response.body;
+        << method << " " << target << ": " << response.body;
   };
-  HttpResponse response;
-  ASSERT_TRUE(PostApi(cookie,
-                      "/api/managed-sessions/" + limited_id + "/prompt",
-                      R"({"prompt":"ping"})", &response));
-  EXPECT_EQ(response.status, 409u) << response.body;
-  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
-            "capability_not_supported");
-  ASSERT_TRUE(PostApi(cookie,
-                      "/api/managed-sessions/" + limited_id + "/cancel",
-                      "{}", &response));
-  EXPECT_EQ(response.status, 409u) << response.body;
-  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
-            "capability_not_supported");
-  ASSERT_TRUE(PostApi(cookie,
-                      "/api/managed-sessions/" + limited_id + "/close",
-                      "{}", &response));
-  EXPECT_EQ(response.status, 409u) << response.body;
-  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
-            "capability_not_supported");
-  expect_capability_error("/api/managed-sessions/" + limited_id + "/items");
-  expect_capability_error("/api/managed-sessions/" + limited_id +
-                          "/workspace/files");
-  expect_capability_error("/api/managed-sessions/" + limited_id +
-                          "/workspace/git/status");
-  ASSERT_TRUE(DeleteApi(cookie,
-                        "/api/managed-sessions/" + limited_id +
-                            "/workspace",
-                        &response));
-  EXPECT_EQ(response.status, 409u) << response.body;
-  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
-            "capability_not_supported");
+  const std::string limited_base =
+      "/api/managed-sessions/" + limited_id;
+  expect_capability_error("POST", limited_base + "/prompt",
+                          R"({"prompt":"ping"})");
+  for (const char* suffix : {
+           "/cancel",
+           "/close",
+           "/workspace",
+           "/workspace/remove",
+       }) {
+    expect_capability_error("POST", limited_base + suffix);
+  }
+  for (const char* suffix : {
+           "/items?after_seq=0",
+           "/workspace/files",
+           "/workspace/file?path=README.md",
+           "/files",
+           "/file?path=README.md",
+           "/workspace/git/status",
+           "/workspace/git/diff?path=README.md",
+           "/git/status",
+           "/git/diff?path=README.md",
+       }) {
+    expect_capability_error("GET", limited_base + suffix);
+  }
+  for (const char* suffix : {"/workspace", "/workspace/remove"}) {
+    expect_capability_error("DELETE", limited_base + suffix);
+  }
+  expect_capability_error(
+      "GET", "/api/managed-sessions/" + custom_id + "/items");
 
   boost::json::value detail;
   ASSERT_TRUE(GetApiJson(cookie, "/api/managed-sessions/" + limited_id,
