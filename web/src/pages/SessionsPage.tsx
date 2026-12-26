@@ -49,7 +49,7 @@ import {
   sessionWorkspaceSummary,
   shortId,
 } from "../format";
-import { AppLink, sessionPath, useRouter } from "../router";
+import { AppLink, historyPath, sessionPath, useRouter } from "../router";
 import type {
   Gate,
   HubNotification,
@@ -1172,6 +1172,20 @@ export function SessionsPage({
                     : ""}
                   {" · "}
                   {sessionWorkspaceSummary(detail)}
+                  {detail.resume_history_session_id ? (
+                    <>
+                      {" · resumed from "}
+                      <AppLink
+                        to={historyPath(
+                          detail.resume_history_session_id,
+                          detail.machine_id,
+                        )}
+                        className="font-mono text-indigo-300 underline decoration-indigo-400/40 hover:text-indigo-200"
+                      >
+                        {shortId(detail.resume_history_session_id, 24)}
+                      </AppLink>
+                    </>
+                  ) : null}
                 </div>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">

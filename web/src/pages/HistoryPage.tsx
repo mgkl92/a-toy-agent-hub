@@ -12,9 +12,10 @@ import {
   HistoryIcon,
   RefreshIcon,
 } from "../components/Icons";
+import { CreateSessionModal } from "../components/CreateSessionModal";
 import { Spinner } from "../components/Spinner";
 import { formatRelativeTime, formatTimestamp, shortId } from "../format";
-import { historyPath, useRouter } from "../router";
+import { historyPath, sessionPath, useRouter } from "../router";
 import type {
   Machine,
   PiWebHistoryMessage,
@@ -199,6 +200,7 @@ export function HistoryPage({
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [reloadMessagesNonce, setReloadMessagesNonce] = useState(0);
+  const [resumeOpen, setResumeOpen] = useState(false);
 
   const messageViewRef = useRef<HTMLDivElement | null>(null);
   const prefetchRef = useRef<{
@@ -614,6 +616,8 @@ export function HistoryPage({
         <div className="mx-3 mt-3 shrink-0 rounded-lg border border-slate-800 bg-slate-900/40 px-3 py-2 text-[11px] leading-relaxed text-slate-500">
           Reads session metadata on demand from the worker&apos;s Pi Web directory and
           fetches transcripts page by page. The hub does not store history messages.
+          Use Resume in Hub to continue a stopped session as an ACP managed session;
+          resumed turns append to the Pi transcript.
         </div>
 
         {listError !== null ? (
@@ -770,6 +774,13 @@ export function HistoryPage({
                   <span className="hidden shrink-0 rounded-full border border-slate-700 bg-slate-800/70 px-2 py-0.5 text-[10px] font-medium text-slate-400 sm:inline">
                     Read-only
                   </span>
+                  <button
+                    type="button"
+                    onClick={() => setResumeOpen(true)}
+                    className="shrink-0 rounded-lg border border-indigo-400/40 bg-indigo-500/15 px-2.5 py-1 text-[11px] font-medium text-indigo-100 transition hover:bg-indigo-500/25"
+                  >
+                    Resume in Hub
+                  </button>
                 </div>
                 <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 truncate text-[11px] text-slate-500">
                   <span className="font-mono" title={sessionId}>
@@ -878,6 +889,20 @@ export function HistoryPage({
           </>
         )}
       </section>
+
+      {resumeOpen && sessionId !== null ? (
+        <CreateSessionModal
+          machines={machines}
+          initialMachineId={machineId}
+          resumeHistory={{ sessionId, title }}
+          onClose={() => setResumeOpen(false)}
+          onCreated={(session) => {
+            setResumeOpen(false);
+            navigate(sessionPath(session.session_id));
+          }}
+          onUnauthorized={onUnauthorized}
+        />
+      ) : null}
     </div>
   );
 }

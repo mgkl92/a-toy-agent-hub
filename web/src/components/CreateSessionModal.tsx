@@ -9,27 +9,55 @@ import type {
   CreateManagedSessionRequest,
   Machine,
   ManagedSession,
+  RuntimeDescriptor,
 } from "../types";
 import {
   adapterLabel,
   describeSessionCapabilities,
+  resolveRuntimeCapabilities,
 } from "../capabilities";
 import { AlertIcon, CloseIcon } from "./Icons";
 import { Spinner } from "./Spinner";
 
+interface ResumeHistoryTarget {
+  sessionId: string;
+  title: string;
+}
+
 interface CreateSessionModalProps {
   machines: Machine[];
+  resumeHistory?: ResumeHistoryTarget;
+  initialMachineId?: string;
   onClose: () => void;
   onCreated: (session: ManagedSession) => void;
   onUnauthorized: () => void;
 }
 
-function firstSelectableMachine(machines: Machine[]): Machine | null {
+function firstSelectableMachine(
+  machines: Machine[],
+  initialMachineId?: string,
+): Machine | null {
+  if (initialMachineId) {
+    const locked = machines.find((machine) => machine.machine_id === initialMachineId);
+    if (locked) {
+      return locked;
+    }
+  }
   return machines.find((machine) => machine.online && !machine.revoked) ?? machines[0] ?? null;
 }
 
-function firstAvailableRuntime(machine: Machine | null): string {
-  return machine?.runtimes.find((runtime) => runtime.available)?.name ?? "";
+function runtimeMatches(runtime: RuntimeDescriptor, resumeMode: boolean): boolean {
+  if (!runtime.available) {
+    return false;
+  }
+  if (!resumeMode) {
+    return true;
+  }
+  return resolveRuntimeCapabilities(runtime).resume_history === true;
+}
+
+function firstAvailableRuntime(machine: Machine | null, resumeMode: boolean): string {
+  return machine?.runtimes.find((runtime) => runtimeMatches(runtime, resumeMode))?.name ?? "";
 }
 
 function firstRepo(machine: Machine | null): { name: string; baseRef: string } {
@@ -42,14 +70,24 @@ function firstRepo(machine: Machine | null): { name: string; baseRef: string } {
 
 export function CreateSessionModal({
   machines,
+  resumeHistory,
+  initialMachineId,
   onClose,
   onCreated,
   onUnauthorized,
 }: CreateSessionModalProps) {
-  const initialMachine = useMemo(() => firstSelectableMachine(machines), [machines]);
+  const resumeMode = resumeHistory !== undefined;
+  const initialMachine = useMemo(
+    () => firstSelectableMachine(machines, initialMachineId),
+    [initialMachineId, machines],
+  );
   const [machineId, setMachineId] = useState(initialMachine?.machine_id ?? "");
-  const [workspaceKind, setWorkspaceKind] = useState<"git" | "scratch">("git");
-  const [runtimeName, setRuntimeName] = useState(() => firstAvailableRuntime(initialMachine));
+  const [workspaceKind, setWorkspaceKind] = useState<"git" | "scratch">(() =>
+    initialMachine && initialMachine.repositories.length > 0 ? "git" : "scratch",
+  );
+  const [runtimeName, setRuntimeName] = useState(() =>
+    firstAvailableRuntime(initialMachine, resumeMode),
+  );
   const [repoName, setRepoName] = useState(() => firstRepo(initialMachine).name);
   const [baseRef, setBaseRef] = useState(() => firstRepo(initialMachine).baseRef);
   const [submitting, setSubmitting] = useState(false);
@@ -66,13 +104,17 @@ export function CreateSessionModal({
   }, [onClose, submitting]);
 
   const selectedMachine = machines.find((machine) => machine.machine_id === machineId) ?? null;
-  const availableRuntimes = selectedMachine?.runtimes.filter((runtime) => runtime.available) ?? [];
+  const availableRuntimes =
+    selectedMachine?.runtimes.filter((runtime) => runtimeMatches(runtime, resumeMode)) ?? [];
   const repositories = selectedMachine?.repositories ?? [];
 
   const handleMachineChange = (nextMachineId: string) => {
+    if (resumeMode) {
+      return;
+    }
     const nextMachine = machines.find((machine) => machine.machine_id === nextMachineId) ?? null;
     setMachineId(nextMachineId);
-    setRuntimeName(firstAvailableRuntime(nextMachine));
+    setRuntimeName(firstAvailableRuntime(nextMachine, resumeMode));
     const repo = firstRepo(nextMachine);
     setRepoName(repo.name);
     setBaseRef(repo.baseRef);
@@ -110,6 +152,9 @@ export function CreateSessionModal({
       request.repo = repoName;
       request.base_ref = baseRef.trim();
     }
+    if (resumeHistory) {
+      request.resume_history_session_id = resumeHistory.sessionId;
+    }
     setSubmitting(true);
     setError(null);
     try {
@@ -120,8 +165,34 @@ export function CreateSessionModal({
         onUnauthorized();
         return;
       }
-      if (submitError instanceof ApiError && submitError.code === "machine_offline") {
-        setError("The selected machine is offline. Start its worker and try again.");
+      if (submitError instanceof ApiError) {
+        switch (submitError.code) {
+          case "machine_offline":
+            setError("The selected machine is offline. Start its worker and try again.");
+            break;
+          case "capability_not_supported":
+            setError(
+              resumeMode
+                ? "The selected runtime does not support resuming Pi sessions with ACP session/load."
+                : "The selected runtime does not support this action.",
+            );
+            break;
+          case "history_session_active":
+            setError(
+              "This Pi session is still active or attached to another managed session. Close the Pi Web session before resuming it in the hub.",
+            );
+            break;
+          case "history_not_found":
+            setError("The worker could not find this Pi session in its Pi session store.");
+            break;
+          case "history_unavailable":
+            setError(
+              "The worker could not load the Pi session right now. Check the worker logs and try again.",
+            );
+            break;
+          default:
+            setError(describeError(submitError));
+        }
       } else {
         setError(describeError(submitError));
       }
@@ -148,11 +219,12 @@ export function CreateSessionModal({
         <div className="mb-4 flex items-start justify-between gap-3">
           <div>
             <h2 id="new-session-title" className="text-base font-semibold text-slate-100">
-              New managed session
+              {resumeMode ? "Resume Pi session in Hub" : "New managed session"}
             </h2>
             <p className="mt-1 text-xs text-slate-400">
-              The hub provisions an isolated runtime session on the selected worker using the
-              adapter capabilities advertised in its hello frame.
+              {resumeMode && resumeHistory
+                ? `The worker loads ${resumeHistory.title || resumeHistory.sessionId} with ACP session/load and resumes it in a new managed workspace.`
+                : "The hub provisions an isolated runtime session on the selected worker using the adapter capabilities advertised in its hello frame."}
             </p>
           </div>
           <button
@@ -172,6 +244,13 @@ export function CreateSessionModal({
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4">
+            {resumeMode ? (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] leading-relaxed text-amber-100">
+                Resuming reuses the existing Pi session transcript and appends new turns to it.
+                Stop any Pi Web process using this session first; active observed or managed
+                sessions are rejected by the hub.
+              </div>
+            ) : null}
             <div>
               <label htmlFor="session-machine" className="mb-1.5 block text-xs font-medium text-slate-300">
                 Machine
@@ -180,7 +259,7 @@ export function CreateSessionModal({
                 id="session-machine"
                 value={machineId}
                 onChange={(event) => handleMachineChange(event.target.value)}
-                disabled={submitting}
+                disabled={submitting || resumeMode}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-indigo-400"
               >
                 {machines.map((machine) => (
@@ -250,7 +329,9 @@ export function CreateSessionModal({
                 <div className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-400">
                   {selectedMachine === null
                     ? "Select a machine."
-                    : "No available runtime is advertised by this worker."}
+                    : resumeMode
+                      ? "No runtime on this worker advertises Pi history resume."
+                      : "No available runtime is advertised by this worker."}
                 </div>
               )}
             </div>
@@ -365,7 +446,7 @@ export function CreateSessionModal({
                 className="inline-flex items-center gap-2 rounded-lg bg-indigo-500 px-4 py-2 text-sm font-medium text-white transition hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {submitting ? <Spinner className="h-4 w-4" /> : null}
-                Create session
+                {resumeMode ? "Resume session" : "Create session"}
               </button>
             </div>
           </form>

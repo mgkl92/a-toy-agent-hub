@@ -23,6 +23,7 @@ export interface SessionCapabilities {
   workspace_git: boolean;
   workspace_remove: boolean;
   inbox_messages: boolean;
+  resume_history: boolean;
 }
 
 export interface TaskCapabilities {
@@ -98,6 +99,7 @@ export interface ManagedSession {
   runtime_protocol_version: number;
   adapter?: string;
   capabilities?: Partial<SessionCapabilities>;
+  resume_history_session_id?: string;
   agent_name: string;
   agent_version: string;
   state: ManagedSessionState;
@@ -285,6 +287,7 @@ export interface CreateManagedSessionRequest {
   workspace_kind: "git" | "scratch";
   repo?: string;
   base_ref?: string;
+  resume_history_session_id?: string;
 }
 
 

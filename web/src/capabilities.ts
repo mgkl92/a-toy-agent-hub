@@ -45,6 +45,7 @@ export function defaultSessionCapabilities(adapter?: string | null): SessionCapa
     workspace_git: false,
     workspace_remove: false,
     inbox_messages: false,
+    resume_history: false,
   };
   if (effective === ADAPTER_ACP_MANAGED) {
     capabilities.can_prompt = true;
@@ -77,6 +78,7 @@ export function resolveSessionCapabilities(
       workspace_git: capabilities.workspace_git === true,
       workspace_remove: capabilities.workspace_remove === true,
       inbox_messages: capabilities.inbox_messages === true,
+      resume_history: capabilities.resume_history === true,
     };
   }
   return defaultSessionCapabilities(adapter);
@@ -102,6 +104,7 @@ export function describeSessionCapabilities(
   if (resolved.workspace_git) labels.push("Git");
   if (resolved.workspace_remove) labels.push("Remove");
   if (resolved.inbox_messages) labels.push("Inbox");
+  if (resolved.resume_history) labels.push("Resume Pi history");
   return labels;
 }
 
