@@ -35,6 +35,7 @@ sessions (`GET /api/sessions`). All fields are booleans:
 | `can_prompt` | New prompts/turns can be sent to the session |
 | `can_cancel` | An active turn can be cancelled |
 | `can_close` | The session can be closed while keeping its transcript/workspace |
+| `resume_history` | A Pi Web history session can be resumed into a new managed session for this runtime via ACP `session/load` |
 | `streaming_items` | The session exposes ordered conversation items and live item/delta updates |
 | `permission_gates` | Tool permission requests can be raised as session-scoped gates |
 | `workspace_files` | Session workspace listing and file reads are available |
@@ -44,12 +45,12 @@ sessions (`GET /api/sessions`). All fields are booleans:
 
 Defaults by adapter:
 
-| Adapter | view_events | can_prompt | can_cancel | can_close | streaming_items | permission_gates | workspace_files | workspace_git | workspace_remove | inbox_messages |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `acp-managed` | yes | yes | yes | yes | yes | yes | yes | yes | yes | no |
-| `cli-launch` | yes | no | no | no | no | no | no | no | no | no |
-| `external-attach` | yes | no | no | no | no | no | no | no | no | yes |
-| `hub-internal` | yes | no | no | no | no | no | no | no | no | no |
+| Adapter | view_events | can_prompt | can_cancel | can_close | resume_history | streaming_items | permission_gates | workspace_files | workspace_git | workspace_remove | inbox_messages |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `acp-managed` | yes | yes | yes | yes | no | yes | yes | yes | yes | yes | no |
+| `cli-launch` | yes | no | no | no | no | no | no | no | no | no | no |
+| `external-attach` | yes | no | no | no | no | no | no | no | no | no | yes |
+| `hub-internal` | yes | no | no | no | no | no | no | no | no | no | no |
 
 ### Task capabilities
 
@@ -96,6 +97,7 @@ descriptors (`runtimes`):
     "can_prompt": true,
     "can_cancel": true,
     "can_close": true,
+    "resume_history": true,
     "streaming_items": true,
     "permission_gates": true,
     "workspace_files": true,
@@ -115,7 +117,11 @@ Compatibility rules:
   existing tests and fixtures) is interpreted as `acp-managed` with the full
   default ACP capability set. A worker that advertises an explicit
   `capabilities` object is trusted only for the boolean fields it declares;
-  omitted fields default to false.
+  omitted fields default to false. In particular `resume_history` defaults to
+  false even for the implicit `acp-managed` fallback because older workers do
+  not implement managed resume; current workers advertise `resume_history:
+  true` on ACP runtime descriptors and still check `agentCapabilities.loadSession`
+  during worker initialization.
 - Protocol version checks are unchanged: `hello` still requires an exact
   protocol v2 match and non-v2 hellos are refused the same way as before.
 - Hub-to-worker frames for managed sessions remain the same. If a worker
@@ -134,6 +140,15 @@ Compatibility rules:
   and resolve to the `acp-managed` defaults. New managed sessions persist
   the effective adapter and capability snapshot captured from the selected
   runtime descriptor at provisioning time.
+- Schema version 10 adds `resume_history_session_id TEXT NOT NULL DEFAULT ''`
+  to `managed_sessions`. Existing rows default to empty; resumed rows echo the
+  optional `resume_history_session_id` in managed session JSON and retain it
+  after close. Creation with a non-empty id checks, inside the store
+  transaction, that no observed session on the same machine with that id is
+  `active` and that no managed session on the same machine with that resume id
+  is provisioning/idle/running/waiting_gate; conflicts return
+  `history_session_active`. The optional `managed_session_create` protocol
+  field is emitted only when non-empty, so existing frames are unchanged.
 - Observed session rows in `sessions` keep their existing schema. Their
   adapter and capabilities are projected from the row source and, when
   present, the latest owning task `execution_mode`: launch task telemetry is
@@ -153,6 +168,7 @@ Capability checks are enforced server-side, not only hidden in the UI:
 
 | Route | Required capability | Failure |
 | --- | --- | --- |
+| `POST /api/managed-sessions` with `resume_history_session_id` | `resume_history` | `409 capability_not_supported` |
 | `POST /api/managed-sessions/{id}/prompt` | `can_prompt` | `409 capability_not_supported` |
 | `POST /api/managed-sessions/{id}/cancel` | `can_cancel` | `409 capability_not_supported` |
 | `POST /api/managed-sessions/{id}/close` | `can_close` | `409 capability_not_supported` |
@@ -166,6 +182,14 @@ Existing state checks (`invalid_state`, `session_busy`, `workspace_not_ready`,
 `workspace_busy`) still run after the capability gate for capable adapters.
 Task routes keep their existing validation and error codes; their operations
 are advertised through task capabilities for clients.
+
+Resume errors map to stable HTTP statuses: `capability_not_supported` (hub
+gate or worker `session/load` unavailable / JSON-RPC `-32601`) 409,
+`history_not_found` (JSON-RPC `-32602` with unknown session id) 404,
+`history_session_active` (store conflict guard) 409, and
+`history_unavailable` (other `session/load` failures or non-object result)
+503. The hub gives the worker create request 30 seconds instead of the
+default 10 to accommodate transcript reload.
 
 ## Console behaviour
 
@@ -194,6 +218,14 @@ old snapshots or cached payloads still render:
 - Workspace tabs: Workspace, Files and Diff views refuse to render data
   controls when their capability is absent and show an explicit unsupported
   notice instead of issuing rejected requests.
+- History and Sessions: the History page `Resume in Hub` action opens the
+  session creation modal bound to that history id and machine; only runtimes
+  advertising `resume_history` are selectable, the modal warns that future
+  turns append to the original Pi transcript and that active sessions are
+  rejected, and creation success navigates to the new managed session.
+  Managed session details with `resume_history_session_id` show a link back to
+  the History page entry (`resumed from ...`). The history browser itself
+  stays read-only.
 
 ## Existing integration guarantees
 
@@ -207,4 +239,11 @@ old snapshots or cached payloads still render:
   codes, lease acquisition and task completion; observed/attached rows expose
   `external-attach` with `inbox_messages`.
 - Pi Web history remains an independent read-only transcript browser and is
-  not classified as a runtime adapter.
+  not classified as a runtime adapter. Its optional `Resume in Hub` handoff
+  creates a managed ACP session with `resume_history_session_id`: the worker
+  requires `agentCapabilities.loadSession`, suppresses notifications and
+  buffers during `session/load` so replayed transcript updates are not stored
+  as new hub session items, and sets the native session id to the resumed id.
+  Subsequent prompts are appended by the runtime to the same Pi JSONL
+  transcript inside the managed workspace; operators stop Pi Web first. The
+  hub itself still never writes runtime session files.

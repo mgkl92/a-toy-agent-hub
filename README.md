@@ -71,11 +71,14 @@ Implemented and exercised by the black-box test suite:
   `session_delta` frames, `session_turn_completed` and `session_lost` update
   hub state. Workers advertise optional `adapter` and session
   `capabilities` metadata on runtime descriptors; the hub persists effective
-  adapter/capabilities on managed sessions (schema v9 additive columns),
-  projects capabilities on observed sessions and tasks, and returns
+  adapter/capabilities on managed sessions (schema v10 adds
+  `resume_history_session_id`; schema v9 added the adapter/capabilities
+  columns), projects capabilities on observed sessions and tasks, and returns
   `409 capability_not_supported` when a managed route or permission request
   exceeds the advertised adapter capabilities. Console controls and workspace
   views follow these capabilities with adapter defaults for older snapshots.
+  Workers advertise `resume_history` when their ACP host can forward
+  `session/load`; older workers default it to false.
 - Workspace files and lifecycle (M2): hub-to-worker v2 frames relay
   `workspace_list`, `workspace_read`, `workspace_git_status`,
   `workspace_git_diff` and `workspace_remove`, addressed only by workspace id
@@ -106,6 +109,24 @@ Implemented and exercised by the black-box test suite:
   hub database; index/transcript paths are canonicalized and constrained to
   the configured `sessions/` directory, with safe error codes
   `history_not_found`/`history_unavailable`.
+- Resuming Pi Web history in the hub: `POST /api/managed-sessions` accepts
+  optional `resume_history_session_id` (safe resource name, at most 128
+  characters) and the History page offers `Resume in Hub` for a selected
+  session. The hub requires the selected runtime to advertise
+  `resume_history`, rejects conflicts with an active observed session or an
+  active managed session already resuming the same history id with
+  `409 history_session_active`, persists the optional
+  `resume_history_session_id` on the managed session (schema v10 additive
+  column), and sends it in `managed_session_create`. The worker initializes
+  the ACP runtime, requires `agentCapabilities.loadSession`, calls
+  `session/load` with the original Pi session id and the new managed
+  workspace `cwd`, discards replayed transcript updates so they are not stored
+  as new hub conversation items, and then accepts normal prompt/cancel/close
+  actions. The runtime appends resumed turns to the original Pi session
+  transcript; stop any Pi Web process using that session first. Errors map to
+  `409 capability_not_supported`, `404 history_not_found`,
+  `409 history_session_active`, or `503 history_unavailable`. The History
+  browser itself remains read-only and stores nothing in the hub.
 - Tasks and managed-session integration (M3): `POST /api/tasks` accepts
   `"execution_mode": "managed"` (and infers managed mode when `machine_id`
   and `runtime` are supplied). Before creating a managed task the hub
@@ -153,9 +174,11 @@ Implemented and exercised by the black-box test suite:
   (`/console/history`, deep-linkable per session) lists historical sessions
   with incremental "Load more sessions" paging, reads transcript pages
   backward with "Load earlier messages"/scroll-near-top loading, prefetches
-  one older page at a time and reloads on demand; the read-only browser
-  renders bounded message text, reasoning, tool calls/results and timestamps
-  without storing history in the hub. The Approvals page is a unified inbox for
+  one older page at a time and reloads on demand; the browser renders bounded
+  message text, reasoning, tool calls/results and timestamps without storing
+  history in the hub, and its `Resume in Hub` action opens the managed
+  session modal pre-bound to that history id (only runtimes advertising
+  `resume_history` are selectable). The Approvals page is a unified inbox for
   pending task- and session-scoped gates with approve/deny actions and recent
   decisions (also reachable at `/console/gates`). M4 migrations add:
   Activity/Audit event search with machine/session/task/keyword filters, live
@@ -207,7 +230,7 @@ Implemented and exercised by the black-box test suite:
   payloads, and imported onto a chosen machine with a link to the created
   session.
 - SQLite (vendored 3.55.0 amalgamation) in WAL mode with the full schema
-  (user_version 9, including workspace, managed-session, turn and session-item
+  (user_version 10, including workspace, managed-session, turn and session-item
   tables), an FTS5 event index, one database worker thread behind a bounded queue,
   read-only snapshot connections and transactional startup migrations.
   Snapshot queries run on the database worker thread, never on the
@@ -590,11 +613,13 @@ WSS; without them it serves plain HTTP/WS for local development.
 
 The v2 console at `/` (or `/console`) provides authenticated Sessions, Tasks,
 Machines, Approvals, Activity/Audit, Alerts, Leases, Messages, Checkpoints and
-Pi Web history pages. Pi Web history is lazy/read-only: the worker reads its
+Pi Web history pages. Pi Web history is lazy and read-only as a browser: the worker reads its
 local `pi-web-session-index.json` and `sessions/**.jsonl` on demand when
 started with `--pi-web-dir`; the hub stores nothing and proxies bounded list
 and reverse-paginated message reads (`GET /api/history/sessions` and `GET
-/api/history/sessions/{id}/messages`). The console serves its CSS inline and
+/api/history/sessions/{id}/messages`). `Resume in Hub` explicitly hands a
+stopped history session to a managed ACP runtime via `session/load`, which
+then appends new turns to that Pi transcript in a managed workspace. The console serves its CSS inline and
 splits JavaScript into parallel module chunks; JS/CSS and JSON API responses
 are gzip-compressed when `Accept-Encoding: gzip` is sent. Versioned static URLs
 are cached immutably, while unversioned assets carry ETags and answer

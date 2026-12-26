@@ -8,7 +8,7 @@ are first-class and officially supported:
 
 | Path | Task `execution_mode` / entry point | Worker surface | Session model | Hub control |
 | --- | --- | --- | --- | --- |
-| ACP managed | `managed`; `POST /api/managed-sessions` or managed task creation with `machine_id` and `runtime` | ACP runtime host (`--acp-runtime`), managed-session and workspace managers, durable item outbox | `managed_sessions` with workspaces, turns and session items; `/api/managed-sessions` | prompt, cancel, close, permission gates, workspace files/diff/remove |
+| ACP managed | `managed`; `POST /api/managed-sessions` or managed task creation with `machine_id` and `runtime` | ACP runtime host (`--acp-runtime`), managed-session and workspace managers, durable item outbox | `managed_sessions` with workspaces, turns and session items; `/api/managed-sessions` | prompt, cancel, close, permission gates, workspace files/diff/remove; optional Pi Web history resume (`resume_history_session_id` via ACP `session/load`) |
 | CLI launch | `launch` (default when no mode or managed fields are supplied); worker auto-claim loop | `--runtime-command`/`--runtime-arg`, git worktrees, path leases, gate policy, process executor, event spool | task queue plus events; worker-generated session row in `sessions` (`/api/sessions`) | claim/cancel, leases, gates, checkpoints, branch/PR flows; no ACP conversation items |
 | External/attach | `attach`; loopback `POST /attach` binds an external session; loopback ingest also serves standalone observed sessions | loopback ingest (`POST /events`, `POST /attach`, `POST /messages`, `GET /inbox`, `POST /inbox/ack`, `GET /healthz`) with Pi and Kilocode adapters | observed/attached session row in `sessions` (`/api/sessions`); attach tasks link `owner_session` | event mirror, attach binding, messages/inbox, task summary and task lifecycle; no runtime process control |
 
@@ -37,6 +37,21 @@ are first-class and officially supported:
   sessions; task state follows the linked managed session. Runtime loss or a
   worker disconnect marks the session `lost` and active tasks failed; close
   keeps the transcript and worktree for review.
+- Pi Web history resume is an optional ACP-managed entry point: `POST
+  /api/managed-sessions` accepts `resume_history_session_id` when the selected
+  runtime advertises `resume_history`. The store rejects conflicts with an
+  active observed session or active managed session for the same id with
+  `history_session_active` (409), and persists the id on the managed session
+  (schema v10 additive column). The worker requires
+  `agentCapabilities.loadSession`, calls `session/load` with the original Pi
+  session id in the new managed workspace, suppresses replayed transcript
+  updates so they are not stored as new hub conversation items, and then
+  handles prompts/cancel/close normally. The runtime appends future turns to
+  the original Pi JSONL transcript; stop Pi Web before resuming. Unsupported
+  runtimes map to `capability_not_supported` (409), missing histories to
+  `history_not_found` (404), and other load failures to `history_unavailable`
+  (503). Console History exposes this as `Resume in Hub`; resumed session
+  detail links back to the history entry.
 
 ## 2. CLI launch
 
@@ -109,7 +124,12 @@ are first-class and officially supported:
   or placed in URLs.
 - Pi Web history browsing (`--pi-web-dir`) is an optional read-only,
   on-demand transcript browser, not a fourth integration path: it never copies
-  transcripts into the hub ledger and does not control the runtime.
+  transcripts into the hub ledger and does not directly control the runtime.
+  Its explicit `Resume in Hub` action hands a stopped history session to the
+  ACP managed path via `session/load` (subject to the `resume_history`
+  runtime capability and active-session conflict guard); the runtime then
+  appends resumed turns to the original Pi transcript in the managed
+  workspace.
 
 ## Retired v1 Web page
 
