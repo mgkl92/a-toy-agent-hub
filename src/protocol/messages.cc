@@ -1997,6 +1997,9 @@ std::string BuildManagedSessionCreate(
     object["branch"] = request.branch;
   }
   object["runtime"] = request.runtime;
+  if (!request.resume_history_session_id.empty()) {
+    object["resume_history_session_id"] = request.resume_history_session_id;
+  }
   SetCorrelationId(&object, correlation_id);
   return SerializeJson(object);
 }
@@ -2077,6 +2080,20 @@ common::Result<ManagedSessionCreateRequest> ParseManagedSessionCreate(
         "invalid runtime");
   }
   request.runtime = std::move(runtime).TakeValue();
+  auto resume_history_session_id =
+      GetOptionalStringField(message, "resume_history_session_id");
+  if (!resume_history_session_id.ok()) {
+    return common::Result<ManagedSessionCreateRequest>::Failure(
+        resume_history_session_id.error());
+  }
+  request.resume_history_session_id =
+      std::move(resume_history_session_id).TakeValue();
+  if (!request.resume_history_session_id.empty() &&
+      (!IsValidResourceName(request.resume_history_session_id) ||
+       request.resume_history_session_id.size() > 128)) {
+    return common::Result<ManagedSessionCreateRequest>::Failure(
+        "invalid resume_history_session_id");
+  }
   return common::Result<ManagedSessionCreateRequest>::Success(
       std::move(request));
 }

@@ -35,6 +35,7 @@ struct SessionCapabilities {
   bool workspace_git = false;
   bool workspace_remove = false;
   bool inbox_messages = false;
+  bool resume_history = false;
 };
 
 // Task capabilities describe which task actions and linked session views are

@@ -71,6 +71,7 @@ boost::json::object SessionCapabilitiesToJson(
   object["workspace_git"] = capabilities.workspace_git;
   object["workspace_remove"] = capabilities.workspace_remove;
   object["inbox_messages"] = capabilities.inbox_messages;
+  object["resume_history"] = capabilities.resume_history;
   return object;
 }
 
@@ -109,6 +110,7 @@ common::Result<SessionCapabilities> ParseSessionCapabilities(
       {"workspace_git", &capabilities.workspace_git},
       {"workspace_remove", &capabilities.workspace_remove},
       {"inbox_messages", &capabilities.inbox_messages},
+      {"resume_history", &capabilities.resume_history},
   };
   for (const Field& field : fields) {
     auto value = ReadCapabilityBool(object, field.key);

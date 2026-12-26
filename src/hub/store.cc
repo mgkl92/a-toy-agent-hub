@@ -30,7 +30,7 @@ namespace {
 
 using ErrorCode = boost::system::error_code;
 
-constexpr int kSchemaVersion = 9;
+constexpr int kSchemaVersion = 10;
 constexpr int kMaxEventSnapshotLimit = 500;
 constexpr int kMaxAlertSnapshotLimit = 500;
 constexpr int kMaxAgentInboxPage = 100;
@@ -217,6 +217,7 @@ CREATE TABLE IF NOT EXISTS managed_sessions (
   error_message TEXT NOT NULL DEFAULT '',
   adapter TEXT NOT NULL DEFAULT '',
   capabilities_json TEXT NOT NULL DEFAULT '',
+  resume_history_session_id TEXT NOT NULL DEFAULT '',
   FOREIGN KEY (workspace_id) REFERENCES workspaces(id),
   FOREIGN KEY (machine_id) REFERENCES machines(machine_id)
 );
@@ -256,7 +257,7 @@ CREATE TABLE IF NOT EXISTS session_items (
 );
 CREATE INDEX IF NOT EXISTS session_items_session_seq_idx
   ON session_items(session_id, item_seq);
-PRAGMA user_version = 9;
+PRAGMA user_version = 10;
 COMMIT;
 )SQL";
 
@@ -341,6 +342,13 @@ BEGIN IMMEDIATE;
 ALTER TABLE managed_sessions ADD COLUMN adapter TEXT NOT NULL DEFAULT '';
 ALTER TABLE managed_sessions ADD COLUMN capabilities_json TEXT NOT NULL DEFAULT '';
 PRAGMA user_version = 9;
+COMMIT;
+)SQL";
+
+constexpr char kMigrationV9ToV10Sql[] = R"SQL(
+BEGIN IMMEDIATE;
+ALTER TABLE managed_sessions ADD COLUMN resume_history_session_id TEXT NOT NULL DEFAULT '';
+PRAGMA user_version = 10;
 COMMIT;
 )SQL";
 
@@ -1523,7 +1531,7 @@ bool LoadManagedSessionById(sqlite3* db, std::string_view session_id,
       "w.branch, w.head_commit, w.state, w.created_at_ms, "
       "w.updated_at_ms, (SELECT COALESCE(MAX(si.item_seq), 0) FROM "
       "session_items si WHERE si.session_id = ms.session_id), "
-      "ms.adapter, ms.capabilities_json "
+      "ms.adapter, ms.capabilities_json, ms.resume_history_session_id "
       "FROM managed_sessions ms JOIN workspaces w "
       "ON w.id = ms.workspace_id WHERE ms.session_id = ?;",
       ec);
@@ -1574,6 +1582,7 @@ bool LoadManagedSessionById(sqlite3* db, std::string_view session_id,
   record.adapter = stmt.ColumnText(25);
   record.capabilities =
       ParseStoredSessionCapabilities(stmt.ColumnText(26));
+  record.resume_history_session_id = stmt.ColumnText(27);
   record.workspace = std::move(workspace);
   *session = std::move(record);
   return true;
@@ -1993,6 +2002,9 @@ boost::json::object ManagedSessionToJson(const ManagedSessionRecord& session) {
   object["capabilities"] = protocol::SessionCapabilitiesToJson(
       protocol::EffectiveSessionCapabilities(session.adapter,
                                              session.capabilities));
+  if (!session.resume_history_session_id.empty()) {
+    object["resume_history_session_id"] = session.resume_history_session_id;
+  }
   object["agent_name"] = session.agent_name;
   object["agent_version"] = session.agent_version;
   object["state"] = session.state;
@@ -2226,6 +2238,8 @@ bool Store::Migrate(std::string* error) {
       script = kMigrationV7ToV8Sql;
     } else if (current == 8) {
       script = kMigrationV8ToV9Sql;
+    } else if (current == 9) {
+      script = kMigrationV9ToV10Sql;
     }
     if (script == nullptr || !writer_db_.Exec(script, &exec_error)) {
       if (error != nullptr) {
@@ -3378,7 +3392,7 @@ void Store::SnapshotManagedSessionsAsync(SnapshotCompletion complete) {
             "w.repo, w.base_ref, w.branch, w.head_commit, w.state, "
             "w.created_at_ms, w.updated_at_ms, (SELECT COALESCE(MAX(si.item_seq), "
             "0) FROM session_items si WHERE si.session_id = ms.session_id), "
-            "ms.adapter, ms.capabilities_json "
+            "ms.adapter, ms.capabilities_json, ms.resume_history_session_id "
             "FROM managed_sessions ms JOIN workspaces w "
             "ON w.id = ms.workspace_id ORDER BY ms.created_at_ms, ms.session_id;",
             [](SqliteStatement&) {},
@@ -3417,6 +3431,7 @@ void Store::SnapshotManagedSessionsAsync(SnapshotCompletion complete) {
               record.adapter = stmt.ColumnText(25);
               record.capabilities =
                   ParseStoredSessionCapabilities(stmt.ColumnText(26));
+              record.resume_history_session_id = stmt.ColumnText(27);
               record.workspace = std::move(workspace);
               return boost::json::value(ManagedSessionToJson(record));
             });
@@ -3476,6 +3491,51 @@ void Store::CreateManagedSessionProvisioningAsync(
                 db, SqlError(rc).message());
           }
         }
+        if (!input.resume_history_session_id.empty()) {
+          auto has_active = [&](std::string_view sql) -> common::Result<bool> {
+            SqliteStatement stmt = PrepareOn(db, sql, &ec);
+            if (!stmt) {
+              return common::Result<bool>::Failure(ec.message());
+            }
+            stmt.BindText(1, input.machine_id);
+            stmt.BindText(2, input.resume_history_session_id);
+            const int rc = stmt.Step();
+            if (rc == SQLITE_ROW) {
+              return common::Result<bool>::Success(true);
+            }
+            if (rc == SQLITE_DONE) {
+              return common::Result<bool>::Success(false);
+            }
+            return common::Result<bool>::Failure(SqlError(rc).message());
+          };
+          auto observed_active = has_active(
+              "SELECT 1 FROM sessions WHERE machine_id = ? AND session_id = ? "
+              "AND state = 'active' LIMIT 1;");
+          if (!observed_active.ok()) {
+            return RollbackDbFailure<ManagedSessionRecord>(
+                db, observed_active.error());
+          }
+          if (observed_active.value()) {
+            return RollbackBusinessFailure<ManagedSessionRecord>(
+                db, "history_session_active",
+                "history session is active in an observed session");
+          }
+          auto managed_active = has_active(
+              "SELECT 1 FROM managed_sessions WHERE machine_id = ? AND "
+              "resume_history_session_id = ? AND state IN "
+              "('provisioning', 'idle', 'running', 'waiting_gate') "
+              "LIMIT 1;");
+          if (!managed_active.ok()) {
+            return RollbackDbFailure<ManagedSessionRecord>(
+                db, managed_active.error());
+          }
+          if (managed_active.value()) {
+            return RollbackBusinessFailure<ManagedSessionRecord>(
+                db, "history_session_active",
+                "history session is already attached to an active managed "
+                "session");
+          }
+        }
         {
           SqliteStatement ws_stmt = PrepareOn(
               db,
@@ -3503,9 +3563,9 @@ void Store::CreateManagedSessionProvisioningAsync(
               "INSERT INTO managed_sessions (session_id, machine_id, "
               "connection_id, workspace_id, runtime, "
               "runtime_protocol_version, adapter, capabilities_json, "
-              "agent_name, agent_version, state, "
+              "resume_history_session_id, agent_name, agent_version, state, "
               "active_turn_id, created_at_ms, updated_at_ms, closed_at_ms, "
-              "error_code, error_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, "
+              "error_code, error_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, "
               "'', '', 'provisioning', '', ?, ?, NULL, '', '');",
               &ec);
           if (!session_stmt) {
@@ -3521,8 +3581,9 @@ void Store::CreateManagedSessionProvisioningAsync(
               7, protocol::EffectiveAdapter(input.adapter));
           session_stmt.BindText(
               8, SessionCapabilitiesToStoredJson(input.capabilities));
-          session_stmt.BindInt64(9, now_ms);
+          session_stmt.BindText(9, input.resume_history_session_id);
           session_stmt.BindInt64(10, now_ms);
+          session_stmt.BindInt64(11, now_ms);
           if (!CheckStep(session_stmt.Step(), SQLITE_DONE, &ec)) {
             return RollbackDbFailure<ManagedSessionRecord>(db, ec.message());
           }

@@ -472,6 +472,7 @@ class Connection : public ConnectionControl,
       descriptor.adapter = std::string(protocol::kAdapterAcpManaged);
       descriptor.capabilities = protocol::DefaultSessionCapabilities(
           descriptor.adapter);
+      descriptor.capabilities->resume_history = true;
       hello.runtimes.push_back(std::move(descriptor));
     }
     hello.resume_cursors = spool_->ResumeCursors();

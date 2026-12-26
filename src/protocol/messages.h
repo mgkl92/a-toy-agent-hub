@@ -361,6 +361,7 @@ struct ManagedSessionCreateRequest {
   std::string base_ref;
   std::string branch;
   std::string runtime;
+  std::string resume_history_session_id;
 };
 
 struct ManagedSessionCreated {

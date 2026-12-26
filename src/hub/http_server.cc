@@ -638,12 +638,13 @@ http::response<http::string_body> MakeManagedSessionFailureResponse(
     return MakeErrorResponse(http::status::internal_server_error,
                              "store_error", log_context, request);
   }
-  if (code == "session_not_found" || code == "machine_not_found") {
+  if (code == "session_not_found" || code == "machine_not_found" ||
+      code == "history_not_found") {
     return MakeErrorResponse(http::status::not_found, code, message, request);
   }
   if (code == "invalid_state" || code == "session_busy" ||
       code == "machine_offline" || code == "worker_offline" ||
-      code == "session_lost" ||
+      code == "session_lost" || code == "history_session_active" ||
       code == protocol::kCapabilityNotSupported) {
     return MakeErrorResponse(http::status::conflict, code, message, request);
   }
@@ -651,7 +652,7 @@ http::response<http::string_body> MakeManagedSessionFailureResponse(
     return MakeErrorResponse(http::status::gateway_timeout, code, message,
                              request);
   }
-  if (code == "worker_busy") {
+  if (code == "worker_busy" || code == "history_unavailable") {
     return MakeErrorResponse(http::status::service_unavailable, code, message,
                              request);
   }
@@ -2518,6 +2519,7 @@ struct ManagedSessionProvisionOptions {
   std::string repo;
   std::string base_ref;
   std::string branch;
+  std::string resume_history_session_id;
 };
 
 }  // namespace
@@ -2659,7 +2661,8 @@ class HttpServer::Impl {
   asio::awaitable<common::Result<boost::json::object>> SendWorkerRequest(
       const Executor& waiting_executor,
       std::shared_ptr<WorkerConnection> worker, std::string frame,
-      std::string correlation_id);
+      std::string correlation_id,
+      std::chrono::milliseconds timeout = std::chrono::seconds(10));
   std::shared_ptr<WorkerConnection> FindReadyWorkerForMachine(
       const std::string& machine_id);
   asio::awaitable<void> MaintenanceLoop();
@@ -4224,6 +4227,24 @@ HttpServer::Impl::ProvisionManagedSession(
     co_return common::Result<ManagedSessionRecord>::Failure(
         target.error_code(), target.error());
   }
+  if (!options.resume_history_session_id.empty()) {
+    bool resume_supported = false;
+    for (const protocol::RuntimeDescriptor& descriptor :
+         target.value().runtimes) {
+      if (descriptor.name == options.runtime && descriptor.available) {
+        resume_supported =
+            protocol::EffectiveSessionCapabilities(
+                descriptor.adapter, descriptor.capabilities)
+                .resume_history;
+        break;
+      }
+    }
+    if (!resume_supported) {
+      co_return common::Result<ManagedSessionRecord>::Failure(
+          std::string(protocol::kCapabilityNotSupported),
+          "runtime adapter does not advertise resume_history");
+    }
+  }
   auto worker = FindReadyWorkerForMachine(options.machine_id);
   if (worker == nullptr) {
     co_return common::Result<ManagedSessionRecord>::Failure(
@@ -4243,6 +4264,7 @@ HttpServer::Impl::ProvisionManagedSession(
   input.base_ref = options.base_ref;
   input.runtime = options.runtime;
   input.runtime_protocol_version = protocol::kAcpProtocolVersion;
+  input.resume_history_session_id = options.resume_history_session_id;
   for (const protocol::RuntimeDescriptor& descriptor :
        target.value().runtimes) {
     if (descriptor.name == options.runtime && descriptor.available) {
@@ -4273,11 +4295,12 @@ HttpServer::Impl::ProvisionManagedSession(
   worker_request.base_ref = options.base_ref;
   worker_request.branch = options.branch;
   worker_request.runtime = options.runtime;
+  worker_request.resume_history_session_id = options.resume_history_session_id;
   const std::string correlation = "create-" + session_id;
   auto worker_result = co_await SendWorkerRequest(
       executor, worker,
       protocol::BuildManagedSessionCreate(worker_request, correlation),
-      correlation);
+      correlation, std::chrono::seconds(30));
   if (!worker_result.ok()) {
     const std::string fail_code = worker_result.error_code().empty()
                                       ? "worker_failed"
@@ -4579,6 +4602,22 @@ HttpServer::Impl::HandleCreateManagedSession(
     co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
                                 "machine_id or runtime is invalid", request);
   }
+  std::string resume_history_session_id;
+  if (const json::value* resume_value =
+          object.if_contains("resume_history_session_id")) {
+    if (!resume_value->is_string()) {
+      co_return MakeErrorResponse(
+          http::status::bad_request, "invalid_request",
+          "resume_history_session_id must be a string", request);
+    }
+    resume_history_session_id = std::string(resume_value->as_string());
+    if (resume_history_session_id.size() > 128 ||
+        !IsValidResourceName(resume_history_session_id)) {
+      co_return MakeErrorResponse(http::status::bad_request, "invalid_request",
+                                  "resume_history_session_id is invalid",
+                                  request);
+    }
+  }
   if (workspace_kind == "git") {
     if (!IsValidResourceName(repo) || base_ref.empty() ||
         base_ref.size() > 256) {
@@ -4603,6 +4642,7 @@ HttpServer::Impl::HandleCreateManagedSession(
   options.workspace_kind = workspace_kind;
   options.repo = repo;
   options.base_ref = base_ref;
+  options.resume_history_session_id = resume_history_session_id;
   const Executor executor = co_await asio::this_coro::executor;
   auto provisioned = co_await ProvisionManagedSession(executor, options);
   if (!provisioned.ok()) {
@@ -5586,7 +5626,8 @@ asio::awaitable<common::Result<json::object>>
 HttpServer::Impl::SendWorkerRequest(const Executor& waiting_executor,
                                     std::shared_ptr<WorkerConnection> worker,
                                     std::string frame,
-                                    std::string correlation_id) {
+                                    std::string correlation_id,
+                                    std::chrono::milliseconds timeout) {
   if (worker == nullptr) {
     co_return common::Result<json::object>::Failure(
         "worker_offline", "machine has no online worker");
@@ -5605,7 +5646,7 @@ HttpServer::Impl::SendWorkerRequest(const Executor& waiting_executor,
                                          std::move(complete));
                    });
       },
-      std::chrono::seconds(10), "worker_timeout",
+      timeout, "worker_timeout",
       "timed out waiting for worker response");
   if (!result.ok() && result.error_code() == "worker_timeout") {
     asio::post(worker->executor,

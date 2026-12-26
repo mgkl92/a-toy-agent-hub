@@ -77,6 +77,18 @@ bool ExtractSessionId(const json::object& params, std::string* out) {
   return true;
 }
 
+bool SupportsLoadSession(const json::object& init_result) {
+  const json::value* agent_capabilities =
+      init_result.if_contains("agentCapabilities");
+  if (agent_capabilities == nullptr || !agent_capabilities->is_object()) {
+    return false;
+  }
+  const json::value* load_session =
+      agent_capabilities->as_object().if_contains("loadSession");
+  return load_session != nullptr && load_session->is_bool() &&
+         load_session->get_bool();
+}
+
 bool OptionsValid(const json::value& options) {
   if (!options.is_array()) {
     return false;
@@ -335,38 +347,83 @@ class ManagedSessionHost
       }
     }
 
-    json::object new_params;
-    new_params["cwd"] = workspace_path_;
-    new_params["mcpServers"] = json::array();
-    auto new_response = co_await RequestAwait(
-        executor_, connection_, "session/new", json::value(std::move(new_params)),
-        10000);
-    if (!new_response.ok) {
-      FailAndShutdown();
-      co_return common::Result<protocol::ManagedSessionCreated>::Failure(
-          "runtime_unavailable", DescribeRpcFailure(new_response));
-    }
-    if (!new_response.result.is_object()) {
-      FailAndShutdown();
-      co_return common::Result<protocol::ManagedSessionCreated>::Failure(
-          "runtime_unavailable", "session/new result is not an object");
-    }
-    native_session_id_ =
-        GetStringField(new_response.result.as_object(), "sessionId");
-    if (native_session_id_.empty()) {
-      FailAndShutdown();
-      co_return common::Result<protocol::ManagedSessionCreated>::Failure(
-          "runtime_unavailable", "session/new did not return sessionId");
+    const bool resume_history = !request_.resume_history_session_id.empty();
+    if (resume_history) {
+      if (!SupportsLoadSession(init_result)) {
+        FailAndShutdown();
+        co_return common::Result<protocol::ManagedSessionCreated>::Failure(
+            "capability_not_supported",
+            "runtime does not advertise ACP session/load");
+      }
+      json::object load_params;
+      load_params["sessionId"] = request_.resume_history_session_id;
+      load_params["cwd"] = workspace_path_;
+      load_params["mcpServers"] = json::array();
+      suppress_notifications_ = true;
+      auto load_response = co_await RequestAwait(
+          executor_, connection_, "session/load",
+          json::value(std::move(load_params)), 10000);
+      if (!load_response.ok) {
+        FailAndShutdown();
+        std::string failure_code = "history_unavailable";
+        if (load_response.failure_code == "rpc_error") {
+          if (load_response.error_code == -32601) {
+            failure_code = "capability_not_supported";
+          } else if (load_response.error_code == -32602 &&
+                     load_response.error_message.find("Unknown sessionId") !=
+                         std::string::npos) {
+            failure_code = "history_not_found";
+          }
+        }
+        co_return common::Result<protocol::ManagedSessionCreated>::Failure(
+            failure_code, DescribeRpcFailure(load_response));
+      }
+      if (!load_response.result.is_object()) {
+        FailAndShutdown();
+        co_return common::Result<protocol::ManagedSessionCreated>::Failure(
+            "history_unavailable", "session/load result is not an object");
+      }
+      native_session_id_ = request_.resume_history_session_id;
+      // Replayed transcript updates from session/load are not new hub
+      // conversation items; only updates emitted after load are recorded.
+      suppress_notifications_ = false;
+      pending_notifications_.clear();
+    } else {
+      json::object new_params;
+      new_params["cwd"] = workspace_path_;
+      new_params["mcpServers"] = json::array();
+      auto new_response = co_await RequestAwait(
+          executor_, connection_, "session/new",
+          json::value(std::move(new_params)), 10000);
+      if (!new_response.ok) {
+        FailAndShutdown();
+        co_return common::Result<protocol::ManagedSessionCreated>::Failure(
+            "runtime_unavailable", DescribeRpcFailure(new_response));
+      }
+      if (!new_response.result.is_object()) {
+        FailAndShutdown();
+        co_return common::Result<protocol::ManagedSessionCreated>::Failure(
+            "runtime_unavailable", "session/new result is not an object");
+      }
+      native_session_id_ =
+          GetStringField(new_response.result.as_object(), "sessionId");
+      if (native_session_id_.empty()) {
+        FailAndShutdown();
+        co_return common::Result<protocol::ManagedSessionCreated>::Failure(
+            "runtime_unavailable", "session/new did not return sessionId");
+      }
     }
 
     state_ = "idle";
-    for (const BufferedNotification& buffered : pending_notifications_) {
-      if (buffered.session_id == native_session_id_ &&
-          buffered.update.is_object()) {
-        assembler_->ApplyUpdate("", buffered.update);
+    if (!resume_history) {
+      for (const BufferedNotification& buffered : pending_notifications_) {
+        if (buffered.session_id == native_session_id_ &&
+            buffered.update.is_object()) {
+          assembler_->ApplyUpdate("", buffered.update);
+        }
       }
+      pending_notifications_.clear();
     }
-    pending_notifications_.clear();
 
     protocol::ManagedSessionCreated result;
     result.session_id = request_.session_id;
@@ -568,6 +625,8 @@ class ManagedSessionHost
       connection_.reset();
     }
     assembler_.reset();
+    suppress_notifications_ = false;
+    pending_notifications_.clear();
     state_ = "failed";
   }
 
@@ -626,6 +685,9 @@ class ManagedSessionHost
     }
     const json::value* update = params.if_contains("update");
     if (update == nullptr || !update->is_object()) {
+      return;
+    }
+    if (suppress_notifications_) {
       return;
     }
     if (native_session_id_.empty()) {
@@ -914,6 +976,7 @@ class ManagedSessionHost
   bool closing_ = false;
   bool closed_ = false;
   bool shutting_down_ = false;
+  bool suppress_notifications_ = false;
   std::vector<BufferedNotification> pending_notifications_;
   std::map<std::string, PendingPermission> pending_permissions_;
   std::map<std::int64_t, std::string> gate_permissions_;

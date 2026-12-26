@@ -255,6 +255,7 @@ struct ManagedSessionRecord {
   int runtime_protocol_version = 0;
   std::string adapter;
   std::optional<protocol::SessionCapabilities> capabilities;
+  std::string resume_history_session_id;
   std::string agent_name;
   std::string agent_version;
   std::string state;
@@ -316,6 +317,7 @@ struct CreateManagedSessionInput {
   int runtime_protocol_version = 0;
   std::string adapter;
   std::optional<protocol::SessionCapabilities> capabilities;
+  std::string resume_history_session_id;
 };
 
 struct CompleteManagedSessionInput {
