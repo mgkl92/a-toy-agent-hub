@@ -209,6 +209,7 @@ class FakeClient {
     });
     assert.equal(result.protocolVersion, 1);
     assert.equal(result.agentInfo.name, 'fake-acp-agent');
+    return result;
   }
 
   async newSession() {
@@ -494,7 +495,71 @@ async function testMalformedPrompt() {
   }
 }
 
+async function testLoadSession() {
+  const client = new FakeClient('success');
+  try {
+    const initialized = await client.initialize();
+    assert.equal(initialized.agentCapabilities.loadSession, true);
+    const loaded = await client.request('session/load', {
+      sessionId: 'history-1',
+      cwd: process.cwd(),
+      mcpServers: [],
+    });
+    assert.ok(loaded && typeof loaded === 'object');
+    const replay = client.updates.find(
+      (update) => update.sessionUpdate === 'agent_message_chunk' &&
+        update.content?.text === 'FAKE_HISTORY_REPLAY');
+    assert.ok(replay, 'session/load should replay stored history updates');
+    const result = await client.request('session/prompt', {
+      sessionId: 'history-1',
+      prompt: [{ type: 'text', text: 'continue' }],
+    });
+    assert.equal(result.stopReason, 'end_turn');
+    const message = client.updates
+      .filter((update) => update.sessionUpdate === 'agent_message_chunk')
+      .map((update) => update.content?.text ?? '')
+      .join('');
+    assert.match(message, /FAKE_HISTORY_REPLAY/);
+    assert.match(message, /FAKE_ACP_OK/);
+    await assert.rejects(
+      client.request('session/load', {
+        sessionId: 'history-missing',
+        cwd: process.cwd(),
+        mcpServers: [],
+      }),
+      (error) => error.code === -32602 && /Unknown sessionId/.test(error.message),
+    );
+    await client.closeSession('history-1');
+    await client.stop();
+  } catch (error) {
+    client.child.kill();
+    throw error;
+  }
+}
+
+async function testLoadSessionUnsupported() {
+  const client = new FakeClient('success', ['--no-load-session']);
+  try {
+    const initialized = await client.initialize();
+    assert.equal(initialized.agentCapabilities.loadSession, false);
+    await assert.rejects(
+      client.request('session/load', {
+        sessionId: 'history-1',
+        cwd: process.cwd(),
+        mcpServers: [],
+      }),
+      (error) => error.code === -32601,
+    );
+    await client.stop();
+  } catch (error) {
+    client.child.kill();
+    throw error;
+  }
+}
+
 await testSuccess();
+await testLoadSession();
+await testLoadSessionUnsupported();
 await testCancel();
 await testPermissionAllowed();
 await testPermissionDenied();

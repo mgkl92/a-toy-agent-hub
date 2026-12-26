@@ -2405,6 +2405,7 @@ TEST_F(HubBlackBoxTest, ManagedSessionSchemaV8MigrationDefaults) {
   process_.Stop(false);
 
   const std::string legacy_sql = R"SQL(
+ALTER TABLE managed_sessions DROP COLUMN resume_history_session_id;
 ALTER TABLE managed_sessions DROP COLUMN capabilities_json;
 ALTER TABLE managed_sessions DROP COLUMN adapter;
 PRAGMA user_version = 8;
@@ -2477,6 +2478,8 @@ VALUES (2, 'Old attach task', 'goal', 'demo', 'main', '',
   EXPECT_TRUE(BoolField(session_caps, "workspace_git"));
   EXPECT_TRUE(BoolField(session_caps, "workspace_remove"));
   EXPECT_FALSE(BoolField(session_caps, "inbox_messages"));
+  EXPECT_FALSE(BoolField(session_caps, "resume_history"));
+  EXPECT_EQ(session.if_contains("resume_history_session_id"), nullptr);
 
   boost::json::value observed_value;
   ASSERT_TRUE(GetApiJson(cookie, "/api/sessions", &observed_value));
@@ -2554,6 +2557,13 @@ VALUES (2, 'Old attach task', 'goal', 'demo', 'main', '',
   EXPECT_EQ(StringField(linked_session, "adapter"), "acp-managed");
   EXPECT_TRUE(BoolField(ObjectField(linked_session, "capabilities"),
                         "workspace_files"));
+
+  process_.Stop(false);
+  std::int64_t migrated_version = 0;
+  ASSERT_TRUE(QuerySqliteInt64(db_path_, "PRAGMA user_version;",
+                               &migrated_version, &error))
+      << error;
+  EXPECT_EQ(migrated_version, 10);
 }
 
 TEST_F(HubBlackBoxTest, CorrelationIdsAreEchoed) {
@@ -8752,6 +8762,7 @@ TEST_F(HubBlackBoxTest, ManagedSessionScratchSuccessTurnAndPagination) {
       EXPECT_TRUE(BoolField(runtime_capabilities, "can_prompt"));
       EXPECT_TRUE(BoolField(runtime_capabilities, "workspace_files"));
       EXPECT_FALSE(BoolField(runtime_capabilities, "inbox_messages"));
+      EXPECT_TRUE(BoolField(runtime_capabilities, "resume_history"));
     }
   }
   EXPECT_TRUE(found_runtime);
@@ -8778,6 +8789,7 @@ TEST_F(HubBlackBoxTest, ManagedSessionScratchSuccessTurnAndPagination) {
   EXPECT_TRUE(BoolField(session_capabilities, "permission_gates"));
   EXPECT_TRUE(BoolField(session_capabilities, "workspace_remove"));
   EXPECT_FALSE(BoolField(session_capabilities, "inbox_messages"));
+  EXPECT_TRUE(BoolField(session_capabilities, "resume_history"));
   EXPECT_EQ(StringField(session, "agent_name"), "fake-acp-agent");
   EXPECT_EQ(StringField(session, "agent_version"), "0.0.1");
   const boost::json::object workspace = ObjectField(session, "workspace");
@@ -8873,6 +8885,196 @@ TEST_F(HubBlackBoxTest, ManagedSessionScratchSuccessTurnAndPagination) {
   EXPECT_EQ(response.status, 409u) << response.body;
   EXPECT_EQ(StringField(ParseObject(response.body), "error"),
             "invalid_state");
+}
+
+TEST_F(HubBlackBoxTest, ResumePiWebHistorySession) {
+  if (agent_hub::tests::g_node_bin.empty() ||
+      agent_hub::tests::g_fake_acp_agent.empty()) {
+    GTEST_SKIP() << "node and fake ACP agent are required";
+  }
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartManagedWorker("success"));
+  ASSERT_TRUE(WaitForWorkerIngestReady(
+      worker_ingest_port_, std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr));
+
+  auto resume_body = [](const std::string& history_id) {
+    boost::json::object body;
+    body["machine_id"] = "machine-a";
+    body["workspace_kind"] = "scratch";
+    body["runtime"] = "fake";
+    body["resume_history_session_id"] = history_id;
+    return protocol::SerializeJson(body);
+  };
+
+  HttpResponse response;
+  ASSERT_TRUE(PostApi(cookie, "/api/managed-sessions",
+                      resume_body("../escape"), &response));
+  EXPECT_EQ(response.status, 400u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_request");
+  ASSERT_TRUE(PostApi(
+      cookie, "/api/managed-sessions",
+      R"({"machine_id":"machine-a","workspace_kind":"scratch","runtime":"fake","resume_history_session_id":7})",
+      &response));
+  EXPECT_EQ(response.status, 400u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "invalid_request");
+
+  ASSERT_TRUE(PostApi(cookie, "/api/managed-sessions",
+                      resume_body("history-1"), &response))
+      << ReadFileOrEmpty(worker_log_path_);
+  ASSERT_EQ(response.status, 200u) << response.body;
+  const boost::json::object created = ParseObject(response.body);
+  const boost::json::object session = ObjectField(created, "session");
+  const std::string session_id = StringField(session, "session_id");
+  ASSERT_FALSE(session_id.empty());
+  EXPECT_EQ(StringField(session, "state"), "idle");
+  EXPECT_EQ(StringField(session, "resume_history_session_id"), "history-1");
+  const boost::json::object capabilities =
+      ObjectField(session, "capabilities");
+  EXPECT_TRUE(BoolField(capabilities, "resume_history"));
+  EXPECT_FALSE(BoolField(capabilities, "inbox_messages"));
+
+  boost::json::value managed_list;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/managed-sessions", &managed_list));
+  ASSERT_TRUE(managed_list.is_array());
+  bool list_has_resumed = false;
+  for (const boost::json::value& item : managed_list.get_array()) {
+    if (!item.is_object()) {
+      continue;
+    }
+    const boost::json::object& object = item.as_object();
+    if (StringFieldOrEmpty(object, "session_id") == session_id) {
+      list_has_resumed = true;
+      EXPECT_EQ(StringFieldOrEmpty(object, "resume_history_session_id"),
+                "history-1");
+    }
+  }
+  EXPECT_TRUE(list_has_resumed);
+
+  // A history session can only back one active managed session at a time.
+  ASSERT_TRUE(PostApi(cookie, "/api/managed-sessions",
+                      resume_body("history-1"), &response));
+  EXPECT_EQ(response.status, 409u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "history_session_active");
+
+  // Active observed sessions also reject takeover until they end.
+  boost::json::object start_payload;
+  start_payload["runtime"] = "pi";
+  start_payload["label"] = "Pi Web live";
+  ASSERT_TRUE(PostWorkerEvent("history-observed", "session_start",
+                              boost::json::value(start_payload),
+                              &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  ASSERT_TRUE(WaitForSessionState(cookie, "machine-a", "history-observed",
+                                  "active", std::chrono::seconds(5), nullptr))
+      << ReadFileOrEmpty(log_path_);
+  ASSERT_TRUE(PostApi(cookie, "/api/managed-sessions",
+                      resume_body("history-observed"), &response));
+  EXPECT_EQ(response.status, 409u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "history_session_active");
+
+  // The resumed session remains interactive and does not persist replayed
+  // history chunks as new hub conversation items.
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/prompt",
+                      R"({"prompt":"continue resumed work"})", &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  ASSERT_TRUE(WaitForSessionIdleAndItems(cookie, session_id, 6,
+                                         std::chrono::seconds(10), nullptr))
+      << ReadFileOrEmpty(log_path_) << "\n"
+      << ReadFileOrEmpty(worker_log_path_);
+  boost::json::object page;
+  ASSERT_TRUE(GetSessionItems(cookie, session_id, 0, 200, &page));
+  const std::string serialized = protocol::SerializeJson(page);
+  EXPECT_NE(serialized.find("continue resumed work"), std::string::npos);
+  EXPECT_NE(serialized.find("FAKE_ACP_OK"), std::string::npos);
+  EXPECT_EQ(serialized.find("FAKE_HISTORY_REPLAY"), std::string::npos);
+  EXPECT_EQ(serialized.find("FAKE_HISTORY_USER"), std::string::npos);
+
+  ASSERT_TRUE(PostApi(cookie,
+                      "/api/managed-sessions/" + session_id + "/close", "{}",
+                      &response));
+  ASSERT_EQ(response.status, 200u) << response.body;
+  ASSERT_TRUE(WaitForManagedSessionState(cookie, session_id, "closed",
+                                         std::chrono::seconds(5)));
+
+  ASSERT_TRUE(PostApi(cookie, "/api/managed-sessions",
+                      resume_body("history-missing"), &response));
+  EXPECT_EQ(response.status, 404u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "history_not_found");
+}
+
+TEST_F(HubBlackBoxTest, ResumeHistoryRequiresRuntimeLoadSupport) {
+  if (agent_hub::tests::g_node_bin.empty() ||
+      agent_hub::tests::g_fake_acp_agent.empty()) {
+    GTEST_SKIP() << "node and fake ACP agent are required";
+  }
+  const std::string cookie = LoginCookie();
+  ASSERT_FALSE(cookie.empty());
+  ASSERT_TRUE(StartManagedWorker(
+      "success",
+      {"--acp-runtime", "noload=" + agent_hub::tests::g_node_bin,
+       "--acp-runtime-arg",
+       "noload=" + agent_hub::tests::g_fake_acp_agent,
+       "--acp-runtime-arg", "noload=--no-load-session"}));
+  ASSERT_TRUE(WaitForWorkerIngestReady(
+      worker_ingest_port_, std::chrono::seconds(10)));
+  ASSERT_TRUE(WaitForOnlineMachine(cookie, "machine-a",
+                                   std::chrono::seconds(10), nullptr));
+
+  boost::json::value machines;
+  ASSERT_TRUE(GetApiJson(cookie, "/api/machines", &machines));
+  ASSERT_TRUE(machines.is_array());
+  bool found_noload = false;
+  for (const boost::json::value& machine_value : machines.get_array()) {
+    if (!machine_value.is_object()) {
+      continue;
+    }
+    const boost::json::value* runtimes =
+        machine_value.as_object().if_contains("runtimes");
+    if (runtimes == nullptr || !runtimes->is_array()) {
+      continue;
+    }
+    for (const boost::json::value& runtime_value : runtimes->get_array()) {
+      if (!runtime_value.is_object()) {
+        continue;
+      }
+      const boost::json::object& runtime = runtime_value.as_object();
+      if (StringFieldOrEmpty(runtime, "name") == "noload") {
+        found_noload = true;
+        EXPECT_EQ(StringField(runtime, "adapter"), "acp-managed");
+        EXPECT_TRUE(BoolField(ObjectField(runtime, "capabilities"),
+                              "resume_history"));
+      }
+    }
+  }
+  EXPECT_TRUE(found_noload);
+
+  HttpResponse response;
+  boost::json::object body;
+  body["machine_id"] = "machine-a";
+  body["workspace_kind"] = "scratch";
+  body["runtime"] = "noload";
+  body["resume_history_session_id"] = "history-1";
+  ASSERT_TRUE(PostApi(cookie, "/api/managed-sessions",
+                      protocol::SerializeJson(body), &response));
+  EXPECT_EQ(response.status, 409u) << response.body;
+  EXPECT_EQ(StringField(ParseObject(response.body), "error"),
+            "capability_not_supported");
+
+  // A rejected resume must leave the runtime usable for normal new sessions.
+  body.erase("resume_history_session_id");
+  ASSERT_TRUE(PostApi(cookie, "/api/managed-sessions",
+                      protocol::SerializeJson(body), &response))
+      << ReadFileOrEmpty(worker_log_path_);
+  EXPECT_EQ(response.status, 200u) << response.body;
 }
 
 TEST_F(HubBlackBoxTest, ManagedSessionValidationAndDescriptorChecks) {
@@ -10436,6 +10638,7 @@ TEST_F(HubBlackBoxTest, RuntimeAdapterCapabilitiesAndGates) {
   EXPECT_FALSE(BoolField(limited_caps, "workspace_files"));
   EXPECT_FALSE(BoolField(limited_caps, "workspace_git"));
   EXPECT_FALSE(BoolField(limited_caps, "workspace_remove"));
+  EXPECT_FALSE(BoolField(limited_caps, "resume_history"));
 
   const boost::json::object legacy_session = create_session("legacy");
   ASSERT_FALSE(legacy_session.empty());
@@ -10451,6 +10654,7 @@ TEST_F(HubBlackBoxTest, RuntimeAdapterCapabilitiesAndGates) {
   EXPECT_TRUE(BoolField(legacy_caps, "workspace_git"));
   EXPECT_TRUE(BoolField(legacy_caps, "workspace_remove"));
   EXPECT_FALSE(BoolField(legacy_caps, "inbox_messages"));
+  EXPECT_FALSE(BoolField(legacy_caps, "resume_history"));
 
   const boost::json::object custom_session = create_session("custom");
   ASSERT_FALSE(custom_session.empty());
@@ -10469,6 +10673,7 @@ TEST_F(HubBlackBoxTest, RuntimeAdapterCapabilitiesAndGates) {
   EXPECT_FALSE(BoolField(custom_caps, "workspace_git"));
   EXPECT_FALSE(BoolField(custom_caps, "workspace_remove"));
   EXPECT_FALSE(BoolField(custom_caps, "inbox_messages"));
+  EXPECT_FALSE(BoolField(custom_caps, "resume_history"));
 
   auto expect_capability_error = [&](const std::string& method,
                                      const std::string& target,
@@ -10519,6 +10724,13 @@ TEST_F(HubBlackBoxTest, RuntimeAdapterCapabilitiesAndGates) {
   }
   expect_capability_error(
       "GET", "/api/managed-sessions/" + custom_id + "/items");
+  for (const char* runtime : {"legacy", "limited", "custom"}) {
+    expect_capability_error(
+        "POST", "/api/managed-sessions",
+        std::string(R"({"machine_id":"machine-a","workspace_kind":"scratch","runtime":")") +
+            runtime +
+            R"(","resume_history_session_id":"history-1"})");
+  }
 
   boost::json::value detail;
   ASSERT_TRUE(GetApiJson(cookie, "/api/managed-sessions/" + limited_id,

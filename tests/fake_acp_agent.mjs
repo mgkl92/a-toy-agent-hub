@@ -3,8 +3,8 @@
 //
 // Speaks ACP JSON-RPC 2.0 over newline-delimited stdin/stdout. Supports a
 // small scripted subset of ACP v1 needed by Agent Hub M0/M1 tests:
-// initialize, session/new, session/prompt, session/cancel, session/close and
-// agent-initiated session/request_permission.
+// initialize, session/new, session/load, session/prompt, session/cancel,
+// session/close and agent-initiated session/request_permission.
 //
 // Modes:
 //   success    - stream reasoning, text chunks, a tool call + update, usage,
@@ -15,16 +15,19 @@
 //   crash      - exit unexpectedly during session/prompt.
 //
 // Usage: node fake_acp_agent.mjs [--mode=success] [--delay-ms=0]
-//                               [--startup-prelude]
+//                               [--startup-prelude] [--no-load-session]
 
 import { isAbsolute } from 'node:path';
 import process from 'node:process';
 
 const args = new Map();
 let startupPrelude = false;
+let noLoadSession = false;
 for (const arg of process.argv.slice(2)) {
   if (arg === '--startup-prelude') {
     startupPrelude = true;
+  } else if (arg === '--no-load-session') {
+    noLoadSession = true;
   } else if (arg.startsWith('--') && arg.includes('=')) {
     const index = arg.indexOf('=');
     args.set(arg.slice(2, index), arg.slice(index + 1));
@@ -272,7 +275,7 @@ function handleRequest(message) {
         protocolVersion: 1,
         agentInfo: { name: 'fake-acp-agent', version: '0.0.1' },
         agentCapabilities: {
-          loadSession: false,
+          loadSession: !noLoadSession,
           mcpCapabilities: { http: false, sse: false },
           promptCapabilities: {
             image: false,
@@ -321,6 +324,72 @@ function handleRequest(message) {
         content: { type: 'text', text: 'fake startup prelude\n' },
       });
     }
+    return;
+  }
+  if (method === 'session/load') {
+    if (noLoadSession) {
+      send({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32601, message: 'session/load is not supported' },
+      });
+      return;
+    }
+    if (typeof params.cwd !== 'string' || !isAbsolute(params.cwd)) {
+      send({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: 'cwd must be an absolute path' },
+      });
+      return;
+    }
+    if (!Array.isArray(params.mcpServers)) {
+      send({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: 'mcpServers must be an array' },
+      });
+      return;
+    }
+    if (
+      typeof params.sessionId !== 'string' ||
+      !params.sessionId.startsWith('history-') ||
+      params.sessionId === 'history-missing'
+    ) {
+      send({
+        jsonrpc: '2.0',
+        id,
+        error: {
+          code: -32602,
+          message: `Unknown sessionId: ${String(params.sessionId)}`,
+        },
+      });
+      return;
+    }
+    const session = { sessionId: params.sessionId, activeTurn: null };
+    sessions.set(params.sessionId, session);
+    emitUpdate(params.sessionId, {
+      sessionUpdate: 'user_message_chunk',
+      content: { type: 'text', text: 'FAKE_HISTORY_USER' },
+    });
+    emitUpdate(params.sessionId, {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'FAKE_HISTORY_REPLAY' },
+    });
+    emitUpdate(params.sessionId, {
+      sessionUpdate: 'usage_update',
+      used: 7,
+      size: 1000,
+    });
+    send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        configOptions: [],
+        models: [],
+        modes: null,
+      },
+    });
     return;
   }
   if (method === 'session/prompt') {
